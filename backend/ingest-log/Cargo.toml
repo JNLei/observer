@@ -1,0 +1,27 @@
+[package]
+name = "observer-ingest-log"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Durable ingestion log core (P1 I2): one writer per signal, bounded group commit, stable IDs, integrity, fault handling."
+
+[dependencies]
+getrandom = "0.3"
+libc = "0.2"
+rusqlite = { version = "0.39", features = ["bundled"] }
+sha2 = "0.10"
+
+[features]
+default = []
+# Enables deterministic process failpoints for crash/fault tests. Off by
+# default and in release and benchmark builds.
+failpoints = []
+
+[dev-dependencies]
+rusqlite = { version = "0.39", features = ["bundled"] }
+sha2 = "0.10"
+
+[[bin]]
+name = "crash-child"
+path = "src/bin/crash_child.rs"
+required-features = ["failpoints"]

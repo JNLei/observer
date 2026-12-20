@@ -1,0 +1,278 @@
+//! Trait-level contract tests for the ingest log.
+//!
+//! These tests exercise only the [`IngestLog`] trait surface so a segment-file
+//! (or replicated) implementation can replace the SQLite one behind the same
+//! seam. The same suite runs against [`SqliteLog`] and an in-memory reference
+//! implementation to prove the contract is not SQLite-coupled.
+
+mod common;
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+
+use sha2::{Digest, Sha256};
+
+use observer_ingest_log::{
+    test_payload, Appended, Batch, BatchState, DurabilityClass, Error, ErrorKind, IngestLog,
+    Position, Result, Stats, StoredBatch, TenantId, TenantSeq, TenantStats,
+};
+
+// ---------------------------------------------------------------------------
+// In-memory reference implementation (contract double only; not durable).
+// ---------------------------------------------------------------------------
+
+struct MemState {
+    next_pos: i64,
+    batches: Vec<StoredBatch>,
+    checkpoints: HashMap<String, Position>,
+    tenant_seq: HashMap<TenantId, TenantSeq>,
+    tenant_bytes: HashMap<TenantId, u64>,
+    syncs: u64,
+    faulted: bool,
+}
+
+struct MemLog {
+    inner: Mutex<MemState>,
+}
+
+impl Default for MemState {
+    fn default() -> Self {
+        Self {
+            next_pos: 1,
+            batches: Vec::new(),
+            checkpoints: HashMap::new(),
+            tenant_seq: HashMap::new(),
+            tenant_bytes: HashMap::new(),
+            syncs: 0,
+            faulted: false,
+        }
+    }
+}
+
+impl MemLog {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(MemState::default()),
+        }
+    }
+}
+
+impl IngestLog for MemLog {
+    fn append(&self, batch: Batch) -> Result<Appended> {
+        let mut s = self.inner.lock().unwrap();
+        if s.faulted {
+            return Err(Error::new(ErrorKind::Faulted, "faulted"));
+        }
+        let pos = s.next_pos;
+        s.next_pos += 1;
+        let seq = s.tenant_seq.entry(batch.tenant).or_insert(0);
+        *seq += 1;
+        let tenant_seq = *seq;
+        *s.tenant_bytes.entry(batch.tenant).or_insert(0) += batch.payload.len() as u64;
+        let mut batch_id = [0u8; 16];
+        batch_id[0..8].copy_from_slice(&pos.to_be_bytes());
+        let sha256: [u8; 32] = Sha256::digest(&batch.payload).into();
+        s.batches.push(StoredBatch {
+            position: pos,
+            tenant: batch.tenant,
+            tenant_seq,
+            batch_id,
+            credential: batch.credential,
+            policy_version: batch.policy_version,
+            ingested_ns: 0,
+            n: batch.n,
+            sha256,
+            state: BatchState::Pending,
+            payload: batch.payload,
+        });
+        s.syncs += 1;
+        Ok(Appended {
+            position: pos,
+            tenant_seq,
+            batch_id,
+        })
+    }
+
+    fn read(&self, from: Position, max_bytes: usize) -> Result<Vec<StoredBatch>> {
+        let s = self.inner.lock().unwrap();
+        let mut out = Vec::new();
+        let mut bytes = 0usize;
+        for b in &s.batches {
+            if b.position >= from {
+                bytes += b.payload.len();
+                out.push(b.clone());
+                if bytes >= max_bytes {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn checkpoint(&self, consumer: &str, position: Position) -> Result<()> {
+        let mut s = self.inner.lock().unwrap();
+        let e = s.checkpoints.entry(consumer.to_string()).or_insert(0);
+        *e = (*e).max(position);
+        Ok(())
+    }
+
+    fn retire(&self, position: Position) -> Result<u64> {
+        let mut s = self.inner.lock().unwrap();
+        let before = s.batches.len();
+        s.batches
+            .retain(|b| b.position > position || b.state == BatchState::Held);
+        Ok((before - s.batches.len()) as u64)
+    }
+
+    fn stats(&self) -> Stats {
+        let s = self.inner.lock().unwrap();
+        let committed = s.batches.iter().map(|b| b.position).max().unwrap_or(0);
+        let oldest = s.batches.iter().map(|b| b.position).min().unwrap_or(0);
+        let bytes = s.batches.iter().map(|b| b.payload.len() as u64).sum();
+        Stats {
+            committed,
+            oldest_retained: oldest,
+            bytes,
+            batches: s.batches.len() as u64,
+            syncs: s.syncs,
+            faulted: s.faulted,
+            wal_bytes: 0,
+        }
+    }
+
+    fn tenant_stats(&self, tenant: TenantId) -> Result<TenantStats> {
+        let s = self.inner.lock().unwrap();
+        Ok(TenantStats {
+            tenant_seq: s.tenant_seq.get(&tenant).copied().unwrap_or(0),
+            bytes: s.tenant_bytes.get(&tenant).copied().unwrap_or(0),
+            batches: s.batches.iter().filter(|b| b.tenant == tenant).count() as u64,
+        })
+    }
+
+    fn durability_class(&self) -> DurabilityClass {
+        DurabilityClass::LocalSync
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Generic contract checks.
+// ---------------------------------------------------------------------------
+
+fn roundtrip(log: &dyn IngestLog) {
+    let payloads: Vec<Vec<u8>> = (0..8).map(|i| test_payload(11, i)).collect();
+    let mut appended = Vec::new();
+    for (i, p) in payloads.iter().enumerate() {
+        appended.push(
+            log.append(common::batch((i % 2) as u64, p.clone()))
+                .unwrap(),
+        );
+    }
+    let got = log.read(0, usize::MAX).unwrap();
+    assert_eq!(got.len(), payloads.len());
+    for (i, b) in got.iter().enumerate() {
+        assert_eq!(b.payload, payloads[i], "payload {i} not byte-exact");
+        assert_eq!(b.position, appended[i].position);
+        assert_eq!(b.tenant_seq, appended[i].tenant_seq);
+        assert_eq!(b.batch_id, appended[i].batch_id, "stable batch id {i}");
+        assert_eq!(b.n, 1);
+        assert_eq!(
+            b.sha256.to_vec(),
+            Sha256::digest(&payloads[i]).to_vec(),
+            "sha256 {i}"
+        );
+        assert_ne!(b.batch_id, [0u8; 16], "batch_id must not be all-zero");
+    }
+}
+
+fn positions_monotonic(log: &dyn IngestLog) {
+    let mut last = 0i64;
+    for i in 0..20 {
+        let a = log.append(common::batch(0, test_payload(1, i))).unwrap();
+        assert!(a.position > last, "position went backwards");
+        assert_eq!(a.tenant_seq, (i + 1) as i64, "gap-free tenant seq");
+        last = a.position;
+    }
+}
+
+fn tenant_sequence_gap_free(log: &dyn IngestLog) {
+    let mut next = [1i64, 1i64];
+    for i in 0..20 {
+        let t = i % 2;
+        let a = log.append(common::batch(t, test_payload(2, i))).unwrap();
+        assert_eq!(a.tenant_seq, next[t as usize], "tenant {t} not gap-free");
+        next[t as usize] += 1;
+    }
+    for t in 0..2u64 {
+        let ts = log.tenant_stats(t).unwrap();
+        assert_eq!(ts.tenant_seq, 10, "tenant {t} last seq");
+        assert_eq!(ts.batches, 10, "tenant {t} batch count");
+    }
+}
+
+fn checkpoint_and_retire(log: &dyn IngestLog) {
+    for i in 0..5 {
+        log.append(common::batch(0, test_payload(3, i))).unwrap();
+    }
+    log.checkpoint("consumer-a", 3).unwrap();
+    log.checkpoint("consumer-a", 2).unwrap();
+    log.checkpoint("consumer-a", 4).unwrap();
+    log.checkpoint("consumer-b", 5).unwrap();
+
+    let n = log.retire(2).unwrap();
+    assert_eq!(n, 2);
+    let got = log.read(0, usize::MAX).unwrap();
+    assert_eq!(got.len(), 3, "retire left wrong set");
+    assert_eq!(got[0].position, 3);
+
+    // Positions never repeat after retire.
+    let a = log.append(common::batch(0, test_payload(3, 100))).unwrap();
+    assert!(
+        a.position > 5,
+        "position reused after retire: {}",
+        a.position
+    );
+}
+
+fn stats_and_class(log: &dyn IngestLog) {
+    assert_eq!(log.durability_class(), DurabilityClass::LocalSync);
+    for i in 0..5 {
+        log.append(common::batch(0, test_payload(4, i))).unwrap();
+    }
+    let s = log.stats();
+    assert_eq!(s.committed, 5);
+    assert_eq!(s.batches, 5);
+    assert_eq!(s.oldest_retained, 1);
+    let expect: u64 = (0..5).map(|i| test_payload(4, i).len() as u64).sum();
+    assert_eq!(s.bytes, expect);
+    assert_eq!(s.syncs, 5, "one commit per append in this sequential test");
+}
+
+fn run_contract(make: &dyn Fn() -> Box<dyn IngestLog>) {
+    roundtrip(&*make());
+    positions_monotonic(&*make());
+    tenant_sequence_gap_free(&*make());
+    checkpoint_and_retire(&*make());
+    stats_and_class(&*make());
+}
+
+// ---------------------------------------------------------------------------
+// Suite drivers.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn contract_suite_sqlite() {
+    let dir = common::temp_dir("contract-sqlite");
+    let n = AtomicU64::new(0);
+    let cleanup = dir.clone();
+    run_contract(&|| {
+        let i = n.fetch_add(1, Ordering::SeqCst);
+        Box::new(common::open(&dir, &format!("c{i}"))) as Box<dyn IngestLog>
+    });
+    common::cleanup(&cleanup);
+}
+
+#[test]
+fn contract_suite_memory() {
+    run_contract(&|| Box::new(MemLog::new()) as Box<dyn IngestLog>);
+}

@@ -1,0 +1,324 @@
+//! Durable ingestion log core (Observer P1 increment I2).
+//!
+//! This crate is the single-node durable commit boundary between admission and
+//! every store (ADR-017). It has **no HTTP, store or Collector knowledge**: it
+//! stores already-sanitized, complete requests and returns only after the
+//! declared sync. Delivery (read), delivery progress (checkpoint) and
+//! retirement are explicit, separate operations; an ACK never waits on a
+//! downstream store or a WAL checkpoint.
+//!
+//! # Contract
+//!
+//! [`IngestLog`] is the replaceable seam. The SQLite implementation
+//! ([`SqliteLog`]) is one candidate; a segment-file or replicated
+//! implementation can be dropped in behind the same trait and run the same
+//! contract tests (`tests/contract.rs`).
+//!
+//! # Durability
+//!
+//! * [`DurabilityClass::LocalSync`] — survives process crash and restart.
+//!   Power loss only after the target filesystem and disk are tested. Does
+//!   not survive disk or node loss. No class acknowledges from memory.
+//!
+//! # Failure semantics
+//!
+//! An ACK ([`IngestLog::append`] returning `Ok`) is returned only after the
+//! group COMMIT succeeded. On a commit/sync error the partition is faulted,
+//! every waiter in the group gets an error (never success), and all further
+//! writes are refused until the log is reopened and scanned. A batch whose
+//! commit outcome is ambiguous (reply lost, or a post-commit sync failure) is
+//! durable-but-unacknowledged and is surfaced on reopen, never silently
+//! assumed to have failed.
+//!
+//! # Revocation seam (I3)
+//!
+//! Each batch is attributed to a tenant and a credential. A [`CommitGuard`]
+//! is rechecked inside the group transaction immediately before COMMIT.
+//! [`SqliteLog::commit_barrier`] / [`SqliteLog::revoke_barrier`] expose the
+//! shared/exclusive lock discipline: the writer holds the read (shared) side
+//! across the recheck-and-commit, and I3's revocation holds the write
+//! (exclusive) side while it flips credential state, so once revocation
+//! returns no new batch from that credential can commit. Already-committed
+//! batches carry a [`BatchState`] (`Pending`/`Held`); retirement never drops
+//! held batches.
+//!
+//! # Failpoints
+//!
+//! See [`failpoint`]. Failpoint behavior is compiled only behind the
+//! `failpoints` cargo feature, which is off by default and in release and
+//! benchmark builds.
+//!
+//! # Errors
+//!
+//! No error variant or message ever contains raw payload bytes (see
+//! `tests/contract.rs` for the enforcement test).
+
+use std::fmt;
+use std::sync::Arc;
+
+pub mod failpoint;
+pub mod sqlite;
+
+pub use sqlite::{OpenOptions, SqliteLog};
+
+/// Global, monotonic, never-reused position (`INTEGER PRIMARY KEY
+/// AUTOINCREMENT`). Stable across retirement, reopen and replay.
+pub type Position = i64;
+
+/// Gap-free per-tenant sequence position. Tenant-facing positions use this,
+/// so a global position never leaks another tenant's volume.
+pub type TenantSeq = i64;
+
+/// Opaque tenant identity, attributed by the authority (I3).
+pub type TenantId = u64;
+
+/// Opaque credential identity, attributed by the authority (I3).
+pub type CredentialId = u64;
+
+/// Durability class of an [`IngestLog`] implementation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DurabilityClass {
+    /// Survives process crash and restart; power loss only after the target
+    /// filesystem and disk are tested. Single-node default.
+    LocalSync,
+    /// Survives loss of a minority of replicas. Deferred to G1b; never
+    /// returned by the single-node SQLite implementation.
+    ReplicatedQuorum,
+}
+
+/// A complete, sanitized request to commit durably.
+///
+/// The payload is opaque to the log core (it is sanitized/redacted upstream,
+/// before this boundary). `n` is the record count the caller attributes to the
+/// batch; it bounds the ordinal space of record IDs.
+#[derive(Debug, Clone)]
+pub struct Batch {
+    pub tenant: TenantId,
+    pub credential: CredentialId,
+    pub policy_version: u64,
+    pub n: u64,
+    pub payload: Vec<u8>,
+}
+
+/// Result of a durable [`IngestLog::append`].
+///
+/// `position` is the global monotonic position; `tenant_seq` the gap-free
+/// per-tenant position; `batch_id` the stable 16-byte ID assigned before
+/// commit and reused on every replay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Appended {
+    pub position: Position,
+    pub tenant_seq: TenantSeq,
+    pub batch_id: [u8; 16],
+}
+
+/// Post-commit batch disposition state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatchState {
+    /// Normal, deliverable batch.
+    Pending,
+    /// Held (e.g. writer revoked post-commit). Retained, never retired,
+    /// never silently dropped.
+    Held,
+}
+
+impl BatchState {
+    pub fn to_i64(self) -> i64 {
+        match self {
+            BatchState::Pending => 0,
+            BatchState::Held => 1,
+        }
+    }
+
+    fn from_i64(v: i64) -> Self {
+        if v == 1 {
+            BatchState::Held
+        } else {
+            BatchState::Pending
+        }
+    }
+}
+
+/// A stored batch as read back by [`IngestLog::read`].
+#[derive(Debug, Clone)]
+pub struct StoredBatch {
+    pub position: Position,
+    pub tenant: TenantId,
+    pub tenant_seq: TenantSeq,
+    pub batch_id: [u8; 16],
+    pub credential: CredentialId,
+    pub policy_version: u64,
+    pub ingested_ns: i64,
+    pub n: u64,
+    pub sha256: [u8; 32],
+    pub state: BatchState,
+    pub payload: Vec<u8>,
+}
+
+/// Coarse error kinds; the full [`Error`] carries a sanitized message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorKind {
+    /// Underlying I/O or SQLite failure. Message carries no payload bytes.
+    Io,
+    /// Integrity check failed (e.g. SHA-256 mismatch).
+    Corrupt,
+    /// Partition is faulted after a commit/sync failure; reopen required.
+    Faulted,
+    /// Tenant byte quota exceeded (per-batch refusal).
+    QuotaExceeded,
+    /// Global byte quota or disk/page cap exhausted (group refusal).
+    Full,
+    /// Batch barred by the pre-commit guard (revocation seam).
+    Rejected,
+    /// A second opener is blocked by the exclusive process lock.
+    AlreadyOpen,
+    /// Startup validation failed (SQLite version, journal mode, synchronous,
+    /// owner, file mode, format version).
+    InvalidStartup,
+    /// Writer thread is gone (log dropped or closed).
+    Closed,
+    /// Injected/failed COMMIT; outcome withheld, partition faulted.
+    CommitFailed,
+    /// Injected/failed post-commit sync; outcome ambiguous, partition faulted.
+    SyncFailed,
+}
+
+/// Sanitized error. Never contains raw payload bytes.
+#[derive(Debug, Clone)]
+pub struct Error {
+    pub kind: ErrorKind,
+    pub message: String,
+}
+
+impl Error {
+    pub fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+
+    pub fn io(message: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Io, message)
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}: {}", self.kind, self.message)
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// Shorthand result, with the error type defaulted for precise call sites.
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+/// Pre-commit credential recheck (I3 revocation seam).
+///
+/// Called inside the group transaction immediately before COMMIT for every
+/// batch. `Ok(true)` allows the commit; `Ok(false)` refuses this batch (it is
+/// not committed and [`IngestLog::append`] returns [`ErrorKind::Rejected`]);
+/// `Err` is an indeterminate guard failure and faults the partition.
+pub trait CommitGuard: Send + Sync {
+    fn allow(&self, tenant: TenantId, credential: CredentialId) -> Result<bool>;
+}
+
+/// Default guard: allow everything.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AllowAll;
+
+impl CommitGuard for AllowAll {
+    fn allow(&self, _tenant: TenantId, _credential: CredentialId) -> Result<bool> {
+        Ok(true)
+    }
+}
+
+/// The replaceable ingestion-log contract.
+///
+/// One instance is one partition (one signal, one writer, one database).
+/// All methods are `&self` and may be called concurrently from any thread.
+pub trait IngestLog: Send + Sync {
+    /// Durably commit one complete batch and return its positions. Returns
+    /// only after the declared sync ([`DurabilityClass`]); an `Ok` is the
+    /// ACK. On commit/sync failure the partition faults and returns an error
+    /// to every waiter in the group — never success.
+    fn append(&self, batch: Batch) -> Result<Appended>;
+
+    /// Deliver batches with `position >= from`, in position order, up to
+    /// `max_bytes` of payload (at least one batch is returned if any exists).
+    fn read(&self, from: Position, max_bytes: usize) -> Result<Vec<StoredBatch>>;
+
+    /// Record delivery progress for a consumer (monotonic per consumer).
+    fn checkpoint(&self, consumer: &str, position: Position) -> Result<()>;
+
+    /// Retire batches with `position <= position` that are not held. Returns
+    /// the number retired. Positions are never reused after retirement.
+    fn retire(&self, position: Position) -> Result<u64>;
+
+    /// Aggregate stats for the partition.
+    fn stats(&self) -> Stats;
+
+    /// Per-tenant stats (gap-free sequence and committed bytes).
+    fn tenant_stats(&self, tenant: TenantId) -> Result<TenantStats>;
+
+    /// The durability class this implementation provides.
+    fn durability_class(&self) -> DurabilityClass;
+}
+
+/// Aggregate partition stats.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Stats {
+    /// Last synced (committed) position; `0` when empty.
+    pub committed: Position,
+    /// Lowest retained position; `0` when empty.
+    pub oldest_retained: Position,
+    /// Total payload bytes retained.
+    pub bytes: u64,
+    /// Number of batches retained.
+    pub batches: u64,
+    /// Number of group commits (syncs) performed since open.
+    pub syncs: u64,
+    /// Whether the partition is currently faulted.
+    pub faulted: bool,
+    /// Current `-wal` file size in bytes (`0` when absent).
+    pub wal_bytes: u64,
+}
+
+/// Per-tenant stats.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TenantStats {
+    /// Highest tenant_seq assigned so far (`0` when the tenant has no batches).
+    pub tenant_seq: TenantSeq,
+    /// Total payload bytes committed for this tenant.
+    pub bytes: u64,
+    /// Number of batches committed for this tenant.
+    pub batches: u64,
+}
+
+/// Deterministic test payload generator, shared by tests and the crash-child
+/// binary so recovery is verified byte-exact without trusting a stored digest.
+#[doc(hidden)]
+pub fn test_payload(seed: u64, index: u64) -> Vec<u8> {
+    let len = 64 + (index % 5) * 64;
+    let mut v = Vec::with_capacity(len as usize);
+    let mut x = seed ^ index.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    for _ in 0..len {
+        x = x
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        v.push((x >> 33) as u8);
+    }
+    v
+}
+
+#[allow(dead_code)]
+fn _assert_send_sync<T: Send + Sync>() {}
+#[allow(dead_code)]
+fn _trait_bounds() {
+    fn check<L: IngestLog>(_: &L) {}
+    _ = check::<SqliteLog>;
+    let _: Option<&dyn CommitGuard> = None;
+    let _: Arc<dyn CommitGuard> = Arc::new(AllowAll);
+    _assert_send_sync::<SqliteLog>();
+}
