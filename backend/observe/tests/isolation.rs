@@ -61,10 +61,24 @@ fn run_production(dir: &TempDir, stall_spans: bool) {
         };
         assert_eq!(overflow.status, 503, "stalled signal capacity not bounded");
 
-    // Both span commit permits are held: a third span request is refused 503
-    // (bounded per-signal concurrency).
-    let r3 = post_spans(port, &p.token, span_body.clone());
-    assert_eq!(r3.status, 503, "span commit capacity was not bounded");
+        // The other signal must get durable 200 before release.
+        let start = Instant::now();
+        let probe = if stall_spans {
+            post_logs(port, &p.token, logs_request(vec![make_log(2)], vec![]))
+        } else {
+            post_spans(port, &p.token, traces_request(vec![make_span(2)], vec![]))
+        };
+        let elapsed = start.elapsed();
+        assert_eq!(
+            probe.status,
+            200,
+            "other signal blocked by stalled writer: {}",
+            String::from_utf8_lossy(&probe.body)
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "other signal took {elapsed:?}"
+        );
 
         // Release: the stalled requests all commit durably and clean up.
         drop(barrier);

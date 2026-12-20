@@ -296,9 +296,15 @@ fn reopen_reconciles_holds_after_revoke_without_hold() {
         .revoke(&owner_key, &p.tenant, &p.credential_id)
         .unwrap();
 
-    // Still pending: the hold never ran.
-    let page = app.logs().read(1, usize::MAX).unwrap();
-    assert_eq!(page[0].state, BatchState::Pending);
+    // Still pending on both signals: the hold never ran.
+    assert_eq!(
+        app.logs().read(1, usize::MAX).unwrap()[0].state,
+        BatchState::Pending
+    );
+    assert_eq!(
+        app.spans().read(1, usize::MAX).unwrap()[0].state,
+        BatchState::Pending
+    );
 
     // "Crash" and reopen: reconcile_holds must hold the committed batches on
     // both signals.

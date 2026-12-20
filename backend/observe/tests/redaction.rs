@@ -307,6 +307,114 @@ async fn json_encoding_canary_is_redacted() {
     assert_eq!(env.capture, vec![CaptureStatus::Redacted]);
 }
 
+fn logs_request_with_resource(
+    rec: opentelemetry_proto::tonic::logs::v1::LogRecord,
+    res: Resource,
+) -> Vec<u8> {
+    ExportLogsServiceRequest {
+        resource_logs: vec![ResourceLogs {
+            resource: Some(res),
+            scope_logs: vec![ScopeLogs {
+                scope: Some(scope("p1-fixture", "0.1.0")),
+                log_records: vec![rec],
+                schema_url: String::new(),
+            }],
+            schema_url: String::new(),
+        }],
+    }
+    .encode_to_vec()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn full_capture_redacts_entity_refs_and_preserves_bytes_value() {
+    let dir = TempDir::new();
+    let p = provision(&dir.0, Capture::Full);
+    let (port, app) = spawn(&dir.0, observer_observe::Config::default()).await;
+
+    let mut rec = make_log(1);
+    rec.body = Some(AnyValue {
+        value: Some(any_value::Value::BytesValue(vec![0xde, 0xad, 0xbe, 0xef])),
+    });
+    let res = Resource {
+        attributes: vec![],
+        entity_refs: vec![EntityRef {
+            schema_url: format!("https://{CANARY}.example/s"),
+            r#type: format!("service.{CANARY}"),
+            id_keys: vec![format!("id.{CANARY}")],
+            description_keys: vec![format!("desc.{CANARY}")],
+        }],
+        ..Default::default()
+    };
+    assert_eq!(
+        post_logs(port, &p.token, logs_request_with_resource(rec, res)).status,
+        200
+    );
+
+    let (_, env) = &read_batches(app.logs().as_ref())[0];
+    // Entity-ref strings are redacted: no canary survives.
+    assert!(!env
+        .request
+        .windows(CANARY.len())
+        .any(|w| w == CANARY.as_bytes()));
+    assert_eq!(env.capture, vec![CaptureStatus::Redacted]);
+
+    let req = ExportLogsServiceRequest::decode(&*env.request).unwrap();
+    let er = &req.resource_logs[0].resource.as_ref().unwrap().entity_refs[0];
+    assert_eq!(er.schema_url, "[REDACTED]");
+    assert_eq!(er.r#type, "[REDACTED]");
+    assert_eq!(er.id_keys, vec!["[REDACTED]".to_string()]);
+    assert_eq!(er.description_keys, vec!["[REDACTED]".to_string()]);
+
+    // Authorized opaque bytes are preserved verbatim (not substring-scanned).
+    let rec = &req.resource_logs[0].scope_logs[0].log_records[0];
+    match rec.body.as_ref().unwrap().value.as_ref().unwrap() {
+        any_value::Value::BytesValue(b) => assert_eq!(b, &vec![0xdeu8, 0xad, 0xbe, 0xef]),
+        other => panic!("expected BytesValue, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn metadata_only_withholds_entity_refs_and_bytes_value() {
+    let dir = TempDir::new();
+    let p = provision(&dir.0, Capture::MetadataOnly);
+    let (port, app) = spawn(&dir.0, observer_observe::Config::default()).await;
+
+    let mut rec = make_log(1);
+    rec.body = Some(AnyValue {
+        value: Some(any_value::Value::BytesValue(vec![0xde, 0xad, 0xbe, 0xef])),
+    });
+    let res = Resource {
+        attributes: vec![],
+        entity_refs: vec![EntityRef {
+            schema_url: format!("https://{CANARY}.example/s"),
+            r#type: format!("service.{CANARY}"),
+            id_keys: vec![format!("id.{CANARY}")],
+            description_keys: vec![format!("desc.{CANARY}")],
+        }],
+        ..Default::default()
+    };
+    assert_eq!(
+        post_logs(port, &p.token, logs_request_with_resource(rec, res)).status,
+        200
+    );
+
+    let (_, env) = &read_batches(app.logs().as_ref())[0];
+    assert!(!env
+        .request
+        .windows(CANARY.len())
+        .any(|w| w == CANARY.as_bytes()));
+    assert_eq!(env.capture, vec![CaptureStatus::Withheld]);
+
+    let req = ExportLogsServiceRequest::decode(&*env.request).unwrap();
+    let rl = &req.resource_logs[0];
+    assert!(
+        rl.resource.is_none(),
+        "entity refs must be withheld with the resource"
+    );
+    let rec = &rl.scope_logs[0].log_records[0];
+    assert!(rec.body.is_none(), "opaque bytes must be withheld");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn metadata_only_withholds_span_content() {
     let dir = TempDir::new();

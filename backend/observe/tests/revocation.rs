@@ -149,6 +149,50 @@ fn commit_guard_race(
 }
 
 #[test]
+fn commit_guard_rejects_inflight_append_during_revoke_logs() {
+    let dir = TempDir::new();
+    let p = provision(&dir.0, Capture::Full);
+    let app =
+        observer_observe::ingest::App::open(&dir.0, observer_observe::Config::default()).unwrap();
+    let (tenant_id, credential_id) = app
+        .authority()
+        .resolve(&p.tenant, &p.credential_id)
+        .unwrap();
+    let owner_key = Key::from_token(&p.owner_token).unwrap();
+    commit_guard_race(
+        app.logs(),
+        app.authority(),
+        &owner_key,
+        &p.tenant,
+        &p.credential_id,
+        tenant_id,
+        credential_id,
+    );
+}
+
+#[test]
+fn commit_guard_rejects_inflight_append_during_revoke_spans() {
+    let dir = TempDir::new();
+    let p = provision(&dir.0, Capture::Full);
+    let app =
+        observer_observe::ingest::App::open(&dir.0, observer_observe::Config::default()).unwrap();
+    let (tenant_id, credential_id) = app
+        .authority()
+        .resolve(&p.tenant, &p.credential_id)
+        .unwrap();
+    let owner_key = Key::from_token(&p.owner_token).unwrap();
+    commit_guard_race(
+        app.spans(),
+        app.authority(),
+        &owner_key,
+        &p.tenant,
+        &p.credential_id,
+        tenant_id,
+        credential_id,
+    );
+}
+
+#[test]
 fn revoke_is_idempotent_and_preserves_first_revoked_at() {
     let dir = TempDir::new();
     let p = provision(&dir.0, Capture::Full);
