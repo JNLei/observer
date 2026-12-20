@@ -1,0 +1,176 @@
+# OTLP/HTTP intake (P1 I3a)
+
+Local-only authenticated OTLP/HTTP intake of logs and spans through the I2
+durable ingest log (`local_sync`), with correct client responses. Implemented
+in `backend/observe`. Reviewed base: `91bd38bf9d909143e8e4a8a3fbc6e971df315d57`.
+
+## Scope and non-goals
+
+**In scope (I3a):** authority, admission, bounded OTLP decode (protobuf + JSON),
+capture/redaction, durable commit to per-signal logs, and OTLP
+success/partial/4xx/429/503 replies.
+
+**Explicitly not here (I3b/I4):** no consumer, no sink, no real adapter, no
+delivery loop, no positions/watermarks status API, no replay or checkpoint
+driving. A `200` means *durably committed to the local ingest log*, **never**
+indexed, queryable or delivered. There is no searchability and no delivery in
+this increment, so "committed" and "searchable" are never conflated.
+
+## Trust boundary
+
+Tenant, credential and capture-policy version come only from the authority,
+resolved from the hashed bearer. No header, resource attribute, record
+attribute or `x-scope-orgid` value selects a tenant; client-supplied
+`observer.tenant`/`bench.tenant` attributes are ignored (and redacted if they
+carry a blocked value).
+
+## Admission order (spec §27.2)
+
+```
+connection bound → content-type/encoding check → authenticate (off async worker)
+→ compressed-body bound → reserve decode budget → bounded decode (off async worker)
+→ redact + capture → validate → per-signal commit capacity + tenant/global
+in-flight bytes → durable append (off async worker) → reply
+```
+
+Fail-closed everywhere: undecodable bodies, deep nests, oversized field/record
+counts and unhandled shapes are refused before allocation (`protobuf_budget` /
+`json_budget` walk the wire first). Authorization, decode and the durable
+append run on the blocking pool, not the async runtime. The pool is sized from
+`Config` (`max_blocking_threads` = `max_connections + 2·commit_concurrency +
+max_decoders`) so a stalled writer on one signal can never exhaust the pool and
+block the other signal or authorization — verified in `isolation.rs` against
+the exact runtime shape the binary builds (`build_runtime`).
+
+Fairness is bounded to what is verified: decode concurrency is a **shared**
+global bound (a gzip bomb or slow body occupies one bounded decode slot), while
+request and in-flight-byte admission is per-tenant and reserved after decode.
+Cross-tenant fairness *during* decode is not claimed.
+
+## Capture and redaction (metadata-only default)
+
+Two transforms run before any persistence:
+
+1. **Redaction** (always, every capture mode, before any persistence): every
+   **string** value — log bodies and `severity_text`/`event_name`, attribute
+   values (nested `ArrayValue`/`KvlistValue` included), scope `name`/`version`,
+   resource/scope `schema_url`, resource `entity_refs` (`schema_url`, `type`,
+   `id_keys`, `description_keys`), span names, `trace_state`, status messages,
+   event/link names, states and attributes, exception messages — is replaced
+   with a constant marker when it contains a configured blocked substring
+   (default `p1-secret-`). This closes the nested map/array gap the A3 exercise
+   demonstrated and covers the full typed string field set. Opaque
+   `BytesValue` payloads and numeric/bool scalars are **not** substring-scanned:
+   they are withheld under metadata-only (content is cleared) and preserved
+   verbatim under full capture as authorized typed data.
+2. **Capture** (metadata-only default): content is withheld — resource/scope
+   entities and schema URLs are dropped, bodies/attributes/event names/span
+   names/events/links/status messages are cleared — and the record is marked
+   `Withheld`. `severity_text` is standardized metadata and is kept but still
+   redacted. Full capture is the explicit opt-in that retains typed content
+   (still redacted), marking a record `Redacted` if anything was replaced.
+   `Captured` otherwise.
+
+Per-record capture status and the rejected count ride in a versioned
+`stored::StoredBatch` envelope committed as the ingest-log payload. Record IDs
+are derived `batch_id + ordinal` (batch id assigned by the log before commit),
+so replay is stable. `flags` keep all 32 bits; absent is never conflated with
+zero. No secret reaches the database, WAL, or any diagnostic output.
+
+## Responses
+
+| Condition | Response |
+| --- | --- |
+| All records committed | 200, no partial block |
+| Some records invalid | 200 with per-signal rejected count |
+| Empty or all-records-invalid request | 200 (with rejected count), no durable batch written; `x-observe-*` headers report `accepted=0`, `durable=0` |
+| Malformed / bad encoding / bad media | 400 / 415, nothing committed |
+| Unknown, malformed or revoked bearer; wrong action | 401 / 403, nothing committed |
+| Compressed or decoded over limit; too many records | 413 |
+| Tenant admission or retained-byte quota | 429 + `Retry-After` |
+| Global admission, capacity, I/O, overload, fault, ambiguous commit | 503 + `Retry-After` |
+
+Rejected records are never retried; a 429/503 honours `Retry-After`. A commit
+whose reply is lost is durable-but-unacknowledged (surfaced on reopen), never
+claimed as exactly-once. Every 200 carries `x-observe-accepted-records`,
+`x-observe-rejected-records` and `x-observe-durable-records`; the durable count
+equals the accepted count only for a request that actually committed.
+
+## Revocation
+
+`revoke` sets `revoked_at` (never deletes, idempotent: a retried revoke never
+overwrites the original revocation time), so already-committed batches stay
+attributable. It then drains each signal on its own — acquire that signal's
+revoke barrier, read its committed watermark, release the barrier — before
+touching the other signal or waiting on a hold, so a stalled writer on one
+signal never blocks commits on the other (the `CommitGuard` recheck is the
+commit-time second gate). Committed batches are `hold`-marked and preserved
+across restart, and on reopen the intake reconciles every revoked credential's
+committed batches to `held`, so a crash between revoke and hold self-heals.
+Concurrent management revocations are bounded (`revoke_concurrency`), so
+repeated revoke retries while a writer is stalled cannot pin the blocking pool.
+
+## Defaults (PROPOSED, reversible)
+
+Compressed 4 MiB, decoded 16 MiB, 4 decoders, 32 connections, 256 records /
+4096 fields / depth 32 per request; per-tenant retained quota 64 MiB, global
+256 MiB; per-tenant admission 16 requests / 32 MiB, global 64 requests /
+128 MiB; 8 concurrent durable commits per signal; 1 concurrent management
+revocation; 4 async worker threads and a blocking pool of
+`max_connections + 2·commit_concurrency + max_decoders` threads. All
+configurable via `Config`. The 256-record / 4096-field per-request
+bounds are non-retryable
+413s, so a large Collector batch over these defaults is refused (not
+truncated); raise them for higher-volume deployments. Content type is matched
+exactly (`application/json`), so `application/json; charset=utf-8` is a 415.
+
+## Backlog
+
+- I3b: sink consumer (adapter write path, adapter error classes).
+- I4: async consumer, checkpoint/replay, holds, quarantine, positions
+  (`committed`/`indexed`/`queryable`), orphan budget, fairness.
+- Detached payloads (large values), per TEST-063, are not implemented.
+
+## Tests (local-only, synthetic fixtures)
+
+`backend/observe/tests/` plus unit tests in `capture`/`stored`. All use
+loopback sockets, disposable 0o700 temp dirs and owned child processes; no
+host fault injection, disk fill, real data or untrusted network exposure.
+
+- `intake.rs` — TEST-030 response meanings, unauthorized never stored,
+  TEST-043 tenant-from-authority (not client attributes), partial success, JSON
+  path.
+- `identity.rs` — interleaved, asymmetric tenant/credential ids mapped
+  correctly through both signals; durable identity, policy version, per-tenant
+  quota, scoped hold after revoke, and reopen hold reconciliation on **both**
+  signals.
+- `redaction.rs` — canaries in every typed string field (both encodings),
+  including resource `entity_refs`, never reach DB/WAL/diagnostics;
+  metadata-only minimization (opaque `BytesValue` withheld) and full redaction
+  with authorized typed data preserved.
+- `durability.rs` — TEST-056 receiver-side: HTTP → log → SIGKILL after ACK →
+  reopen byte-exact; empty/all-rejected writes no durable batch; error replies
+  carry no payload.
+- `revocation.rs` — revoke holds committed and blocks new; survives restart;
+  synchronized commit-guard race on **both** signals; idempotent revoke.
+- `revoke_isolation.rs` — under the production runtime shape, a revoke while one
+  writer is stalled does not block the other signal, a concurrent revoke retry
+  is refused 503 (bounded), and the revoked credential stays revoked with its
+  batches held after release.
+- `isolation.rs` — under the production runtime shape (`build_runtime`, default
+  config) a stalled writer on either signal does not block the other, with
+  per-signal commit capacity filled past the old pool size and a 503 on
+  overflow.
+- `limits.rs` — TEST-051 gzip bomb / oversized / record limit; tenant quota 429
+  vs global pressure 503.
+
+**Outstanding (I3b/I4):** sink-specific TEST-056 delivery-side cases, TEST-058
+(store outage/backlog drain), TEST-060/061 (positions/duplicates), TEST-057
+throughput. `TEST-057` must additionally account for I2's separate maintenance
+syncs later.
+
+## No claims
+
+`local_sync` survives process crash/restart only; no node, disk or power-loss
+survival is claimed. No throughput, durability or zero-loss claim beyond the
+crash test above.
