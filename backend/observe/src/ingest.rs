@@ -1,0 +1,678 @@
+//! OTLP/HTTP intake: bound, authenticate, decode, redact, validate, commit,
+//! reply. This is the whole admission boundary in I3a — there is no consumer
+//! or sink, so a 200 means "durably committed to the local ingest log", never
+//! "indexed" or "searchable".
+
+use crate::{
+    admission::Lane,
+    api::api,
+    authority::{Action, Capture, Grant, Key},
+    capture::{self, RedactionConfig},
+    otlp::{self, Limits},
+    stored::{self, CaptureStatus, StoredBatch},
+    Config, Error, Result,
+};
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::{
+    body::Incoming, header, server::conn::http1, service::service_fn, HeaderMap, Method, Request,
+    Response,
+};
+use hyper_util::rt::{TokioIo, TokioTimer};
+use observer_ingest_log::{Batch, IngestLog, SqliteLog};
+use opentelemetry_proto::tonic::{
+    collector::logs::v1::{
+        ExportLogsPartialSuccess, ExportLogsServiceRequest, ExportLogsServiceResponse,
+    },
+    collector::trace::v1::{
+        ExportTracePartialSuccess, ExportTraceServiceRequest, ExportTraceServiceResponse,
+    },
+    logs::v1::{LogRecord, ResourceLogs, ScopeLogs},
+    trace::v1::{ResourceSpans, ScopeSpans, Span},
+};
+use prost::Message;
+use serde::de::DeserializeOwned;
+use serde_json::{json, Value};
+use std::{convert::Infallible, path::Path, sync::Arc, time::Duration};
+use tokio::{
+    net::TcpListener,
+    sync::Semaphore,
+    time::{timeout, Instant},
+};
+
+pub(crate) const PROTO: &str = "application/x-protobuf";
+pub(crate) const JSON: &str = "application/json";
+const REJECTION_REASON: &str = "record invalid or outside the write window";
+
+type Reply = Response<Full<Bytes>>;
+
+/// Signal selector for the shared intake path.
+#[derive(Clone, Copy)]
+enum Signal {
+    Logs,
+    Spans,
+}
+
+/// Decoded, validated, captured and redacted batch, ready to commit.
+struct Prepared {
+    payload: Vec<u8>,
+    accepted: usize,
+    rejected: usize,
+}
+
+/// The intake application: authority + two per-signal logs + admission bounds.
+pub struct App {
+    authority: Arc<crate::authority::Authority>,
+    logs: Arc<SqliteLog>,
+    spans: Arc<SqliteLog>,
+    admission: Arc<Lane>,
+    decoders: Arc<Semaphore>,
+    cfg: Config,
+}
+
+impl App {
+    /// Open the authority (already provisioned) and both signal logs, wiring
+    /// the authority as the pre-commit revocation guard for both.
+    pub fn open(dir: &Path, cfg: Config) -> Result<Self> {
+        let authority = Arc::new(crate::authority::Authority::open(dir, false)?);
+        // A batch payload is the sanitized envelope: bounded by the decoded
+        // limit plus a small sidecar margin.
+        let log_opts = observer_ingest_log::OpenOptions {
+            commit_guard: authority.clone(),
+            global_byte_quota: cfg.global_byte_quota,
+            tenant_byte_quota: cfg.tenant_byte_quota,
+            max_batch_bytes: cfg.limits.decompressed_bytes + (1 << 20),
+            ..Default::default()
+        };
+        let logs =
+            Arc::new(SqliteLog::open(&dir.join("logs.sqlite"), &log_opts).map_err(log_open)?);
+        let spans =
+            Arc::new(SqliteLog::open(&dir.join("spans.sqlite"), &log_opts).map_err(log_open)?);
+        let admission = Lane::new(
+            cfg.admission_global_requests,
+            cfg.admission_global_bytes,
+            cfg.admission_tenant_requests,
+            cfg.admission_tenant_bytes,
+        );
+        Ok(Self {
+            authority,
+            logs,
+            spans,
+            admission,
+            decoders: Arc::new(Semaphore::new(cfg.max_decoders.max(1))),
+            cfg,
+        })
+    }
+
+    /// Public accessors used by tests and revocation.
+    pub fn logs(&self) -> &Arc<SqliteLog> {
+        &self.logs
+    }
+
+    pub fn spans(&self) -> &Arc<SqliteLog> {
+        &self.spans
+    }
+
+    pub fn authority(&self) -> &Arc<crate::authority::Authority> {
+        &self.authority
+    }
+
+    /// Revoke a credential across both signals: durably mark it revoked, take
+    /// both commit/revoke barriers so no new commit can slip in, then hold the
+    /// already-committed batches so the data is preserved but never delivered.
+    pub fn revoke_and_hold(&self, key: &Key, tenant: &str, public_id: &str) -> Result<u64> {
+        let (tenant_id, credential_id) = self.authority.resolve(tenant, public_id)?;
+        self.authority.revoke(key, tenant, public_id)?;
+        // Drain in-flight commits atomically against both signals.
+        let _logs_barrier = self.logs.revoke_barrier();
+        let _spans_barrier = self.spans.revoke_barrier();
+        let logs_pos = self.logs.stats().committed;
+        let spans_pos = self.spans.stats().committed;
+        drop(_logs_barrier);
+        drop(_spans_barrier);
+        let held = self
+            .logs
+            .hold(tenant_id, credential_id, logs_pos)
+            .map_err(|_| Error::Internal)?;
+        Ok(held
+            + self
+                .spans
+                .hold(tenant_id, credential_id, spans_pos)
+                .map_err(|_| Error::Internal)?)
+    }
+}
+
+fn log_open(e: observer_ingest_log::Error) -> Error {
+    eprintln!("observe: open ingest log: {}", e.message);
+    Error::Internal
+}
+
+/// Serve with a bounded connection semaphore, short header timeouts and no
+/// keep-alive (one request per connection, matching v0.3).
+pub async fn serve(listener: TcpListener, app: Arc<App>) -> Result<()> {
+    let connections = Arc::new(Semaphore::new(app.cfg.max_connections.max(1)));
+    loop {
+        let permit = connections
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| Error::Internal)?;
+        let (stream, _) = listener.accept().await?;
+        let app = app.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let service = service_fn(move |req| {
+                let app = app.clone();
+                async move { Ok::<_, Infallible>(handle(app, req).await) }
+            });
+            let mut http = http1::Builder::new();
+            http.keep_alive(false)
+                .max_buf_size(8192)
+                .max_headers(32)
+                .timer(TokioTimer::new())
+                .header_read_timeout(Duration::from_secs(2));
+            let _ = timeout(
+                Duration::from_secs(10),
+                http.serve_connection(TokioIo::new(stream), service),
+            )
+            .await;
+        });
+    }
+}
+
+async fn handle(app: Arc<App>, req: Request<Incoming>) -> Reply {
+    let is_trace = req.uri().path() == "/v1/traces";
+    let otlp = req.method() == Method::POST && (req.uri().path() == "/v1/logs" || is_trace);
+    let is_json = req
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .is_some_and(|s| s.as_bytes().eq_ignore_ascii_case(JSON.as_bytes()));
+    if req.uri().query().is_some() || req.headers().contains_key("x-scope-orgid") {
+        return if otlp {
+            otlp_error(Error::Invalid, is_json)
+        } else {
+            api_error(Error::Invalid)
+        };
+    }
+    if otlp {
+        let key = match Key::from_headers(req.headers()) {
+            Ok(key) => key,
+            Err(e) => return otlp_error(e, is_json),
+        };
+        if is_trace {
+            ingest(app, key, req, is_json, Signal::Spans)
+                .await
+                .unwrap_or_else(|e| otlp_error(e, is_json))
+        } else {
+            ingest(app, key, req, is_json, Signal::Logs)
+                .await
+                .unwrap_or_else(|e| otlp_error(e, is_json))
+        }
+    } else {
+        api(app, req, Instant::now())
+            .await
+            .unwrap_or_else(api_error)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Request reading and encoding checks
+// ---------------------------------------------------------------------------
+
+pub(crate) fn single<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>> {
+    let mut values = headers.get_all(name).iter();
+    let value = values
+        .next()
+        .map(|s| s.to_str().map_err(|_| Error::Invalid))
+        .transpose()?;
+    if values.next().is_some() {
+        return Err(Error::Invalid);
+    }
+    Ok(value)
+}
+
+pub(crate) async fn body(
+    req: Request<Incoming>,
+    cap: usize,
+    read_timeout: Duration,
+) -> Result<Bytes> {
+    if single(req.headers(), "content-length")?
+        .is_some_and(|s| s.parse::<u64>().is_ok_and(|n| n > cap as u64))
+    {
+        return Err(Error::TooLarge);
+    }
+    let incoming = timeout(read_timeout, Limited::new(req.into_body(), cap).collect())
+        .await
+        .map_err(|_| Error::ReadTimeout)?;
+    incoming.map(|r| r.to_bytes()).map_err(|e| {
+        if e.is::<http_body_util::LengthLimitError>() {
+            Error::TooLarge
+        } else {
+            Error::Invalid
+        }
+    })
+}
+
+fn encoding(req: &Request<Incoming>) -> Result<bool> {
+    if !single(req.headers(), "content-type")?
+        .is_some_and(|v| v.eq_ignore_ascii_case(PROTO) || v.eq_ignore_ascii_case(JSON))
+    {
+        return Err(Error::Media);
+    }
+    Ok(match single(req.headers(), "content-encoding")? {
+        None => false,
+        Some(v) if v.eq_ignore_ascii_case("identity") => false,
+        Some(v) if v.eq_ignore_ascii_case("gzip") => true,
+        _ => return Err(Error::Media),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Intake path
+// ---------------------------------------------------------------------------
+
+async fn ingest(
+    app: Arc<App>,
+    key: Key,
+    req: Request<Incoming>,
+    is_json: bool,
+    signal: Signal,
+) -> Result<Reply> {
+    let action = match signal {
+        Signal::Logs => Action::IngestLogs,
+        Signal::Spans => Action::IngestSpans,
+    };
+    let grant = app.authority.authorize(&key, action)?;
+    let gzip = encoding(&req)?;
+    let raw = body(req, app.cfg.limits.compressed_bytes, app.cfg.body_timeout).await?;
+    let decoder = app
+        .decoders
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| Error::Unavailable)?;
+    let app2 = app.clone();
+    let grant2 = grant.clone();
+    let prepared = tokio::task::spawn_blocking(move || {
+        let _decoder = decoder;
+        prepare(&raw, gzip, is_json, &grant2, &app2.cfg, signal)
+    })
+    .await
+    .map_err(|_| Error::Internal)??;
+
+    // Reserve tenant + global in-flight bytes, then commit. Nothing is
+    // acknowledged unless the log append returned Ok (the durable ACK).
+    let reservation = app
+        .admission
+        .enter(grant.tenant_id, prepared.payload.len())?;
+    let batch = Batch {
+        tenant: grant.tenant_id,
+        credential: grant.credential_id,
+        policy_version: grant.policy_version,
+        n: prepared.accepted as u64,
+        payload: prepared.payload,
+    };
+    let appended = match signal {
+        Signal::Logs => app.logs.append(batch),
+        Signal::Spans => app.spans.append(batch),
+    };
+    drop(reservation);
+    appended.map_err(map_log_error)?;
+
+    let mut resp = ok_response(signal, prepared.rejected, is_json);
+    for (name, value) in [
+        ("x-observe-accepted-records", prepared.accepted),
+        ("x-observe-rejected-records", prepared.rejected),
+        ("x-observe-durable-records", prepared.accepted),
+    ] {
+        resp.headers_mut().insert(name, value.into());
+    }
+    Ok(resp)
+}
+
+fn prepare(
+    raw: &[u8],
+    gzip: bool,
+    json: bool,
+    grant: &Grant,
+    cfg: &Config,
+    signal: Signal,
+) -> Result<Prepared> {
+    match signal {
+        Signal::Logs => prepare_logs(raw, gzip, json, grant, &cfg.limits, &cfg.redaction),
+        Signal::Spans => prepare_spans(raw, gzip, json, grant, &cfg.limits, &cfg.redaction),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Validation
+// ---------------------------------------------------------------------------
+
+fn valid_id(bytes: &[u8], size: usize) -> bool {
+    bytes.len() == size && bytes.iter().any(|&b| b != 0)
+}
+
+fn log_id_ok(id: &[u8], size: usize) -> bool {
+    id.is_empty() || valid_id(id, size)
+}
+
+fn valid_log(r: &LogRecord) -> bool {
+    r.time_unix_nano < i64::MAX as u64
+        && r.observed_time_unix_nano < i64::MAX as u64
+        && (0..=24).contains(&r.severity_number)
+        && log_id_ok(&r.trace_id, 16)
+        && log_id_ok(&r.span_id, 8)
+        && (r.span_id.is_empty() || !r.trace_id.is_empty())
+}
+
+fn valid_span(s: &Span) -> bool {
+    valid_id(&s.trace_id, 16)
+        && valid_id(&s.span_id, 8)
+        && (s.parent_span_id.is_empty() || valid_id(&s.parent_span_id, 8))
+        && s.start_time_unix_nano > 0
+        && s.end_time_unix_nano >= s.start_time_unix_nano
+        && s.end_time_unix_nano < i64::MAX as u64
+        && (0..=5).contains(&s.kind)
+        && s.status
+            .as_ref()
+            .is_none_or(|status| (0..=2).contains(&status.code))
+        && s.events
+            .iter()
+            .all(|e| e.time_unix_nano > 0 && e.time_unix_nano < i64::MAX as u64)
+        && s.links
+            .iter()
+            .all(|link| valid_id(&link.trace_id, 16) && valid_id(&link.span_id, 8))
+}
+
+// ---------------------------------------------------------------------------
+// Prepare: decode -> validate -> capture/redact -> envelope
+// ---------------------------------------------------------------------------
+
+fn prepare_logs(
+    raw: &[u8],
+    gzip: bool,
+    json: bool,
+    grant: &Grant,
+    limits: &Limits,
+    redaction: &RedactionConfig,
+) -> Result<Prepared> {
+    let request = otlp::logs(raw, gzip, json, limits)?;
+    let full = grant.capture == Capture::Full;
+    let mut accepted = 0usize;
+    let mut rejected = 0usize;
+    let mut statuses: Vec<CaptureStatus> = Vec::new();
+    let mut out = ExportLogsServiceRequest::default();
+
+    for mut rl in request.resource_logs {
+        let resource_redacted = capture::redact_resource(&mut rl.resource, redaction);
+        let mut out_scopes = Vec::new();
+        for mut sl in rl.scope_logs {
+            let scope_redacted = capture::redact_scope(&mut sl.scope, redaction);
+            let mut out_records = Vec::new();
+            for mut rec in sl.log_records {
+                if !valid_log(&rec) {
+                    rejected += 1;
+                    continue;
+                }
+                let mut status = CaptureStatus::Captured;
+                if full {
+                    if capture::redact_log(&mut rec, redaction)
+                        || resource_redacted
+                        || scope_redacted
+                    {
+                        status = CaptureStatus::Redacted;
+                    }
+                } else {
+                    capture::withhold_log(&mut rec);
+                    status = CaptureStatus::Withheld;
+                }
+                accepted += 1;
+                statuses.push(status);
+                out_records.push(rec);
+            }
+            if out_records.is_empty() {
+                continue;
+            }
+            out_scopes.push(ScopeLogs {
+                scope: if full { sl.scope } else { None },
+                log_records: out_records,
+                schema_url: if full { sl.schema_url } else { String::new() },
+            });
+        }
+        if out_scopes.is_empty() {
+            continue;
+        }
+        out.resource_logs.push(ResourceLogs {
+            resource: if full { rl.resource } else { None },
+            scope_logs: out_scopes,
+            schema_url: if full { rl.schema_url } else { String::new() },
+        });
+    }
+
+    Ok(envelope(
+        stored::SIGNAL_LOGS,
+        accepted,
+        rejected,
+        statuses,
+        out.encode_to_vec(),
+    ))
+}
+
+fn prepare_spans(
+    raw: &[u8],
+    gzip: bool,
+    json: bool,
+    grant: &Grant,
+    limits: &Limits,
+    redaction: &RedactionConfig,
+) -> Result<Prepared> {
+    let request = otlp::traces(raw, gzip, json, limits)?;
+    let full = grant.capture == Capture::Full;
+    let now = crate::now_ns() as u64;
+    let window =
+        now.saturating_sub(48 * 3_600 * 1_000_000_000)..=now.saturating_add(600 * 1_000_000_000);
+    let mut accepted = 0usize;
+    let mut rejected = 0usize;
+    let mut statuses: Vec<CaptureStatus> = Vec::new();
+    let mut out = ExportTraceServiceRequest::default();
+
+    for mut rs in request.resource_spans {
+        let resource_redacted = capture::redact_resource(&mut rs.resource, redaction);
+        let mut out_scopes = Vec::new();
+        for mut ss in rs.scope_spans {
+            let scope_redacted = capture::redact_scope(&mut ss.scope, redaction);
+            let mut out_spans = Vec::new();
+            for mut span in ss.spans {
+                if !valid_span(&span) || !window.contains(&span.start_time_unix_nano) {
+                    rejected += 1;
+                    continue;
+                }
+                let mut status = CaptureStatus::Captured;
+                if full {
+                    if capture::redact_span(&mut span, redaction)
+                        || resource_redacted
+                        || scope_redacted
+                    {
+                        status = CaptureStatus::Redacted;
+                    }
+                } else {
+                    capture::withhold_span(&mut span);
+                    status = CaptureStatus::Withheld;
+                }
+                accepted += 1;
+                statuses.push(status);
+                out_spans.push(span);
+            }
+            if out_spans.is_empty() {
+                continue;
+            }
+            out_scopes.push(ScopeSpans {
+                scope: if full { ss.scope } else { None },
+                spans: out_spans,
+                schema_url: if full { ss.schema_url } else { String::new() },
+            });
+        }
+        if out_scopes.is_empty() {
+            continue;
+        }
+        out.resource_spans.push(ResourceSpans {
+            resource: if full { rs.resource } else { None },
+            scope_spans: out_scopes,
+            schema_url: if full { rs.schema_url } else { String::new() },
+        });
+    }
+
+    Ok(envelope(
+        stored::SIGNAL_SPANS,
+        accepted,
+        rejected,
+        statuses,
+        out.encode_to_vec(),
+    ))
+}
+
+fn envelope(
+    signal: u8,
+    accepted: usize,
+    rejected: usize,
+    capture: Vec<CaptureStatus>,
+    request: Vec<u8>,
+) -> Prepared {
+    Prepared {
+        payload: stored::encode(&StoredBatch {
+            signal,
+            rejected: rejected as u64,
+            capture,
+            request,
+        }),
+        accepted,
+        rejected,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Response encoding
+// ---------------------------------------------------------------------------
+
+pub(crate) fn reply(code: u16, media: &str, data: impl Into<Bytes>) -> Reply {
+    let mut response = Response::builder()
+        .status(code)
+        .header(header::CONTENT_TYPE, media)
+        .header(header::CACHE_CONTROL, "no-store");
+    if matches!(code, 429 | 503) {
+        response = response.header(header::RETRY_AFTER, "1");
+    }
+    response.body(Full::new(data.into())).unwrap()
+}
+
+pub(crate) fn json_reply(code: u16, v: Value) -> Reply {
+    reply(code, JSON, v.to_string())
+}
+
+fn api_error(err: Error) -> Reply {
+    let (code, outcome) = err.status();
+    json_reply(code, json!({"outcome": outcome}))
+}
+
+#[derive(Message)]
+struct RpcStatus {
+    #[prost(string, tag = "2")]
+    message: String,
+}
+
+fn otlp_error(err: Error, is_json: bool) -> Reply {
+    let (code, message) = err.status();
+    if is_json {
+        json_reply(code, json!({"message": message}))
+    } else {
+        reply(
+            code,
+            PROTO,
+            RpcStatus {
+                message: message.into(),
+            }
+            .encode_to_vec(),
+        )
+    }
+}
+
+fn ok_response(signal: Signal, rejected: usize, is_json: bool) -> Reply {
+    match signal {
+        Signal::Logs => {
+            if is_json {
+                json_reply(
+                    200,
+                    if rejected == 0 {
+                        json!({})
+                    } else {
+                        json!({"partialSuccess": {
+                            "rejectedLogRecords": rejected.to_string(),
+                            "errorMessage": REJECTION_REASON
+                        }})
+                    },
+                )
+            } else {
+                reply(
+                    200,
+                    PROTO,
+                    ExportLogsServiceResponse {
+                        partial_success: (rejected != 0).then(|| ExportLogsPartialSuccess {
+                            rejected_log_records: rejected as i64,
+                            error_message: REJECTION_REASON.into(),
+                        }),
+                    }
+                    .encode_to_vec(),
+                )
+            }
+        }
+        Signal::Spans => {
+            if is_json {
+                json_reply(
+                    200,
+                    if rejected == 0 {
+                        json!({})
+                    } else {
+                        json!({"partialSuccess": {
+                            "rejectedSpans": rejected.to_string(),
+                            "errorMessage": REJECTION_REASON
+                        }})
+                    },
+                )
+            } else {
+                reply(
+                    200,
+                    PROTO,
+                    ExportTraceServiceResponse {
+                        partial_success: (rejected != 0).then(|| ExportTracePartialSuccess {
+                            rejected_spans: rejected as i64,
+                            error_message: REJECTION_REASON.into(),
+                        }),
+                    }
+                    .encode_to_vec(),
+                )
+            }
+        }
+    }
+}
+
+fn map_log_error(e: observer_ingest_log::Error) -> Error {
+    use observer_ingest_log::ErrorKind::*;
+    match e.kind {
+        QuotaExceeded => Error::QuotaExceeded,
+        TooLarge => Error::TooLarge,
+        Rejected => Error::Unauthenticated,
+        Overloaded | Full | Faulted | Io | Corrupt | Closed | CommitFailed | SyncFailed => {
+            Error::Unavailable
+        }
+        AlreadyOpen | InvalidStartup | InvalidPosition => Error::Internal,
+    }
+}
+
+pub(crate) async fn json_body<T: DeserializeOwned>(req: Request<Incoming>) -> Result<T> {
+    if !single(req.headers(), "content-type")?.is_some_and(|s| s.eq_ignore_ascii_case(JSON))
+        || single(req.headers(), "content-encoding")?.is_some()
+    {
+        return Err(Error::Media);
+    }
+    serde_json::from_slice(&body(req, 4096, Duration::from_secs(2)).await?)
+        .map_err(|_| Error::Invalid)
+}
