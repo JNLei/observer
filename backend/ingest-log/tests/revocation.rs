@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use observer_ingest_log::{
     Batch, BatchState, CommitGuard, CredentialId, ErrorKind, IngestLog, OpenOptions, Result,
-    TenantId,
+    SqliteLog, TenantId,
 };
 
 fn batch_with_cred(tenant: TenantId, credential: CredentialId) -> Batch {
@@ -20,6 +20,23 @@ fn batch_with_cred(tenant: TenantId, credential: CredentialId) -> Batch {
         n: 1,
         payload: vec![tenant as u8; 32],
     }
+}
+/// A deterministic batch with a distinct, fixed-size payload tag so reopen
+/// tests can verify byte-exact retention and charging without a stored digest.
+fn tagged(tenant: TenantId, credential: CredentialId, tag: u8) -> Batch {
+    Batch {
+        tenant,
+        credential,
+        policy_version: 1,
+        n: 1,
+        payload: vec![tag; 16],
+    }
+}
+
+/// Drop the handle and reopen the same database (the exclusive lock means a
+/// second opener must wait for the first handle to drop).
+fn reopen(dir: &std::path::Path, name: &str) -> SqliteLog {
+    SqliteLog::open(&common::db_path(dir, name), &OpenOptions::default()).expect("reopen log")
 }
 
 /// Guard that bars credential 1 once `revoked` is set.
@@ -149,5 +166,257 @@ fn scoped_hold_retains_only_target_credential() {
     assert!(got
         .iter()
         .all(|b| b.credential == 1 && b.state == BatchState::Held));
+    common::cleanup(&dir);
+}
+// ---------------------------------------------------------------------------
+// Reopen after scoped hold + retirement: the I3 flow must reopen, not Corrupt.
+// ---------------------------------------------------------------------------
+
+/// H1: credentials 1,2,1,2 interleaved; `hold(1,1,4)`; `retire(4)`.
+/// Retained tenant_seq {1,3} (held) with gaps 2,4 retired — a legitimate hold.
+#[test]
+fn reopen_after_interleaved_hold_and_retire() {
+    let dir = common::temp_dir("h1");
+    let log = common::open(&dir, "h1");
+    for (cred, tag) in [(1u64, 0xA1u8), (2, 0xA2), (1, 0xA3), (2, 0xA4)] {
+        log.append(tagged(1, cred, tag)).unwrap();
+    }
+    assert_eq!(log.hold(1, 1, 4).unwrap(), 2);
+    assert_eq!(log.retire(4).unwrap(), 2);
+    drop(log);
+
+    let log = reopen(&dir, "h1");
+    let got = log.read(0, usize::MAX).unwrap();
+    assert_eq!(got.len(), 2, "held rows must survive reopen");
+    assert!(got.iter().all(|b| b.state == BatchState::Held));
+    let seqs: Vec<i64> = got.iter().map(|b| b.tenant_seq).collect();
+    assert_eq!(seqs, vec![1, 3], "interleaved hold must reopen with gaps");
+    assert!(got.iter().any(|b| b.payload == vec![0xA1; 16]));
+    assert!(got.iter().any(|b| b.payload == vec![0xA3; 16]));
+    let ts = log.tenant_stats(1).unwrap();
+    assert_eq!(ts.tenant_seq, 4, "high-water preserved across retirement");
+    assert_eq!(ts.bytes, 32, "held bytes remain charged");
+    assert_eq!(ts.batches, 2);
+    common::cleanup(&dir);
+}
+
+/// H2: one credential, hold seq 1-2, retire 3-4, append seq 5.
+#[test]
+fn reopen_after_hold_prefix_retire_append() {
+    let dir = common::temp_dir("h2");
+    let log = common::open(&dir, "h2");
+    for tag in [0xB1u8, 0xB2, 0xB3, 0xB4] {
+        log.append(tagged(1, 1, tag)).unwrap();
+    }
+    assert_eq!(log.hold(1, 1, 2).unwrap(), 2);
+    assert_eq!(log.retire(4).unwrap(), 2);
+    log.append(tagged(1, 1, 0xB5)).unwrap();
+    drop(log);
+
+    let log = reopen(&dir, "h2");
+    let got = log.read(0, usize::MAX).unwrap();
+    assert_eq!(got.len(), 3, "held 1,2 plus pending 5");
+    let held: Vec<i64> = got
+        .iter()
+        .filter(|b| b.state == BatchState::Held)
+        .map(|b| b.tenant_seq)
+        .collect();
+    let pending: Vec<i64> = got
+        .iter()
+        .filter(|b| b.state == BatchState::Pending)
+        .map(|b| b.tenant_seq)
+        .collect();
+    assert_eq!(held, vec![1, 2]);
+    assert_eq!(pending, vec![5]);
+    assert_eq!(log.tenant_stats(1).unwrap().tenant_seq, 5);
+    assert_eq!(log.tenant_stats(1).unwrap().bytes, 48);
+    common::cleanup(&dir);
+}
+
+/// H3: hold the earliest record (seq 1), retire the rest (seq 2-3).
+/// The held newest-surviving record sits below the high-water with no pending.
+#[test]
+fn reopen_after_hold_newest_record_then_retire() {
+    let dir = common::temp_dir("h3");
+    let log = common::open(&dir, "h3");
+    for tag in [0xC1u8, 0xC2, 0xC3] {
+        log.append(tagged(1, 1, tag)).unwrap();
+    }
+    assert_eq!(log.hold(1, 1, 1).unwrap(), 1);
+    assert_eq!(log.retire(3).unwrap(), 2);
+    drop(log);
+
+    let log = reopen(&dir, "h3");
+    let got = log.read(0, usize::MAX).unwrap();
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].tenant_seq, 1);
+    assert_eq!(got[0].payload, vec![0xC1; 16]);
+    assert_eq!(got[0].state, BatchState::Held);
+    assert_eq!(log.tenant_stats(1).unwrap().tenant_seq, 3);
+    assert_eq!(log.tenant_stats(1).unwrap().bytes, 16);
+    common::cleanup(&dir);
+}
+
+/// H4: plain retirement (no holds) reopens with nothing retained.
+#[test]
+fn reopen_after_plain_retirement() {
+    let dir = common::temp_dir("h4");
+    let log = common::open(&dir, "h4");
+    for tag in [0xD1u8, 0xD2, 0xD3] {
+        log.append(tagged(1, 1, tag)).unwrap();
+    }
+    assert_eq!(log.retire(3).unwrap(), 3);
+    drop(log);
+
+    let log = reopen(&dir, "h4");
+    assert!(log.read(0, usize::MAX).unwrap().is_empty());
+    let ts = log.tenant_stats(1).unwrap();
+    assert_eq!(
+        ts.tenant_seq, 3,
+        "sequence preserved across full retirement"
+    );
+    assert_eq!(ts.bytes, 0, "bytes fully reclaimed");
+    common::cleanup(&dir);
+}
+
+/// Interleaved credentials held WITHOUT retirement: held rows sit between
+/// pending rows and the sequence range must still reopen.
+#[test]
+fn reopen_after_interleaved_hold_without_retire() {
+    let dir = common::temp_dir("h5");
+    let log = common::open(&dir, "h5");
+    for (cred, tag) in [(1u64, 0xE1u8), (2, 0xE2), (1, 0xE3), (2, 0xE4)] {
+        log.append(tagged(1, cred, tag)).unwrap();
+    }
+    assert_eq!(log.hold(1, 1, 4).unwrap(), 2);
+    drop(log);
+
+    let log = reopen(&dir, "h5");
+    let got = log.read(0, usize::MAX).unwrap();
+    assert_eq!(got.len(), 4);
+    let states: Vec<BatchState> = got.iter().map(|b| b.state).collect();
+    assert_eq!(
+        states,
+        vec![
+            BatchState::Held,
+            BatchState::Pending,
+            BatchState::Held,
+            BatchState::Pending,
+        ],
+        "held rows may interleave with pending rows"
+    );
+    common::cleanup(&dir);
+}
+
+/// Partial retirement leaves a pending-held-pending shape (held seq 2 between
+/// retired seq 1 and pending seq 3): the pending range [3,3] is covered.
+#[test]
+fn reopen_after_partial_retire_pending_held_pending() {
+    let dir = common::temp_dir("h6");
+    let log = common::open(&dir, "h6");
+    log.append(tagged(1, 1, 0xF1)).unwrap();
+    log.append(tagged(1, 2, 0xF2)).unwrap();
+    log.append(tagged(1, 1, 0xF3)).unwrap();
+    assert_eq!(log.hold(1, 2, 2).unwrap(), 1);
+    assert_eq!(log.retire(1).unwrap(), 1);
+    drop(log);
+
+    let log = reopen(&dir, "h6");
+    let got = log.read(0, usize::MAX).unwrap();
+    assert_eq!(got.len(), 2);
+    assert_eq!(got[0].tenant_seq, 2);
+    assert_eq!(got[0].state, BatchState::Held);
+    assert_eq!(got[1].tenant_seq, 3);
+    assert_eq!(got[1].state, BatchState::Pending);
+    common::cleanup(&dir);
+}
+
+/// Held-newest: hold only the newest record; the older pending record and the
+/// held newest record must reopen with the range [1,2] covered.
+#[test]
+fn reopen_after_hold_newest_record_no_retire() {
+    let dir = common::temp_dir("h7");
+    let log = common::open(&dir, "h7");
+    log.append(tagged(1, 1, 0x11)).unwrap();
+    log.append(tagged(1, 2, 0x12)).unwrap();
+    assert_eq!(log.hold(1, 2, 2).unwrap(), 1);
+    drop(log);
+
+    let log = reopen(&dir, "h7");
+    let got = log.read(0, usize::MAX).unwrap();
+    assert_eq!(got.len(), 2);
+    assert_eq!(got[0].tenant_seq, 1);
+    assert_eq!(got[0].state, BatchState::Pending);
+    assert_eq!(got[1].tenant_seq, 2);
+    assert_eq!(got[1].state, BatchState::Held);
+    common::cleanup(&dir);
+}
+
+/// After hold+retire, further appends and a reopen keep positions monotonic.
+#[test]
+fn reopen_append_after_hold_and_retire() {
+    let dir = common::temp_dir("h8");
+    let log = common::open(&dir, "h8");
+    for (cred, tag) in [(1u64, 0x21u8), (2, 0x22), (1, 0x23), (2, 0x24)] {
+        log.append(tagged(1, cred, tag)).unwrap();
+    }
+    assert_eq!(log.hold(1, 1, 4).unwrap(), 2);
+    assert_eq!(log.retire(4).unwrap(), 2);
+    let a = log.append(tagged(1, 1, 0x25)).unwrap();
+    assert!(a.position > 4, "new position must exceed retired positions");
+    drop(log);
+
+    let log = reopen(&dir, "h8");
+    let got = log.read(0, usize::MAX).unwrap();
+    assert_eq!(got.len(), 3, "held 1,3 plus pending 5");
+    let b = log.append(tagged(1, 1, 0x26)).unwrap();
+    assert!(
+        b.position > a.position,
+        "positions stay monotonic across reopen"
+    );
+    common::cleanup(&dir);
+}
+
+/// Multiple tenants: one tenant held+retired, the other untouched; each
+/// tenant's sequence and charging are independent and must reopen.
+#[test]
+fn reopen_multiple_tenants_hold_and_retire() {
+    let dir = common::temp_dir("h9");
+    let log = common::open(&dir, "h9");
+    // Tenant 1 occupies positions 1-4.
+    for (cred, tag) in [(1u64, 0x31u8), (2, 0x32), (1, 0x33), (2, 0x34)] {
+        log.append(tagged(1, cred, tag)).unwrap();
+    }
+    // Tenant 2 occupies positions 5-8.
+    for tag in [0x41u8, 0x42, 0x43, 0x44] {
+        log.append(tagged(2, 1, tag)).unwrap();
+    }
+    assert_eq!(log.hold(1, 1, 4).unwrap(), 2);
+    assert_eq!(
+        log.retire(4).unwrap(),
+        2,
+        "retire only touches positions <= 4"
+    );
+    drop(log);
+
+    let log = reopen(&dir, "h9");
+    let t1 = log.tenant_stats(1).unwrap();
+    assert_eq!(t1.tenant_seq, 4);
+    assert_eq!(t1.bytes, 32);
+    assert_eq!(t1.batches, 2);
+    let t2 = log.tenant_stats(2).unwrap();
+    assert_eq!(t2.tenant_seq, 4, "tenant 2 untouched");
+    assert_eq!(t2.bytes, 64);
+    assert_eq!(t2.batches, 4);
+    let got = log.read(0, usize::MAX).unwrap();
+    assert_eq!(got.len(), 6, "2 held (tenant 1) + 4 pending (tenant 2)");
+    assert!(got
+        .iter()
+        .filter(|b| b.tenant == 1)
+        .all(|b| b.state == BatchState::Held));
+    assert!(got
+        .iter()
+        .filter(|b| b.tenant == 2)
+        .all(|b| b.state == BatchState::Pending));
     common::cleanup(&dir);
 }

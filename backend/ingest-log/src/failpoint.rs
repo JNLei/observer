@@ -46,6 +46,9 @@ pub enum Failpoint {
     /// Inject a post-commit sync failure: the batch is durable but the writer
     /// withholds success and faults the partition (ambiguous commit).
     SyncError,
+    /// Inject a commit failure in the progress (retire/hold/checkpoint) path:
+    /// the writer withholds success, rolls back and faults the partition.
+    ProgressCommitError,
 }
 
 impl Failpoint {
@@ -58,6 +61,7 @@ impl Failpoint {
             "during_checkpoint" => Failpoint::DuringCheckpoint,
             "commit_error" => Failpoint::CommitError,
             "sync_error" => Failpoint::SyncError,
+            "progress_commit_error" => Failpoint::ProgressCommitError,
             _ => return None,
         })
     }
@@ -71,11 +75,15 @@ impl Failpoint {
             Failpoint::DuringCheckpoint => "during_checkpoint",
             Failpoint::CommitError => "commit_error",
             Failpoint::SyncError => "sync_error",
+            Failpoint::ProgressCommitError => "progress_commit_error",
         }
     }
 
     pub fn is_pause(self) -> bool {
-        !matches!(self, Failpoint::CommitError | Failpoint::SyncError)
+        !matches!(
+            self,
+            Failpoint::CommitError | Failpoint::SyncError | Failpoint::ProgressCommitError
+        )
     }
 }
 
@@ -141,6 +149,10 @@ fn trigger(cfg: &FailpointConfig, point: Failpoint) -> Result<()> {
         Failpoint::SyncError => Err(Error::new(
             ErrorKind::SyncFailed,
             "failpoint: injected post-commit sync failure",
+        )),
+        Failpoint::ProgressCommitError => Err(Error::new(
+            ErrorKind::CommitFailed,
+            "failpoint: injected progress commit failure",
         )),
         _ => {
             if let Some(dir) = &cfg.barrier_dir {

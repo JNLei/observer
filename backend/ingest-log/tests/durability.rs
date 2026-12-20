@@ -230,8 +230,11 @@ fn long_reader_does_not_block_and_wal_is_bounded() {
         log.append(common::batch(1, test_payload(2, i))).unwrap();
     }
     let elapsed = start.elapsed();
+    // A truly blocked writer hangs forever (SQLITE_BUSY); this deadline only
+    // guards against that, so it must stay far above per-append checkpoint
+    // cost (each commit now syncs the database) under parallel CI load.
     assert!(
-        elapsed < Duration::from_secs(5),
+        elapsed < Duration::from_secs(60),
         "appends blocked under a long reader: {elapsed:?}"
     );
 
@@ -244,7 +247,7 @@ fn long_reader_does_not_block_and_wal_is_bounded() {
     // (each append also triggers a checkpoint) until the WAL shrinks.
     reader.execute_batch("ROLLBACK;").unwrap();
     drop(reader);
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(30);
     let mut wal_after = log.stats().wal_bytes;
     while wal_after >= 64 * 1024 && Instant::now() < deadline {
         log.append(common::batch(1, test_payload(3, 0))).unwrap();

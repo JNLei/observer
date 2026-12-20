@@ -784,8 +784,28 @@ fn stored_batch_from_row(row: &rusqlite::Row<'_>) -> Result<StoredBatch> {
 }
 
 /// Scan every retained row and validate its digest, field lengths and metadata
-/// (per-tenant gap-free sequence and `tenant_usage` consistency). Refuses to
+/// (per-tenant sequence/coverage and `tenant_usage` consistency). Refuses to
 /// open a corrupted database instead of serving bad bytes later.
+///
+/// The sequence invariant is derived from the actual semantics, not from a
+/// "retained rows are consecutive" assumption:
+///
+/// * A tenant's `tenant_seq` is assigned strictly increasing in append order,
+///   so sequence order equals global position order.
+/// * Retirement deletes non-held rows by a global-position *prefix*, so the
+///   surviving *pending* rows are a suffix of the tenant's rows; *held* rows
+///   may sit anywhere below that suffix (sparse, interleaved, or as the newest
+///   record before retirement).
+/// * `tenant_usage.seq` is the tenant high-water mark (never decremented by
+///   retirement) and `tenant_usage.bytes` is the retained byte total.
+///
+/// Therefore, for every tenant:
+///  1. every retained `tenant_seq` is in `[1, high_water]` (uniqueness is a
+///     schema constraint), so a moved/fabricated tenant or sequence is caught;
+///  2. retained bytes equal `tenant_usage.bytes`;
+///  3. if any pending row exists, the range `[first_pending, high_water]` must
+///     be fully covered by retained rows (pending or held); older held rows
+///     below `first_pending` may be sparse.
 fn verify_integrity(conn: &Connection) -> Result<()> {
     let mut stmt = conn
         .prepare(
@@ -794,33 +814,33 @@ fn verify_integrity(conn: &Connection) -> Result<()> {
         )
         .map_err(Error::from_sqlite)?;
     let mut rows = stmt.query([]).map_err(Error::from_sqlite)?;
-    // tenant -> (count, min_seq, max_seq, retained_bytes)
-    let mut per_tenant: HashMap<i64, (i64, i64, i64, i64)> = HashMap::new();
+    struct TenantAgg {
+        seqs: Vec<i64>,    // retained tenant_seq, sorted ascending
+        pending: Vec<i64>, // retained pending tenant_seq, sorted ascending
+        bytes: i64,
+    }
+    let mut per_tenant: HashMap<i64, TenantAgg> = HashMap::new();
     while let Some(row) = rows.next().map_err(Error::from_sqlite)? {
         let b = stored_batch_from_row(row)?;
-        let e = per_tenant
-            .entry(b.tenant as i64)
-            .or_insert((0, i64::MAX, 0, 0));
-        e.0 += 1;
-        e.1 = e.1.min(b.tenant_seq);
-        e.2 = e.2.max(b.tenant_seq);
-        e.3 += b.payload.len() as i64;
+        let e = per_tenant.entry(b.tenant as i64).or_insert(TenantAgg {
+            seqs: Vec::new(),
+            pending: Vec::new(),
+            bytes: 0,
+        });
+        e.seqs.push(b.tenant_seq);
+        if b.state == BatchState::Pending {
+            e.pending.push(b.tenant_seq);
+        }
+        e.bytes += b.payload.len() as i64;
     }
     drop(rows);
     drop(stmt);
 
-    for (tenant, (count, min_seq, max_seq, retained_bytes)) in &per_tenant {
-        // Retained sequence must be a consecutive suffix (no gaps), which also
-        // catches a tampered tenant attribution.
-        if *max_seq - *min_seq + 1 != *count {
-            return Err(Error::new(
-                ErrorKind::Corrupt,
-                format!(
-                    "tenant {tenant} tenant_seq not consecutive: min {min_seq}, max {max_seq}, count {count}"
-                ),
-            ));
-        }
-        let (bytes, seq): (i64, i64) = conn
+    for (tenant, agg) in &mut per_tenant {
+        agg.seqs.sort_unstable();
+        agg.pending.sort_unstable();
+
+        let (bytes, high_water): (i64, i64) = conn
             .query_row(
                 "SELECT COALESCE((SELECT bytes FROM tenant_usage WHERE tenant = ?1), 0), \
                         COALESCE((SELECT seq FROM tenant_usage WHERE tenant = ?1), 0)",
@@ -828,17 +848,47 @@ fn verify_integrity(conn: &Connection) -> Result<()> {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .map_err(Error::from_sqlite)?;
-        if bytes != *retained_bytes {
+
+        // (1) Every retained sequence is at or below the high-water mark.
+        let max_seq = agg.seqs.last().copied().unwrap_or(0);
+        if max_seq > high_water {
             return Err(Error::new(
                 ErrorKind::Corrupt,
-                format!("tenant {tenant} usage bytes {bytes} != retained {retained_bytes}"),
+                format!(
+                    "tenant {tenant} retained tenant_seq {max_seq} exceeds usage seq {high_water}"
+                ),
             ));
         }
-        if seq != *max_seq {
+        // (2) Retained bytes reconcile exactly.
+        if agg.bytes != bytes {
             return Err(Error::new(
                 ErrorKind::Corrupt,
-                format!("tenant {tenant} usage seq {seq} != max tenant_seq {max_seq}"),
+                format!(
+                    "tenant {tenant} usage bytes {bytes} != retained {}",
+                    agg.bytes
+                ),
             ));
+        }
+        // (3) Pending rows cover [first_pending, high_water] (they end at the
+        // high-water mark; held rows may fill gaps in between or sit sparse
+        // below). No pending rows (all retained are held) is legitimate.
+        if let Some(&first_pending) = agg.pending.first() {
+            // `agg.seqs` is sorted and unique; the retained suffix from
+            // `first_pending` must be exactly the contiguous run up to
+            // `high_water`.
+            let idx = agg.seqs.partition_point(|&s| s < first_pending);
+            let above = &agg.seqs[idx..];
+            if above.first() != Some(&first_pending)
+                || above.last() != Some(&high_water)
+                || above.len() as i64 != high_water - first_pending + 1
+            {
+                return Err(Error::new(
+                    ErrorKind::Corrupt,
+                    format!(
+                        "tenant {tenant} retained sequence has a gap in [{first_pending}, {high_water}]"
+                    ),
+                ));
+            }
         }
     }
 
@@ -1077,25 +1127,35 @@ fn commit_progress(conn: &mut Connection, group: Vec<Command>, inner: &Arc<Inner
             Command::Append(_) => unreachable!("progress phase has no appends"),
         };
         match step {
-            Ok(prep) => match tx.commit() {
-                Ok(()) => {
-                    inner.syncs.fetch_add(1, Ordering::SeqCst);
-                    preps.push(prep);
+            Ok(prep) => {
+                // A progress COMMIT failure is ambiguous (we cannot know whether
+                // it committed): fault the partition exactly like the append
+                // path, rather than treating any kind as a recoverable refusal.
+                if let Err(e) =
+                    failpoint::maybe_trigger(&inner.failpoint, Failpoint::ProgressCommitError)
+                {
+                    drop(tx);
+                    inner.faulted.store(true, Ordering::SeqCst);
+                    reply_all_err(group, e);
+                    return false;
                 }
-                Err(e) => {
-                    let e = Error::from_sqlite(e);
-                    if e.kind == ErrorKind::Full {
-                        // Capacity refusal at COMMIT: rolled back, stay live.
-                        preps.push(Prep::Reject(e));
-                    } else {
+                match tx.commit() {
+                    Ok(()) => {
+                        inner.syncs.fetch_add(1, Ordering::SeqCst);
+                        preps.push(prep);
+                    }
+                    Err(e) => {
+                        let e = Error::from_sqlite(e);
                         inner.faulted.store(true, Ordering::SeqCst);
                         reply_all_err(group, e);
                         return false;
                     }
                 }
-            },
+            }
             Err(e) if e.kind == ErrorKind::Full => {
-                // SQLITE_FULL already rolled back the transaction; stay live.
+                // Pre-commit SQLITE_FULL (during the statement) already rolled
+                // back the transaction: a recoverable capacity refusal, the
+                // partition stays live.
                 drop(tx);
                 preps.push(Prep::Reject(e));
             }

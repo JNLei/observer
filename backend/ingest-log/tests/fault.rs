@@ -156,6 +156,46 @@ fn multiwaiter_commit_error_no_success() {
 }
 
 #[test]
+fn progress_commit_error_faults_partition() {
+    // A progress COMMIT failure is ambiguous: it must fault the partition
+    // exactly like the append path, and further progress must be refused until
+    // reopen.
+    let dir = common::temp_dir("progress-commit");
+    let path = common::db_path(&dir, "p");
+    let opts = OpenOptions {
+        failpoint: Some(FailpointConfig::at(Failpoint::ProgressCommitError, 1)),
+        ..OpenOptions::default()
+    };
+    let log = SqliteLog::open(&path, &opts).unwrap();
+    log.append(common::batch(1, test_payload(1, 1))).unwrap();
+
+    let err = log.checkpoint("consumer-1", 1).unwrap_err();
+    assert_eq!(
+        err.kind,
+        ErrorKind::CommitFailed,
+        "progress COMMIT must fault"
+    );
+    assert!(
+        log.stats().faulted,
+        "progress commit error must latch the partition"
+    );
+
+    // Further progress is refused while faulted.
+    let err = log.retire(1).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Faulted);
+
+    // The committed append is still readable; the failed checkpoint is absent.
+    let got = log.read(0, usize::MAX).unwrap();
+    assert_eq!(got.len(), 1);
+
+    drop(log);
+    let log2 = SqliteLog::open(&path, &OpenOptions::default()).unwrap();
+    assert!(!log2.stats().faulted, "reopen clears the latch");
+    log2.checkpoint("consumer-1", 1).unwrap();
+    common::cleanup(&dir);
+}
+
+#[test]
 fn multiwaiter_sync_error_durable_but_unacknowledged() {
     // One injected post-commit sync failure withholds success from every
     // waiter, but the whole group is durable and survives reopen.
