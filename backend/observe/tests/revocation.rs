@@ -6,6 +6,7 @@ mod common;
 use common::*;
 use observer_ingest_log::{BatchState, IngestLog, SqliteLog};
 use observer_observe::authority::{Action, Capture, Key};
+use std::sync::Arc;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn revoke_holds_committed_and_blocks_new() {
@@ -97,25 +98,26 @@ fn revocation_survives_restart() {
     assert_eq!(batches[0].0.state, BatchState::Held);
 }
 
-#[test]
-fn commit_guard_rejects_inflight_append_during_revoke() {
-    let dir = TempDir::new();
-    let p = provision(&dir.0, Capture::Full);
-    let app =
-        observer_observe::ingest::App::open(&dir.0, observer_observe::Config::default()).unwrap();
-    let (tenant_id, credential_id) = app
-        .authority()
-        .resolve(&p.tenant, &p.credential_id)
-        .unwrap();
-
+/// Run the synchronized commit-guard race on one signal log: enqueue an append
+/// while its writer is stalled by the revoke barrier, revoke, release, and
+/// assert the commit-time guard rejects the append and nothing is committed.
+fn commit_guard_race(
+    log: &Arc<observer_ingest_log::SqliteLog>,
+    authority: &observer_observe::authority::Authority,
+    owner_key: &Key,
+    tenant: &str,
+    public_id: &str,
+    tenant_id: u64,
+    credential_id: u64,
+) {
     // Stall the writer by holding its exclusive revoke barrier.
-    let barrier = app.logs().revoke_barrier();
+    let barrier = log.revoke_barrier();
 
     // Enqueue an append from another thread; it blocks until the writer runs.
     let (tx, rx) = std::sync::mpsc::channel();
-    let logs = app.logs().clone();
+    let log2 = log.clone();
     let handle = std::thread::spawn(move || {
-        let r = logs.append(observer_ingest_log::Batch {
+        let r = log2.append(observer_ingest_log::Batch {
             tenant: tenant_id,
             credential: credential_id,
             policy_version: 1,
@@ -127,10 +129,7 @@ fn commit_guard_rejects_inflight_append_during_revoke() {
 
     // Revoke while the append is in flight: the writer is stalled, so the
     // commit-time guard has not yet run.
-    let owner_key = Key::from_token(&p.owner_token).unwrap();
-    app.authority()
-        .revoke(&owner_key, &p.tenant, &p.credential_id)
-        .unwrap();
+    authority.revoke(owner_key, tenant, public_id).unwrap();
 
     // Release: the writer now runs the guard, which sees revoked_at set.
     drop(barrier);
@@ -145,7 +144,7 @@ fn commit_guard_rejects_inflight_append_during_revoke() {
     handle.join().unwrap();
 
     // Nothing durable committed for that credential.
-    let page = app.logs().read(1, usize::MAX).unwrap();
+    let page = log.read(1, usize::MAX).unwrap();
     assert!(page.is_empty(), "guard-barred append was committed");
 }
 

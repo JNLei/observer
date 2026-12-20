@@ -140,6 +140,8 @@ pub struct Config {
     /// Maximum concurrent durable commits **per signal**. The two signals get
     /// independent capacity so a stalled writer on one never blocks the other.
     pub commit_concurrency: usize,
+    /// Tokio async worker threads for the service runtime.
+    pub worker_threads: usize,
     /// Global admission: concurrent requests and in-flight bytes.
     pub admission_global_requests: usize,
     pub admission_global_bytes: usize,
@@ -148,6 +150,35 @@ pub struct Config {
     pub admission_tenant_bytes: usize,
     /// Absolute body-read deadline.
     pub body_timeout: Duration,
+}
+
+impl Config {
+    /// Blocking-pool size for the service runtime.
+    ///
+    /// A request uses the blocking pool one stage at a time — authorize, decode,
+    /// durable append — never more than one slot at once, and the connection
+    /// semaphore caps in-flight requests at [`Config::max_connections`]. That
+    /// base is enough on its own; the extra per-signal commit permits and
+    /// decoder slots are explicit headroom so a stalled writer can never pin
+    /// the pool and starve the other signal or authorization.
+    pub fn max_blocking_threads(&self) -> usize {
+        self.max_connections
+            .saturating_add(2 * self.commit_concurrency)
+            .saturating_add(self.max_decoders)
+    }
+}
+
+/// Build the Tokio runtime used by `serve`, sized from [`Config`] so the
+/// blocking pool can never be exhausted by committed-but-blocked appends.
+/// Shared with tests so they exercise the exact same runtime shape as the
+/// binary.
+pub fn build_runtime(cfg: &Config) -> Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(cfg.worker_threads)
+        .max_blocking_threads(cfg.max_blocking_threads())
+        .enable_all()
+        .build()
+        .map_err(|_| Error::Internal)
 }
 
 impl Default for Config {
@@ -160,6 +191,7 @@ impl Default for Config {
             max_connections: 32,
             max_decoders: 4,
             commit_concurrency: 8,
+            worker_threads: 4,
             admission_global_requests: 64,
             admission_global_bytes: 128 * 1024 * 1024,
             admission_tenant_requests: 16,

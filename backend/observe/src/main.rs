@@ -9,7 +9,7 @@ use std::{
     env, fs::OpenOptions, net::SocketAddr, os::unix::fs::OpenOptionsExt, path::PathBuf, sync::Arc,
 };
 
-use observer_observe::{authority::Authority, ingest, Config, Error, Result};
+use observer_observe::{authority::Authority, build_runtime, ingest, Config, Error, Result};
 use tokio::net::TcpListener;
 
 fn main() {
@@ -51,13 +51,9 @@ fn run() -> Result<()> {
         return Err(Error::Invalid);
     }
 
-    let app = Arc::new(ingest::App::open(&dir, Config::default())?);
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(4)
-        .max_blocking_threads(4)
-        .enable_all()
-        .build()
-        .map_err(|_| Error::Internal)?;
+    let cfg = Config::default();
+    let app = Arc::new(ingest::App::open(&dir, cfg.clone())?);
+    let runtime = build_runtime(&cfg)?;
     runtime.block_on(async {
         let listener = TcpListener::bind(addr).await?;
         println!("LISTENING {}", listener.local_addr()?);

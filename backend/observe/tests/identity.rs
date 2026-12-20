@@ -280,15 +280,15 @@ fn reopen_reconciles_holds_after_revoke_without_hold() {
         .resolve(&p.tenant, &p.credential_id)
         .unwrap();
 
-    app.logs()
-        .append(Batch {
-            tenant: tenant_id,
-            credential: credential_id,
-            policy_version: 1,
-            n: 1,
-            payload: vec![1, 2, 3, 4],
-        })
-        .unwrap();
+    let batch = Batch {
+        tenant: tenant_id,
+        credential: credential_id,
+        policy_version: 1,
+        n: 1,
+        payload: vec![1, 2, 3, 4],
+    };
+    app.logs().append(batch.clone()).unwrap();
+    app.spans().append(batch).unwrap();
 
     // Revoke WITHOUT holding (simulates a crash between revoke and hold).
     let owner_key = Key::from_token(&p.owner_token).unwrap();
@@ -300,12 +300,17 @@ fn reopen_reconciles_holds_after_revoke_without_hold() {
     let page = app.logs().read(1, usize::MAX).unwrap();
     assert_eq!(page[0].state, BatchState::Pending);
 
-    // "Crash" and reopen: reconcile_holds must hold the committed batch.
+    // "Crash" and reopen: reconcile_holds must hold the committed batches on
+    // both signals.
     drop(app);
     let app = observer_observe::ingest::App::open(&dir.0, Config::default()).unwrap();
-    let page = app.logs().read(1, usize::MAX).unwrap();
-    assert_eq!(page.len(), 1);
-    assert_eq!(page[0].state, BatchState::Held);
-    assert_eq!(page[0].tenant, tenant_id);
-    assert_eq!(page[0].credential, credential_id);
+    let logs = app.logs().read(1, usize::MAX).unwrap();
+    let spans = app.spans().read(1, usize::MAX).unwrap();
+    assert_eq!(logs.len(), 1);
+    assert_eq!(spans.len(), 1);
+    for page in [&logs[0], &spans[0]] {
+        assert_eq!(page.state, BatchState::Held);
+        assert_eq!(page.tenant, tenant_id);
+        assert_eq!(page.credential, credential_id);
+    }
 }

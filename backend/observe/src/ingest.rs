@@ -335,9 +335,14 @@ async fn ingest(
     .map_err(|_| Error::Internal)??;
 
     // An empty or all-rejected request commits nothing: never write a durable
-    // empty batch.
+    // empty batch. The response still carries accurate record-count headers.
     if prepared.accepted == 0 {
-        return Ok(ok_response(signal, prepared.rejected, is_json));
+        return Ok(with_headers(
+            ok_response(signal, prepared.rejected, is_json),
+            prepared.accepted,
+            prepared.rejected,
+            0,
+        ));
     }
 
     // Bound per-signal commit concurrency (503 on exhaustion), then reserve
@@ -382,15 +387,24 @@ async fn ingest(
     .map_err(|_| Error::Internal)?
     .map_err(map_log_error)?;
 
-    let mut resp = ok_response(signal, prepared.rejected, is_json);
+    Ok(with_headers(
+        ok_response(signal, prepared.rejected, is_json),
+        prepared.accepted,
+        prepared.rejected,
+        prepared.accepted,
+    ))
+}
+
+/// Attach the accepted/rejected/durable record-count headers to a reply.
+fn with_headers(mut resp: Reply, accepted: usize, rejected: usize, durable: usize) -> Reply {
     for (name, value) in [
-        ("x-observe-accepted-records", prepared.accepted),
-        ("x-observe-rejected-records", prepared.rejected),
-        ("x-observe-durable-records", prepared.accepted),
+        ("x-observe-accepted-records", accepted),
+        ("x-observe-rejected-records", rejected),
+        ("x-observe-durable-records", durable),
     ] {
         resp.headers_mut().insert(name, value.into());
     }
-    Ok(resp)
+    resp
 }
 
 fn prepare(

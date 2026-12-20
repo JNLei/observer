@@ -9,6 +9,9 @@ use observer_observe::authority::Capture;
 use observer_observe::stored::{CaptureStatus, SIGNAL_LOGS, SIGNAL_SPANS};
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
+use opentelemetry_proto::tonic::common::v1::{any_value, AnyValue, EntityRef};
+use opentelemetry_proto::tonic::logs::v1::{ResourceLogs, ScopeLogs};
+use opentelemetry_proto::tonic::resource::v1::Resource;
 use prost::Message;
 
 fn file_contains(path: &std::path::Path, needle: &str) -> bool {

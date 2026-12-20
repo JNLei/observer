@@ -2,12 +2,16 @@
 //!
 //! Two independent transformations run on the decoded request, in this order:
 //!
-//! 1. **Redaction** (always, every capture mode): every string value — log
-//!    bodies, attribute values, span names, status messages, event and link
-//!    details, exception messages — is compared against the configured blocked
+//! 1. **Redaction** (always, every capture mode): every **string** value — log
+//!    bodies, attribute values, resource entity-ref keys, scope name/version,
+//!    schema URLs, span names, status messages, event and link details,
+//!    exception messages — is compared against the configured blocked
 //!    substrings and replaced with a marker. It recurses into nested
 //!    `ArrayValue` and `KvListValue` values, closing the nested-map/array
-//!    redaction gap the A3 exercise demonstrated.
+//!    redaction gap the A3 exercise demonstrated. Opaque `BytesValue` payloads
+//!    and numeric/bool scalars are not substring-scanned: they are withheld
+//!    under metadata-only (bodies/attributes/entities are cleared) and
+//!    preserved verbatim under full capture.
 //! 2. **Capture withholding** (metadata-only only): content fields are
 //!    withheld (bodies, attribute values, resource/scope, span names, events,
 //!    links, status messages) and the record is marked withheld.
@@ -81,6 +85,7 @@ pub fn redact_anyvalue(v: &mut AnyValue, cfg: &RedactionConfig) -> bool {
             }
             hit
         }
+        // Opaque bytes and non-string scalars carry no substring to scan.
         any_value::Value::BytesValue(_)
         | any_value::Value::IntValue(_)
         | any_value::Value::DoubleValue(_)
@@ -110,7 +115,22 @@ fn redact_kvlist(attrs: &mut [KeyValue], cfg: &RedactionConfig) -> bool {
 
 pub fn redact_resource(res: &mut Option<Resource>, cfg: &RedactionConfig) -> bool {
     res.as_mut()
-        .map(|r| redact_kvlist(&mut r.attributes, cfg))
+        .map(|r| {
+            let mut hit = redact_kvlist(&mut r.attributes, cfg);
+            // Entity refs are typed strings (schema URL and id/description
+            // keys); redact them like any other string field.
+            for er in r.entity_refs.iter_mut() {
+                hit |= cfg.redact_string(&mut er.schema_url);
+                hit |= cfg.redact_string(&mut er.r#type);
+                for k in er.id_keys.iter_mut() {
+                    hit |= cfg.redact_string(k);
+                }
+                for k in er.description_keys.iter_mut() {
+                    hit |= cfg.redact_string(k);
+                }
+            }
+            hit
+        })
         .unwrap_or(false)
 }
 
