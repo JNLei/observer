@@ -1,0 +1,163 @@
+//! p1-bench: generator, durable recording sink and reconciler for the P1
+//! Collector comparison rig. One binary, three subcommands, no Observer product
+//! code. Loopback and temporary directories only.
+
+mod gen;
+mod reconcile;
+mod record;
+mod sink;
+mod wire;
+
+use anyhow::{anyhow, bail, Result};
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+fn parse_args() -> Result<(String, HashMap<String, Vec<String>>)> {
+    let mut it = std::env::args().skip(1);
+    let command = it
+        .next()
+        .ok_or_else(|| anyhow!("usage: p1-bench <gen|sink|reconcile> [--flag value]..."))?;
+    let mut flags: HashMap<String, Vec<String>> = HashMap::new();
+    let mut current: Option<String> = None;
+    for arg in it {
+        if let Some(rest) = arg.strip_prefix("--") {
+            if let Some((k, v)) = rest.split_once('=') {
+                flags.entry(k.to_string()).or_default().push(v.to_string());
+                current = None;
+            } else {
+                current = Some(rest.to_string());
+                flags.entry(rest.to_string()).or_default();
+            }
+        } else if let Some(k) = current.take() {
+            flags.entry(k).or_default().push(arg);
+        } else {
+            bail!("unexpected positional argument {arg}");
+        }
+    }
+    Ok((command, flags))
+}
+
+fn one(flags: &HashMap<String, Vec<String>>, key: &str) -> Option<String> {
+    flags.get(key).and_then(|v| v.last().cloned())
+}
+
+fn required(flags: &HashMap<String, Vec<String>>, key: &str) -> Result<String> {
+    one(flags, key).ok_or_else(|| anyhow!("missing --{key}"))
+}
+
+fn parse<T: std::str::FromStr>(
+    flags: &HashMap<String, Vec<String>>,
+    key: &str,
+    default: T,
+) -> Result<T> {
+    match one(flags, key) {
+        Some(v) => v.parse().map_err(|_| anyhow!("invalid --{key} value {v}")),
+        None => Ok(default),
+    }
+}
+
+fn main() -> Result<()> {
+    let (command, flags) = parse_args()?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    match command.as_str() {
+        "gen" => runtime.block_on(gen::run(gen::GenArgs {
+            run: required(&flags, "run")?,
+            seed: parse(&flags, "seed", 0u64)?,
+            arm: required(&flags, "arm")?,
+            tenant: required(&flags, "tenant")?,
+            signal: required(&flags, "signal")?,
+            records: parse(&flags, "records", 1u64)?,
+            batch: parse(&flags, "batch", 100usize)?,
+            endpoint: required(&flags, "endpoint")?,
+            ledger: PathBuf::from(required(&flags, "ledger")?),
+            token: one(&flags, "token"),
+            concurrency: parse(&flags, "concurrency", 4usize)?,
+            rate: one(&flags, "rate")
+                .map(|v| v.parse::<f64>().map_err(|e| anyhow!("invalid --rate: {e}")))
+                .transpose()?,
+            gzip: parse(&flags, "gzip", false)?,
+        })),
+        "sink" => runtime.block_on(sink::run(sink::SinkArgs {
+            db: PathBuf::from(required(&flags, "db")?),
+            listen: required(&flags, "listen")?,
+            control: required(&flags, "control")?,
+            mode: one(&flags, "mode").unwrap_or_else(|| "ok".to_string()),
+            tenant_a: one(&flags, "tenant-a"),
+            tenant_b: one(&flags, "tenant-b"),
+            reject_modulus: parse(&flags, "reject-modulus", 0u64)?,
+        })),
+        "reconcile" => {
+            let seed: u64 = parse(&flags, "seed", 0)?;
+            let arm = required(&flags, "arm")?;
+            let reject_modulus: u64 = parse(&flags, "reject-modulus", 0)?;
+            let output = required(&flags, "output")?;
+            let ledger_files = flags.get("ledger").cloned().unwrap_or_default();
+            if ledger_files.is_empty() {
+                bail!("reconcile requires at least one --ledger path");
+            }
+            let mut intents = Vec::new();
+            let mut results = Vec::new();
+            for path in &ledger_files {
+                let text = std::fs::read_to_string(path)
+                    .map_err(|e| anyhow!("reading ledger {path}: {e}"))?;
+                for line in text.lines() {
+                    let line = line.trim();
+                    if line.is_empty() {
+                        continue;
+                    }
+                    let doc: serde_json::Value = serde_json::from_str(line)
+                        .map_err(|e| anyhow!("parsing ledger line in {path}: {e}"))?;
+                    let kind = doc.get("kind").and_then(|k| k.as_str()).unwrap_or("");
+                    match kind {
+                        "intent" => intents.push(reconcile::Intent {
+                            tenant: doc["tenant"].as_str().unwrap_or("").to_string(),
+                            signal: doc["signal"].as_str().unwrap_or("").to_string(),
+                            first_seq: doc["first_seq"].as_u64().unwrap_or(0),
+                            last_seq: doc["last_seq"].as_u64().unwrap_or(0),
+                        }),
+                        "result" => results.push(reconcile::ResultLine {
+                            tenant: doc["tenant"].as_str().unwrap_or("").to_string(),
+                            signal: doc["signal"].as_str().unwrap_or("").to_string(),
+                            first_seq: doc["first_seq"].as_u64().unwrap_or(0),
+                            last_seq: doc["last_seq"].as_u64().unwrap_or(0),
+                            http_status: doc["http_status"].as_u64().unwrap_or(0) as u16,
+                            rejected: doc["rejected"].as_u64().unwrap_or(0) as usize,
+                            outcome: doc["outcome"].as_str().unwrap_or("unknown").to_string(),
+                        }),
+                        other => bail!("unknown ledger line kind {other:?} in {path}"),
+                    }
+                }
+            }
+            let db_path = required(&flags, "db")?;
+            let conn = rusqlite::Connection::open_with_flags(
+                &db_path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .map_err(|e| anyhow!("opening sink db {db_path}: {e}"))?;
+            let mut stmt = conn
+                .prepare("SELECT tenant, signal, seq, content FROM deliveries ORDER BY id")
+                .map_err(|e| anyhow!("querying sink db: {e}"))?;
+            let deliveries = stmt
+                .query_map([], |row| {
+                    Ok(reconcile::Delivery {
+                        tenant: row.get(0)?,
+                        signal: row.get(1)?,
+                        seq: row.get::<_, i64>(2)? as u64,
+                        content: row.get(3)?,
+                    })
+                })
+                .map_err(|e| anyhow!("reading sink db: {e}"))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| anyhow!("reading sink db rows: {e}"))?;
+            let verdict =
+                reconcile::reconcile(seed, &arm, reject_modulus, &intents, &results, &deliveries);
+            let out = serde_json::to_string_pretty(&verdict)?;
+            std::fs::write(&output, format!("{out}\n"))?;
+            println!("{out}");
+            Ok(())
+        }
+        other => bail!("unknown command {other}"),
+    }
+}

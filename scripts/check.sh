@@ -38,4 +38,5 @@ cargo build --locked --workspace
 )
 python3 -m py_compile benchmarks/ingest/otlp/*.py
 python3 -m py_compile benchmarks/ingest/harness.py benchmarks/ingest/tests/test_conformance.py
+python3 -m py_compile benchmarks/ingest/p1/run.py
 python3 -m unittest discover -s benchmarks/ingest/tests -v

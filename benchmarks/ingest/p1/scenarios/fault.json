@@ -1,0 +1,14 @@
+{
+  "name": "fault",
+  "description": "Process- and protocol-level faults: sink blocked, ACK until N, SIGKILL the Collector, restart, drain (fault 1); A0 blocked sink gives no success; sink partial rejection by modulus; sink commit-then-drop-reply (duplicate risk after ambiguous replies).",
+  "seed": 42,
+  "records_per_signal": 200,
+  "batch_size": 50,
+  "faults": [
+    "blocked_sink_sigkill_restart_drain",
+    "a0_blocked_no_success",
+    "partial_reject_modulus",
+    "commit_then_drop_reply"
+  ],
+  "arms": ["a1", "a2", "a3"]
+}

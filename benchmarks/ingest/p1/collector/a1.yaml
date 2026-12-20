@@ -1,0 +1,50 @@
+# A1: durable Collector. file_storage/p1 backs the exporter queue, so an
+# enqueue ACK is durable across process kill while the sink is blocked.
+extensions:
+  file_storage/p1:
+    directory: "${env:P1_QUEUE_DIR}"
+    create_directory: true
+    fsync: true
+    recreate: false
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: "127.0.0.1:${env:P1_OTLP_PORT}"
+        max_request_body_size: 16777216
+exporters:
+  otlp_http/sink:
+    endpoint: "http://127.0.0.1:${env:P1_SINK_PORT}"
+    compression: gzip
+    timeout: 5s
+    sending_queue:
+      enabled: true
+      sizer: requests
+      queue_size: 1000
+      num_consumers: 1
+      storage: file_storage/p1
+      wait_for_result: false
+      block_on_overflow: false
+    retry_on_failure:
+      enabled: true
+      initial_interval: 5s
+      max_interval: 30s
+      max_elapsed_time: 0s
+service:
+  extensions: [file_storage/p1]
+  telemetry:
+    metrics:
+      level: normal
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 127.0.0.1
+                port: ${env:P1_METRICS_PORT}
+  pipelines:
+    logs:
+      receivers: [otlp]
+      exporters: [otlp_http/sink]
+    traces:
+      receivers: [otlp]
+      exporters: [otlp_http/sink]

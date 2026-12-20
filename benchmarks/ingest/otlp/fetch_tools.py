@@ -49,11 +49,18 @@ if __name__ == "__main__":
     machine = {"x86_64": "amd64", "aarch64": "arm64"}.get(platform.machine(), platform.machine())
     if (system, machine) not in ARCHIVES:
         raise SystemExit("Supported trial hosts are macOS and Linux on amd64 and arm64")
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--only", choices=("collector", "loki"), default=None,
+                        help="install only one pinned tool")
+    args = parser.parse_args()
     loki, collector = ARCHIVES[system, machine]
     BIN.mkdir(parents=True, exist_ok=True)
     base = "https://github.com"
-    member = f"loki-{system}-{machine}"
-    install("loki", f"{base}/grafana/loki/releases/download/v3.7.10/{member}.zip", member, loki)
-    asset = f"otelcol-contrib_0.165.0_{system}_{machine}.tar.gz"
-    install("otelcol-contrib", f"{base}/open-telemetry/opentelemetry-collector-releases/releases/download/v0.165.0/{asset}",
-            "otelcol-contrib", collector)
+    if args.only in (None, "loki"):
+        member = f"loki-{system}-{machine}"
+        install("loki", f"{base}/grafana/loki/releases/download/v3.7.10/{member}.zip", member, loki)
+    if args.only in (None, "collector"):
+        asset = f"otelcol-contrib_0.165.0_{system}_{machine}.tar.gz"
+        install("otelcol-contrib", f"{base}/open-telemetry/opentelemetry-collector-releases/releases/download/v0.165.0/{asset}",
+                "otelcol-contrib", collector)
