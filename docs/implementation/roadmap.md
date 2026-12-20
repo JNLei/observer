@@ -1,7 +1,7 @@
 # Implementation roadmap
 
 This is an implementation plan, not an architectural decision record or a
-release commitment. The [v0.5.1 architecture](../architecture/AI_Native_Observability_Architecture_Spec_v0.5.1.md)
+release commitment. The [v0.6 architecture](../architecture/AI_Native_Observability_Architecture_Spec_v0.6.md)
 remains authoritative. Milestones are independently verifiable increments;
 the listed dependencies must be available before integrating a later slice.
 The complete acceptance tests apply to the finished capabilities, not merely
@@ -31,6 +31,32 @@ External agents must be able to use it without the built-in runtime. Evidence,
 hypotheses and verified conclusions remain distinct. No public evidence schema
 is frozen by this plan. S01–S14 and TEST-042–055 apply when their respective
 features are enabled; their tests are not waived by the milestone sequence.
+
+## v0.6 revision — phases, requirements and tests
+
+The [v0.6 architecture](../architecture/AI_Native_Observability_Architecture_Spec_v0.6.md)
+adds a documentation-only revision: REQ-040–REQ-047, ADR-017–ADR-023 (files in
+[`docs/adr/`](../adr/)) and TEST-056–TEST-068 (all NOT RUN), plus spec Sections
+27–31. Its phased plan maps onto these milestones without renumbering them, and
+M3 authorization remains a prerequisite throughout.
+
+| v0.6 phase | Extends milestone(s) | Exit |
+| --- | --- | --- |
+| P1 ingest log and typed schema (logs/spans) | M2, M4, M5 | TEST-056–061, 063, 066; TEST-062 (logs, spans); TEST-038; logs/spans peer run |
+| P2 storage candidates and layouts | M2, M4 | TEST-064, G2; logs/spans peer run |
+| P3 investigation API | M6 | TEST-065, small agent pilot |
+| P4 metrics path and exemplars | M4 | TEST-045, TEST-062 (metrics), scored peer run |
+| P5 LLM run projection and evaluation writes | M7, M8 | TEST-016, 031, 046, TEST-062 (LLM runs), scored peer run |
+| P6 integrated mixed load and recovery | M9 | TEST-067 |
+| P7 held-out agent comparison | M9 | TEST-068 |
+
+P1 and P2 pin a provisional peer version and baseline before their exploratory
+(unscored) peer comparisons, which test commit and storage cost early. G4 (peer
+latency objectives, pinned versions, machine) supersedes the provisional pin and
+is an entry condition for the first scored peer run (P4 onward); G5 (held-out set
+and spending) is an entry condition for P7. TEST-038 (Rust/Go language gate) runs
+on the P1/P2 owned-backend slice before broad language commitment, as in M2. See
+the [evaluation plan](evaluation-plan.md) for the peer and agent gate procedures.
 
 ## M0 — Repository foundation
 

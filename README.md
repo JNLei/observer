@@ -2,7 +2,7 @@
 
 This repository contains an early repository foundation, not a working
 observability platform. The intended architecture is described by the
-[authoritative v0.5.1 specification](docs/architecture/AI_Native_Observability_Architecture_Spec_v0.5.1.md).
+[authoritative v0.6 specification](docs/architecture/AI_Native_Observability_Architecture_Spec_v0.6.md).
 The repository includes a local process-liveness endpoint and two Rust/Go
 benchmark paths. The production-shaped slice sends generated OTLP logs through
 an OpenTelemetry Collector disk queue to matched receivers and a single-node
