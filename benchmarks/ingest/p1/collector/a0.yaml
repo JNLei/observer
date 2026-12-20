@@ -1,0 +1,34 @@
+# A0: cost floor. Queue and retry off, so the exporter sends synchronously and
+# the receiver ACK is the downstream sink's ACK. A blocked sink yields no 200.
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: "127.0.0.1:${env:P1_OTLP_PORT}"
+        max_request_body_size: 16777216
+exporters:
+  otlp_http/sink:
+    endpoint: "http://127.0.0.1:${env:P1_SINK_PORT}"
+    compression: gzip
+    timeout: 5s
+    sending_queue:
+      enabled: false
+    retry_on_failure:
+      enabled: false
+service:
+  telemetry:
+    metrics:
+      level: normal
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 127.0.0.1
+                port: ${env:P1_METRICS_PORT}
+  pipelines:
+    logs:
+      receivers: [otlp]
+      exporters: [otlp_http/sink]
+    traces:
+      receivers: [otlp]
+      exporters: [otlp_http/sink]

@@ -1,0 +1,146 @@
+# A3 (proposed): strongest config-only control. Per-tenant bearer auth,
+# memory limiter, value redaction, and per-tenant trusted-tenant + stable
+# record-ID stamping before the exporter, with one pipeline and storage
+# directory per tenant. The transform overwrites nothing it trusts from the
+# client: it stamps observer.tenant from the authenticated pipeline (ignoring
+# the record's bench.tenant claim) and a bench.record_id generated once and
+# replayed verbatim by the persistent queue.
+#
+# KNOWN LIMIT: the pinned redactionprocessor masks matched values only in
+# top-level record attributes, the log body, span-event attributes and resource
+# attributes. It does NOT recurse into nested map/array attribute values, so a
+# secret inside a nested map/array would reach the queue unredacted. The
+# synthetic corpus therefore keeps secrets out of nested values, and the
+# redaction_breach finding is meaningful only for the masked locations, not for
+# nested ones.
+extensions:
+  bearertokenauth/a:
+    token: "${env:P1_TOKEN_A}"
+  bearertokenauth/b:
+    token: "${env:P1_TOKEN_B}"
+  file_storage/a:
+    directory: "${env:P1_QUEUE_DIR}/a"
+    create_directory: true
+    fsync: true
+    recreate: false
+  file_storage/b:
+    directory: "${env:P1_QUEUE_DIR}/b"
+    create_directory: true
+    fsync: true
+    recreate: false
+receivers:
+  otlp/a:
+    protocols:
+      http:
+        endpoint: "127.0.0.1:${env:P1_OTLP_PORT_A}"
+        max_request_body_size: 16777216
+        auth:
+          authenticator: bearertokenauth/a
+  otlp/b:
+    protocols:
+      http:
+        endpoint: "127.0.0.1:${env:P1_OTLP_PORT_B}"
+        max_request_body_size: 16777216
+        auth:
+          authenticator: bearertokenauth/b
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 256
+    spike_limit_mib: 64
+  redaction:
+    allow_all_keys: true
+    blocked_values:
+      - "p1-secret-[0-9a-f]+"
+    summary: debug
+  transform/a:
+    error_mode: propagate
+    log_statements:
+      - context: log
+        statements:
+          - set(attributes["bench.record_id"], UUID())
+          - set(attributes["observer.tenant"], "a")
+    trace_statements:
+      - context: span
+        statements:
+          - set(attributes["bench.record_id"], UUID())
+          - set(attributes["observer.tenant"], "a")
+  transform/b:
+    error_mode: propagate
+    log_statements:
+      - context: log
+        statements:
+          - set(attributes["bench.record_id"], UUID())
+          - set(attributes["observer.tenant"], "b")
+    trace_statements:
+      - context: span
+        statements:
+          - set(attributes["bench.record_id"], UUID())
+          - set(attributes["observer.tenant"], "b")
+exporters:
+  otlp_http/a:
+    endpoint: "http://127.0.0.1:${env:P1_SINK_PORT}"
+    headers:
+      Authorization: "Bearer ${env:P1_TOKEN_A}"
+    compression: gzip
+    timeout: 5s
+    sending_queue:
+      enabled: true
+      sizer: requests
+      queue_size: 1000
+      num_consumers: 1
+      storage: file_storage/a
+      wait_for_result: false
+      block_on_overflow: false
+    retry_on_failure:
+      enabled: true
+      initial_interval: 5s
+      max_interval: 30s
+      max_elapsed_time: 0s
+  otlp_http/b:
+    endpoint: "http://127.0.0.1:${env:P1_SINK_PORT}"
+    headers:
+      Authorization: "Bearer ${env:P1_TOKEN_B}"
+    compression: gzip
+    timeout: 5s
+    sending_queue:
+      enabled: true
+      sizer: requests
+      queue_size: 1000
+      num_consumers: 1
+      storage: file_storage/b
+      wait_for_result: false
+      block_on_overflow: false
+    retry_on_failure:
+      enabled: true
+      initial_interval: 5s
+      max_interval: 30s
+      max_elapsed_time: 0s
+service:
+  extensions: [bearertokenauth/a, bearertokenauth/b, file_storage/a, file_storage/b]
+  telemetry:
+    metrics:
+      level: normal
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 127.0.0.1
+                port: ${env:P1_METRICS_PORT}
+  pipelines:
+    logs/a:
+      receivers: [otlp/a]
+      processors: [memory_limiter, redaction, transform/a]
+      exporters: [otlp_http/a]
+    traces/a:
+      receivers: [otlp/a]
+      processors: [memory_limiter, redaction, transform/a]
+      exporters: [otlp_http/a]
+    logs/b:
+      receivers: [otlp/b]
+      processors: [memory_limiter, redaction, transform/b]
+      exporters: [otlp_http/b]
+    traces/b:
+      receivers: [otlp/b]
+      processors: [memory_limiter, redaction, transform/b]
+      exporters: [otlp_http/b]

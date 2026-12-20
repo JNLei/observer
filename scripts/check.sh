@@ -14,28 +14,55 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
 cargo build --locked --workspace
 
+# Go 1.27.4, exactly. PATH first (the standard/CI install), then the isolated
+# workspace-local toolchain; otherwise fail closed (Go checks are not optional).
+pick_go() {
+    if command -v go >/dev/null 2>&1; then
+        case "$(go version 2>/dev/null || true)" in
+            *go1.27.4*) printf 'go'; return 0 ;;
+        esac
+    fi
+    if [ -x "$ROOT/.tools/go/bin/go" ]; then
+        case "$("$ROOT/.tools/go/bin/go" version 2>/dev/null || true)" in
+            *go1.27.4*) printf '%s' "$ROOT/.tools/go/bin/go"; return 0 ;;
+        esac
+    fi
+    return 1
+}
+GO=$(pick_go) || {
+    printf 'Go 1.27.4 required but not found on PATH or in .tools/go; install with scripts/fetch-go.sh\n' >&2
+    exit 1
+}
+if [ "$GO" = "go" ]; then
+    GOFMT=gofmt
+else
+    GOFMT="${GO%/go}/gofmt"
+fi
+
 (
     cd benchmarks/ingest/go
-    unformatted=$(gofmt -l .)
+    unformatted=$("$GOFMT" -l .)
     if [ -n "$unformatted" ]; then
         printf 'Go files require gofmt:\n%s\n' "$unformatted" >&2
         exit 1
     fi
-    go vet ./...
-    go test ./...
-    go build -buildvcs=false -o ../bin/ingest-bench-go .
+    "$GO" vet ./...
+    "$GO" test ./...
+    "$GO" build -buildvcs=false -o ../bin/ingest-bench-go .
 )
 (
     cd benchmarks/ingest/otlp/go
-    unformatted=$(gofmt -l .)
+    unformatted=$("$GOFMT" -l .)
     if [ -n "$unformatted" ]; then
         printf 'Go files require gofmt:\n%s\n' "$unformatted" >&2
         exit 1
     fi
-    go vet -mod=readonly ./...
-    go build -mod=readonly -buildvcs=false -o ../../bin/otlp-bench-go .
-    go test -mod=readonly -count=1 -v ./...
+    "$GO" vet -mod=readonly ./...
+    "$GO" build -mod=readonly -buildvcs=false -o ../../bin/otlp-bench-go .
+    "$GO" test -mod=readonly -count=1 -v ./...
 )
+
 python3 -m py_compile benchmarks/ingest/otlp/*.py
 python3 -m py_compile benchmarks/ingest/harness.py benchmarks/ingest/tests/test_conformance.py
+python3 -m py_compile benchmarks/ingest/p1/run.py
 python3 -m unittest discover -s benchmarks/ingest/tests -v

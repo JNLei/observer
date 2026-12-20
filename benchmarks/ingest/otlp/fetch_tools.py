@@ -22,9 +22,15 @@ ARCHIVES = {
     ("linux", "amd64"): ("200e74f7e631969bd0f2a066a2e1d33cdea9b3c0801aaaa7d78947c4ac29bddb",
                          "bd6e73d94bf3359ad6fac25529a8ee308adb9b0b8a0e8af034ed3891fbe5aa33"),
 }
+# Derived executable SHA-256 of the pinned Collector, recorded at install time
+# after the archive digest is verified. Only platforms exercised so far are
+# pinned; others derive the value and record it in <binary>.sha256.
+COLLECTOR_EXEC = {
+    ("darwin", "arm64"): "b19bcb7c192c77126ba530fed7bf361183d125b8a9decdec265cbb68b856cc2b",
+}
 
 
-def install(name, url, member, expected):
+def install(name, url, member, expected, exec_expected=None):
     with tempfile.TemporaryDirectory(dir=BIN) as d:
         archive = Path(d) / "archive"
         sha = hashlib.sha256()
@@ -40,6 +46,11 @@ def install(name, url, member, expected):
             with source, binary.open("wb") as output:
                 shutil.copyfileobj(source, output)
         binary.chmod(0o755)
+        if exec_expected is not None:
+            exec_sha = hashlib.sha256(binary.read_bytes()).hexdigest()
+            if exec_sha != exec_expected:
+                raise ValueError(f"{name} executable digest mismatch (derived {exec_sha})")
+            (BIN / f"{name}.sha256").write_text(exec_sha + "\n")
         binary.replace(BIN / name)
         print(f"Installed {name} from verified archive {expected}")
 
@@ -49,11 +60,18 @@ if __name__ == "__main__":
     machine = {"x86_64": "amd64", "aarch64": "arm64"}.get(platform.machine(), platform.machine())
     if (system, machine) not in ARCHIVES:
         raise SystemExit("Supported trial hosts are macOS and Linux on amd64 and arm64")
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--only", choices=("collector", "loki"), default=None,
+                        help="install only one pinned tool")
+    args = parser.parse_args()
     loki, collector = ARCHIVES[system, machine]
     BIN.mkdir(parents=True, exist_ok=True)
     base = "https://github.com"
-    member = f"loki-{system}-{machine}"
-    install("loki", f"{base}/grafana/loki/releases/download/v3.7.10/{member}.zip", member, loki)
-    asset = f"otelcol-contrib_0.165.0_{system}_{machine}.tar.gz"
-    install("otelcol-contrib", f"{base}/open-telemetry/opentelemetry-collector-releases/releases/download/v0.165.0/{asset}",
-            "otelcol-contrib", collector)
+    if args.only in (None, "loki"):
+        member = f"loki-{system}-{machine}"
+        install("loki", f"{base}/grafana/loki/releases/download/v3.7.10/{member}.zip", member, loki)
+    if args.only in (None, "collector"):
+        asset = f"otelcol-contrib_0.165.0_{system}_{machine}.tar.gz"
+        install("otelcol-contrib", f"{base}/open-telemetry/opentelemetry-collector-releases/releases/download/v0.165.0/{asset}",
+                "otelcol-contrib", collector, COLLECTOR_EXEC.get((system, machine)))

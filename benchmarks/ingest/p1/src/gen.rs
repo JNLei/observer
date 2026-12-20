@@ -1,0 +1,342 @@
+//! Corpus generator and open-loop OTLP/HTTP sender. Writes an intent line to
+//! the ledger *before* sending, and a result line after the reply, so a
+//! generator crash mid-send still leaves the intent for the reconciler.
+
+use crate::record::{gen_log, gen_span};
+use crate::wire;
+use anyhow::{anyhow, Context, Result};
+use bytes::Bytes;
+use flate2::write::GzEncoder;
+use flate2::Compression;
+use http_body_util::Full;
+use hyper::header::{CONTENT_ENCODING, CONTENT_TYPE, HOST};
+use hyper::{Method, Request};
+use hyper_util::rt::TokioIo;
+use serde::Serialize;
+use serde_json::json;
+use std::io::Write as _;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpStream;
+use tokio::sync::Mutex;
+use tokio::time::Instant;
+
+pub const PROTO: &str = "application/x-protobuf";
+
+#[derive(Debug, Clone)]
+pub struct GenArgs {
+    pub run: String,
+    pub seed: u64,
+    pub arm: String,
+    pub tenant: String,
+    pub signal: String,
+    pub records: u64,
+    pub batch: usize,
+    pub endpoint: String,
+    pub ledger: PathBuf,
+    pub token: Option<String>,
+    pub concurrency: usize,
+    pub rate: Option<f64>,
+    pub gzip: bool,
+}
+
+fn now_ns() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos()
+}
+
+#[derive(Serialize)]
+struct Intent<'a> {
+    kind: &'static str,
+    run: &'a str,
+    arm: &'a str,
+    tenant: &'a str,
+    signal: &'a str,
+    first_seq: u64,
+    last_seq: u64,
+    scheduled_ns: u128,
+}
+
+struct Job {
+    first_seq: u64,
+    last_seq: u64,
+    wire: Vec<u8>,
+    gzipped: Option<Vec<u8>>,
+}
+
+async fn post(
+    conn: &mut hyper::client::conn::http1::SendRequest<Full<Bytes>>,
+    endpoint: &str,
+    path: &str,
+    body: Vec<u8>,
+    gzip: bool,
+    token: Option<&str>,
+) -> Result<(u16, Vec<u8>)> {
+    let mut builder = Request::builder()
+        .method(Method::POST)
+        .uri(format!("{endpoint}{path}"))
+        .header(HOST, "localhost")
+        .header(CONTENT_TYPE, PROTO);
+    if gzip {
+        builder = builder.header(CONTENT_ENCODING, "gzip");
+    }
+    if let Some(token) = token {
+        builder = builder.header("Authorization", format!("Bearer {token}"));
+    }
+    let request = builder.body(Full::new(Bytes::from(body)))?;
+    let reply = conn.send_request(request).await?;
+    let code = reply.status().as_u16();
+    let data = http_body_util::BodyExt::collect(reply.into_body())
+        .await?
+        .to_bytes()
+        .to_vec();
+    Ok((code, data))
+}
+
+fn outcome_for(status: u16) -> &'static str {
+    match status {
+        200 => "success",
+        429 | 500..=599 => "unknown",
+        400..=499 => "reject",
+        _ => "unknown",
+    }
+}
+
+/// Open-loop schedule shared by every worker (period pacing and the epoch
+/// anchor used to derive the intended wall-clock send time).
+#[derive(Clone, Copy)]
+struct Schedule {
+    period: Duration,
+    epoch_at_start: u128,
+    start: Instant,
+}
+
+/// One request over a fresh connection: no reuse, no retry, so a transport
+/// failure is always an unconfirmed `unknown` outcome.
+async fn send_once(
+    addr: std::net::SocketAddr,
+    endpoint: &str,
+    path: &str,
+    body: Vec<u8>,
+    gzip: bool,
+    token: Option<&str>,
+) -> Result<(u16, Vec<u8>)> {
+    let stream = TcpStream::connect(addr).await?;
+    let (mut sender, connection) =
+        hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+    let mut transport = tokio::task::JoinSet::new();
+    transport.spawn(connection);
+    let result = post(&mut sender, endpoint, path, body, gzip, token).await;
+    transport.abort_all();
+    result
+}
+
+async fn worker(
+    args: &GenArgs,
+    addr: std::net::SocketAddr,
+    ledger: &Mutex<tokio::fs::File>,
+    jobs: Arc<tokio::sync::Mutex<std::collections::VecDeque<Job>>>,
+    worker_index: usize,
+    schedule: Schedule,
+) -> Result<()> {
+    let path = match args.signal.as_str() {
+        "logs" => "/v1/logs",
+        "traces" => "/v1/traces",
+        other => return Err(anyhow!("unknown signal {other}")),
+    };
+    let mut index = 0usize;
+    loop {
+        let job = {
+            let mut queue = jobs.lock().await;
+            let Some(job) = queue.pop_front() else {
+                break;
+            };
+            job
+        };
+        let global = worker_index + index * args.concurrency;
+        index += 1;
+        let due = schedule.start + schedule.period * global as u32;
+        tokio::time::sleep_until(due).await;
+
+        // The intended (due) wall-clock time, so generator stalls remain visible
+        // as sent_ns - scheduled_ns rather than hidden by recording actual time.
+        let scheduled_ns = schedule.epoch_at_start + due.duration_since(schedule.start).as_nanos();
+        let intent = Intent {
+            kind: "intent",
+            run: &args.run,
+            arm: &args.arm,
+            tenant: &args.tenant,
+            signal: &args.signal,
+            first_seq: job.first_seq,
+            last_seq: job.last_seq,
+            scheduled_ns,
+        };
+        let line = format!("{}\n", json!(intent));
+        // Flush so "intent before send" is durable in the ledger before the
+        // request goes out, even if the process is killed mid-send.
+        {
+            let mut ledger = ledger.lock().await;
+            ledger.write_all(line.as_bytes()).await?;
+            ledger.flush().await?;
+        }
+
+        let body = job.gzipped.clone().unwrap_or_else(|| job.wire.clone());
+        let sent_ns = now_ns();
+        let result = match send_once(
+            addr,
+            &args.endpoint,
+            path,
+            body,
+            args.gzip,
+            args.token.as_deref(),
+        )
+        .await
+        {
+            Ok((status, data)) => {
+                let reply_ns = now_ns();
+                let rejected = match args.signal.as_str() {
+                    "logs" => wire::decode_logs_response(&data)
+                        .unwrap_or(None)
+                        .unwrap_or(0),
+                    _ => wire::decode_traces_response(&data)
+                        .unwrap_or(None)
+                        .unwrap_or(0),
+                };
+                json!({
+                    "kind": "result",
+                    "run": args.run,
+                    "arm": args.arm,
+                    "tenant": args.tenant,
+                    "signal": args.signal,
+                    "first_seq": job.first_seq,
+                    "last_seq": job.last_seq,
+                    "scheduled_ns": scheduled_ns,
+                    "sent_ns": sent_ns,
+                    "reply_ns": reply_ns,
+                    "http_status": status,
+                    "rejected": rejected,
+                    "outcome": outcome_for(status),
+                })
+            }
+            Err(e) => {
+                // Transport failure: commit state unconfirmed, status 0.
+                json!({
+                    "kind": "result",
+                    "run": args.run,
+                    "arm": args.arm,
+                    "tenant": args.tenant,
+                    "signal": args.signal,
+                    "first_seq": job.first_seq,
+                    "last_seq": job.last_seq,
+                    "scheduled_ns": scheduled_ns,
+                    "sent_ns": sent_ns,
+                    "reply_ns": null,
+                    "http_status": 0,
+                    "rejected": 0,
+                    "outcome": "unknown",
+                    "error": e.to_string(),
+                })
+            }
+        };
+        {
+            let mut ledger = ledger.lock().await;
+            ledger.write_all(format!("{}\n", result).as_bytes()).await?;
+            ledger.flush().await?;
+        }
+    }
+    Ok(())
+}
+
+pub async fn run(args: GenArgs) -> Result<()> {
+    if !matches!(args.signal.as_str(), "logs" | "traces") {
+        return Err(anyhow!("signal must be logs or traces"));
+    }
+    let endpoint = args.endpoint.clone();
+    let addr: std::net::SocketAddr = match endpoint.strip_prefix("http://") {
+        Some(hostport) => hostport
+            .split('/')
+            .next()
+            .unwrap_or("")
+            .parse()
+            .map_err(|e| anyhow!("generator endpoint must be http://host:port: {e}"))?,
+        None => return Err(anyhow!("generator endpoint must be http://")),
+    };
+    if !addr.ip().is_loopback() {
+        return Err(anyhow!("generator endpoint must be loopback"));
+    }
+
+    let mut jobs: std::collections::VecDeque<Job> = std::collections::VecDeque::new();
+    let mut seq = 1u64;
+    while seq <= args.records {
+        let first = seq;
+        let last = (seq + args.batch as u64 - 1).min(args.records);
+        let wire = match args.signal.as_str() {
+            "logs" => wire::encode_logs_request(
+                (first..=last)
+                    .map(|s| gen_log(args.seed, &args.tenant, s, &args.run))
+                    .collect(),
+            ),
+            _ => wire::encode_traces_request(
+                (first..=last)
+                    .map(|s| gen_span(args.seed, &args.tenant, s, &args.run))
+                    .collect(),
+            ),
+        };
+        let gzipped = if args.gzip {
+            let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+            encoder.write_all(&wire)?;
+            Some(encoder.finish()?)
+        } else {
+            None
+        };
+        jobs.push_back(Job {
+            first_seq: first,
+            last_seq: last,
+            wire,
+            gzipped,
+        });
+        seq = last + 1;
+    }
+
+    let file = tokio::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&args.ledger)
+        .await
+        .with_context(|| format!("opening ledger {}", args.ledger.display()))?;
+    let ledger = Arc::new(Mutex::new(file));
+
+    let jobs = Arc::new(tokio::sync::Mutex::new(jobs));
+    let period = Duration::from_secs_f64(match args.rate {
+        Some(r) if r > 0.0 => args.batch as f64 / r,
+        _ => 0.0,
+    });
+    let schedule = Schedule {
+        period,
+        epoch_at_start: now_ns(),
+        start: Instant::now(),
+    };
+    let mut handles = Vec::new();
+    for i in 0..args.concurrency {
+        let args = args.clone();
+        let ledger = ledger.clone();
+        let jobs = jobs.clone();
+        handles.push(tokio::spawn(async move {
+            worker(&args, addr, &ledger, jobs, i, schedule).await
+        }));
+    }
+    // Bound the whole send: a hung Collector must not hang the rig.
+    const GEN_TIMEOUT: Duration = Duration::from_secs(300);
+    tokio::time::timeout(GEN_TIMEOUT, async {
+        for handle in handles {
+            handle.await??;
+        }
+        Ok::<(), anyhow::Error>(())
+    })
+    .await??;
+    Ok(())
+}
