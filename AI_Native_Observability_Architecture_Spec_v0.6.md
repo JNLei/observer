@@ -725,14 +725,14 @@ TEST-015–TEST-026 are added conformance expectations derived from approved A1�
 
 | ID | Component | Pass condition |
 | --- | --- | --- |
-| TEST-056 | Commit truth | Kill at each step of append, sync and reply. Every 200 is recovered, and no unsynced record was acknowledged |
-| TEST-057 | Log throughput | Record sustained MB/s and ACK percentiles by batch size and tenant count. Meets the peer-derived target |
+| TEST-056 | Commit truth | Kill at each step of append, sync and reply, including between a detached payload write and the referencing log commit. Every 200 is recovered, and no unsynced record or dangling payload reference was acknowledged |
+| TEST-057 | Log throughput | Record sustained MB/s and ACK percentiles by batch size and tenant count. Meets the target set by the pinned-peer measurement on our rig (Section 30), not a published rate |
 | TEST-058 | Store outage | Producers get 200 until the declared headroom, then 503. Backlog drains with live traffic |
 | TEST-059 | N0 baseline | Collector-direct comparison of guarantees, cost and rate against the owned ingest log |
 | TEST-060 | Positions | Reported positions never exceed truth under crash, reordering or quarantine |
 | TEST-061 | Duplicates | Forced lost replies do not inflate internal replay counts. Identical genuine logs survive. Ambiguity is flagged |
 | TEST-062 | Fidelity | Round-trip typed values, links, exceptions, buckets, resets, exemplars and absent fields |
-| TEST-063 | Payloads | Large agent spans kept with reference. Permission, audit, expiry and deletion hold after replay |
+| TEST-063 | Payloads | Large agent spans kept with reference. A kill between payload write and log commit never leaves an acknowledged dangling reference. Permission, audit, expiry, orphan cleanup and deletion hold after replay |
 | TEST-064 | Storage layout | L1 and L2 layouts compared by bytes scanned, index size, write cost and tails |
 | TEST-065 | Investigation API | Budgets hold, cursors are stable with late data, equal timestamps enumerate fully, other tenants are invisible |
 | TEST-066 | Slot recovery | Repeated lost replies return all capacity without restart, within the orphan budget |
@@ -1053,9 +1053,8 @@ v0.6 is a documentation-only revision. It adds agent-first direction, a peer-mat
 | §5.2 and §24.3 "comparable to established engines" | REQ-041 wording, pointer to Section 30 | Benchmark methodology and DEFERRED thresholds retained |
 | v0.3 (unmerged) Loki-204 ACK rule and proposed trace custody | ADR-017 durable ingest log ACK after synced commit | Applies only if v0.3 lands on `main`; the unmerged branch is unchanged |
 | v0.3 (unmerged) 64 KiB / 256-record / 12 KiB slice limits | ADR-019 configurable admission budgets | Tenant scope, capture-before-persistence and producer attribution retained |
-| v0.2 hold-on-revocation for already-accepted data | §27 index-by-default with operator quarantine (OPEN owner decision) | Stops new admission at once; retention/deletion propagation retained |
 
-Two branch ADRs (`rust-first-headless-slice.md` and `single-node-log-custody.md`) were accepted on the unmerged v0.3 branch at `83e410d` and are absent from `main`. This revision describes them as such and does not import them as decisions of `main`. No v0.3 merge is authorized or implied.
+Two branch ADRs (`rust-first-headless-slice.md` and `single-node-log-custody.md`) were accepted on the unmerged v0.3 branch at `83e410d` and are absent from `main`. This revision describes them as such and does not import them as decisions of `main`. No v0.3 merge is authorized or implied. The v0.2/v0.3 (unmerged) hold-on-revocation is likewise not superseded: index-by-default for already-accepted data is an option for G6, not a recorded change.
 
 ## 21. Unified ingestion and processing — I1–I6
 
@@ -1479,7 +1478,7 @@ Each gate applies only to the related enabled functionality. Severity indicates 
 
 ## 27. Ingest log and delivery — TARGET, PROPOSED
 
-**State: TARGET.** Nothing in this section is implemented. Every mechanism and number is PROPOSED; the direction-level requirements (REQ-040, REQ-042 direction) carry no numeric threshold. Evidence labels: *Source*, *Observer recommendation*, *Hypothesis* (unmeasured).
+**State: TARGET.** Nothing in this section is implemented. Every mechanism and number is PROPOSED (REQ-042–REQ-045 are PROPOSED and carry no numeric threshold); REQ-040 is CONFIRMED direction. Evidence labels: *Source*, *Observer recommendation*, *Hypothesis* (unmeasured).
 
 ### 27.1 Why the ingest log exists
 
@@ -1493,8 +1492,8 @@ Each gate applies only to the related enabled functionality. Severity indicates 
 producer / OTel Collector (its own bounded or persistent queue)
    │ OTLP gRPC or HTTP
    ▼
-[1 admit]   pre-auth limits → authenticate → tenant budget → bounded decode
-            → redact by capture policy → validate → reserve bytes
+[1 admit]   pre-auth limits → authenticate → reserve decode budget → bounded decode
+            → redact by capture policy → validate → reserve log bytes
    ▼
 [2 commit]  ingest log, per signal and partition: group commit → sync ─► ACK to producer
    ▼
@@ -1586,14 +1585,14 @@ Every store call carries a store-enforced execution limit. When a reply is lost,
 
 ### 27.9 Request and payload limits
 
-Replace the CURRENT (v0.3, unmerged) 64 KiB, 256-record and 12 KiB limits with configurable budgets. Starting proposals: 4 MiB compressed and 16 MiB decoded, with global pre-auth and per-tenant caps (S10). A span is never rejected only because one attribute is large; move the value to the protected payload store and leave its size, hash, capture status and reference on the span. Without content permission, record it as withheld.
+Replace the CURRENT (v0.3, unmerged) 64 KiB, 256-record and 12 KiB limits with configurable budgets. Starting proposals: 4 MiB compressed and 16 MiB decoded, with global pre-auth and per-tenant caps (S10). A span is never rejected only because one attribute is large; move the value to the protected payload store and leave its size, a tenant-keyed hash, capture status and reference on the span. The detached payload is written and synced in the same durability class as the referencing record before that record commits and is acknowledged, so a 200 never covers a span whose payload is not durable; if the payload cannot be made durable first, refuse the request or commit the span with an explicit withheld/missing status (no success for data promised but not durably stored). Orphan payloads (written but never referenced, or referenced but since deleted) are reclaimed by a bounded sweep after a grace period. A content hash is shown only with content permission, or is keyed per tenant, because a plain hash lets a reader confirm guesses about short secrets or prompts (S01). Without content permission, record the span as withheld.
 
 ### 27.10 Security: revocation and deletion (OPEN)
 
 - **Redaction** runs before the log, so it covers replay, diagnostics and backups.
 - **Protected content:** separate permission, short retention, audited reads, its own encryption keys.
 - **Asynchronous indexing** writes as a service identity limited to the batch's tenant; committed batches keep credential ID and policy version.
-- **Revocation:** stops new admission at once. **OPEN owner decision (G6):** whether already-accepted data from a later-revoked writer is indexed by default. *Observer recommendation:* index by default, with an operator quarantine option from a given time after a compromise. This replaces v0.2's hold-on-revocation and needs owner approval; the existing hold is preserved until the decision.
+- **Revocation:** stops new admission at once. **OPEN owner decision (G6):** whether already-accepted data from a later-revoked writer is indexed by default. *Observer recommendation:* index by default, with an operator quarantine option from a given time after a compromise. If approved at G6, this would replace the v0.2/v0.3 (unmerged) hold-on-revocation; that hold is preserved until the decision and is not superseded by this revision.
 - **Deletion:** record a tombstone, apply it to log, stores, projections, caches, evaluation copies and payloads, then recheck on replay. Short log retention bounds the delay. Backups need an expiry date or key destruction.
 
 ### 27.11 Failure contracts and scaling
@@ -1628,7 +1627,7 @@ Admission nodes hold no state beyond their log partition. Consumers scale on old
 
 **Promoted fields.** Promote a short versioned list to typed columns: service, environment, version, deployment, severity, status, operation, duration, trace and span ID, run and session ID, model, tool and error type. Keep every other attribute typed in the row but off hot indexes. Field search covers promoted fields at first; unpromoted attributes remain searchable under a scan budget.
 
-**Labels.** Run, user and trace IDs never become metric labels (REQ-017). Link metrics to traces by exemplar. *Source:* the ClickHouse observability schema guide prioritizes frequent-filter sort keys and warns against high-cardinality IDs in hot indexes ([schema design](https://clickhouse.com/docs/guides/use-cases/observability/build-your-own/schema-design)).
+**Labels.** Run, user and trace IDs never become metric labels (REQ-017). Link metrics to traces by exemplar. *Source:* the ClickHouse observability schema guide prioritizes sort keys by frequent filters, materialized columns, incremental aggregates and Bloom skip indexes for IDs ([schema design](https://clickhouse.com/docs/guides/use-cases/observability/build-your-own/schema-design)). *Observer recommendation:* keep run/user/trace IDs out of metric labels and arbitrary attributes off hot indexes.
 
 **Missing values.** Absent usage or cost stays absent, never zero. Withheld, truncated and missing fields are reported, never fabricated (REQ-044).
 
@@ -1681,7 +1680,7 @@ Each adapter declares whether success implies visibility, its batch deduplicatio
 
 **Budgets.** The server enforces time range, scan bytes, rows, response bytes, deadline and concurrency. The agent runtime counts tokens because the server does not know the model's tokenizer. Responses report bytes so clients can plan.
 
-**Pagination.** Order by event time, then record ID. The cursor pins a snapshot of ingest positions, so later arrivals cannot shift pages. It is authenticated, expires, and is bound to tenant, subject and query; permission is rechecked on each page. If retention or deletion removed rows, say so. This fixes the CURRENT (v0.3, unmerged) gap at equal timestamps.
+**Pagination.** Order by event time, then record ID. The cursor pins a snapshot of the `indexed` (or `queryable`) position per partition and excludes rows above it, so rows indexed after the snapshot cannot shift pages and rows already indexed above the watermark are not re-exposed. It is authenticated, expires, and is bound to tenant, subject and query; permission is rechecked on each page. If retention or deletion removed rows, say so. This fixes the CURRENT (v0.3, unmerged) gap at equal timestamps.
 
 **Ranking.** Plain rate, error-share and quantile differences with a minimum sample. Results say "changed", never "caused".
 
@@ -1701,7 +1700,7 @@ Each adapter declares whether success implies visibility, its batch deduplicatio
 
 No published ceiling can be the gate. **Measure the pinned peer on our rig.** The published log rate is a planning figure only. For OpenObserve, use the reported run totals (about 95k/s) only as context; do not combine the storage run and the speed run for a rate.
 
-**Log sizing (planning, illustrative).** `bytes = peak stored bytes/s × outage seconds × (1 + headroom)`. Uncompressed at the illustrative 83 MB/s, one hour is about 300 GB and 24 hours about 7.2 TB. The CURRENT (v0.3, unmerged) spool holds about 0.1 s of the peer's published rate. A 24-hour outage therefore belongs mostly in producer-side or replicated storage; each profile states its covered outage.
+**Log sizing (planning, illustrative).** `bytes = peak stored bytes/s × outage seconds × (1 + headroom)`. Sizing uses a declared example rate per profile, never a rate formed by combining the separate storage-run document size with the speed-run throughput. The CURRENT (v0.3, unmerged) spool holds only a fraction of a second at the peer's published rate, so a 24-hour outage belongs mostly in producer-side or replicated storage; each profile states its covered outage and its sizing basis.
 
 ### 30.2 Peer throughput gate (TEST-067)
 
@@ -1711,9 +1710,9 @@ For each signal separately, then mixed:
 2. Matched durability: peer sync enabled. Also report the peer's defaults, clearly labelled.
 3. Find the highest rate with stable backlog through at least one full compaction cycle.
 4. Count **unique, correct, searchable** records or complete LLM runs per second, not accepted requests.
-5. Run at least five pairs in random order, plus peer-against-itself runs to measure noise.
+5. Run at least five pairs in random order, plus peer-against-itself runs to choose the number of pairs.
 
-**Proposed pass condition (PROPOSED, not approved):** the median paired ratio is at least 1.00, and its lower 95% bound is at least 1 minus the peer-against-itself noise, with that allowance capped at 5%. P95 and p99 for ACK, first search and full reconstruction are no more than 10% worse than the peer at the same offered load. No unexplained loss and no lost field. A median of 0.99 fails. These margins are proposals; there is no approved margin, and none may be treated as an established tolerance. Full ingest throughput parity is required — no weakening via tolerances.
+**Proposed pass condition (PROPOSED, not approved):** the lower 95% bound of the paired throughput ratio is at least 1.00 and the median is at least 1.00. A lower bound below 1.00 is fail or inconclusive, never pass; peer-against-itself noise is used only to choose the number of pairs, never as a discount. Matched latency objectives (ACK, first search and full reconstruction at p50/p95/p99) are predeclared before any scored run and met at the same offered load; there is no approved tail tolerance. No unexplained loss and no lost field. Full ingest throughput parity is required — no weakening via tolerances.
 
 Peers: OpenObserve for logs and spans, Langfuse for LLM runs, and a metrics engine chosen at G2. Also run N0 (Collector direct to the same store) to expose Observer's own overhead.
 
@@ -1740,14 +1739,14 @@ Peers: OpenObserve for logs and spans, Langfuse for LLM runs, and a metrics engi
 
 Score structured answers by code; blinded human review for free text, with agreement reported.
 
-**Statistics.** Pair by incident, repeat each arm five times, compute intervals by resampling incidents, not runs. Report **paired confidence intervals** and **inconclusive cases** explicitly. A 5-point margin is unrealistic for a small set. With one-sided 5% error and 80% power, the estimate is 250–740 incidents for 5 points and 62–186 for 10 points (paired-difference variance 0.1–0.3). Use a 10-point margin, start at 100 held-out incidents, and recompute after a pilot.
+**Statistics.** Pair by incident, compute intervals by resampling incidents, not runs. Report **paired confidence intervals** and **inconclusive cases** explicitly. Sample size is computed for the non-inferiority design below (no regression in accuracy, supported solves, evidence validity or false certainty, plus a measurable gain): estimate the paired-difference variance from a pilot, fix the held-out set size before opening it, and recompute after the pilot. No margin or fixed sample size is assumed.
 
-**Proposed gate (PROPOSED, not approved).** Pass if O3 meets either condition and false accusations are not higher:
+**Proposed gate (PROPOSED, not approved).** Pass only if, under either path, there is no regression in accuracy, supported solves, citation (evidence) validity or false certainty, and there is a measurable gain:
 
-- The lower bound of the supported-solve gain over C is above zero, with tokens per solve no worse.
-- Supported solve is within 10 points of C, with tokens per solve at least 30% lower.
+- (a) The paired lower bound of the supported-solve gain over C is above zero, with tokens per solve no worse.
+- (b) Supported solve and evidence validity are no lower than C — each paired lower bound at or above zero — with tokens per solve at least 30% lower.
 
-A solve rate 10 percentage points lower than baseline does not pass. The gate requires at least baseline accuracy, supported solves and evidence validity, no worse false certainty, and a demonstrated benefit. One hundred incidents, two arms and five repeats are 1,000 runs; the full ablation is several times that. Both need spending approval (G5).
+Both paths also require evidence validity no lower than C and false accusations no higher than C. A supported-solve rate or evidence validity below baseline does not pass, and there is no approved margin: the 30% token saving is a proposed threshold, not an approved margin. The full ablation is several times a two-arm comparison; both need spending approval (G5).
 
 ### 30.4 Original mechanisms must earn their place (REQ-046)
 
@@ -1782,15 +1781,15 @@ Component tests (TEST-056–066) run after each part is implemented; integrated 
 | Phase | Content | Exit |
 | --- | --- | --- |
 | P0 | This docs revision | G0 |
-| P1 | Ingest log and typed schema for logs and spans, existing adapters as consumers | TEST-056–063, 066 |
-| P2 | Storage candidates and layouts | TEST-064, G2 |
+| P1 | Ingest log and typed schema for logs and spans, existing adapters as consumers | TEST-056–058, 060–061, 063, 066; TEST-062 (logs, spans); TEST-038; logs/spans peer run |
+| P2 | Storage candidates and layouts | TEST-064, G2; logs/spans peer run |
 | P3 | `describe_scope`, `aggregate`, `search`, cursors, then `compare`, samples, changes | TEST-065, small agent pilot |
-| P4 | Metrics path and exemplars | TEST-045, 062, peer run |
-| P5 | LLM run projection and evaluation writes | TEST-016, 031, 046, peer run |
-| P6 | Integrated mixed load and recovery | TEST-067, G4 |
-| P7 | Held-out agent comparison | TEST-068, G5 |
+| P4 | Metrics path and exemplars | TEST-045, TEST-062 (metrics), scored peer run |
+| P5 | LLM run projection and evaluation writes | TEST-016, 031, 046, TEST-062 (LLM runs), scored peer run |
+| P6 | Integrated mixed load and recovery | TEST-067 |
+| P7 | Held-out agent comparison | TEST-068 |
 
-In the roadmap, P1 and P2 extend M2, M4 and M5; P3 extends M6; P4 extends M4; P5 extends M7 and M8; P6 and P7 feed M9. Milestones are not renumbered; M3 authorization remains a prerequisite.
+P1 and P2 run exploratory (unscored) peer comparisons to test commit and storage cost early. G4 (peer latency objectives, pinned versions, machine) is an entry condition for the first scored peer run (P4 onward) and must be decided before it. G5 (held-out set and spending) is an entry condition for P7, before opening the set. TEST-038 (Rust/Go language gate) runs on the P1/P2 owned-backend slice before broad language commitment, as in M2. In the roadmap, P1 and P2 extend M2, M4 and M5; P3 extends M6; P4 extends M4; P5 extends M7 and M8; P6 and P7 feed M9. Milestones are not renumbered; M3 authorization remains a prerequisite.
 
 ### 31.3 Decision gates
 
@@ -1801,7 +1800,7 @@ In the roadmap, P1 and P2 extend M2, M4 and M5; P3 extends M6; P4 extends M4; P5
 | G1b | Replicated log for node loss | Defer. Kafka-class first | Owner |
 | G2 | Log, span and metric engines, with license review | None selected | Owner, after TEST-064 |
 | G3 | Public evidence schema | Draft until two adapters pass | Owner |
-| G4 | Peer pass margins, pinned versions, machine | Section 30.2 | Owner before any scored run |
+| G4 | Peer latency objectives, pinned versions, machine | Section 30.2 | Owner before any scored run |
 | G5 | Agent gate, held-out set and spending | Section 30.3 | Owner before opening the set |
 | G6 | Revocation, capture defaults, retention and deletion times | Section 27.10, metadata only | Owner before real data |
 

@@ -91,7 +91,8 @@ ADR-REC-01–06, ADR-LANG-01, ADR-BENCH-01, TEST-029–030, 032–038, 043–045
 This addendum is **proposed** and does not edit the M1 text above. It records the
 v0.6 peer-throughput gate procedure (architecture Section 30, TEST-067) as a
 workload extension for the scored charter. Direction is CONFIRMED by the task;
-numbers and margins are PROPOSED and nothing has been run.
+numbers and the predeclared latency objectives are PROPOSED and nothing has been
+run.
 
 Match the selected peer's sustained throughput on a matched profile with
 comparable tail latency, durability and fidelity (REQ-041). Same machine type,
@@ -102,12 +103,14 @@ through at least one full compaction cycle. Count unique, correct, searchable
 records or complete LLM runs per second, not accepted requests. At least five
 paired runs in random order plus peer-against-itself noise runs.
 
-Proposed pass condition: median paired ratio at least 1.00, lower 95% bound at
-least 1 minus peer-against-itself noise (capped at 5%); p95/p99 for ACK, first
-search and full reconstruction no more than 10% worse than the peer at the same
-offered load; no unexplained loss and no lost field. A median of 0.99 fails. Full
-ingest throughput parity is required; no weakening via tolerances. No approved
-margin exists.
+Proposed pass condition: lower 95% bound of the paired throughput ratio at least
+1.00 and median at least 1.00; a lower bound below 1.00 is fail or inconclusive,
+never pass. Peer-against-itself noise is used only to choose the number of pairs,
+never as a discount. Matched latency objectives (ACK, first search and full
+reconstruction at p50/p95/p99) are predeclared before any scored run and met at
+the same offered load; there is no approved tail tolerance. No unexplained loss
+and no lost field. Full ingest throughput parity is required; no weakening via
+tolerances. No approved margin exists.
 
 Peers: OpenObserve for logs and spans, Langfuse for LLM runs, a metrics engine
 chosen at G2; plus N0 (Collector direct to the same store) to expose Observer's

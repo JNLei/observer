@@ -9,8 +9,8 @@ a comparable-performance target. The owner authorized true peer matching as the
 direction. *Source:* OpenObserve EE v0.90.3 loaded 2.75B generated Kubernetes
 logs in 8.08 h on an r7gd.2xlarge, about 94,500–94,900/s
 ([benchmark](https://openobserve.ai/blog/elasticsearch-openobserve-benchmarking/));
-the about 883 B/document figure is from a separate storage run and the combined
-~83 MB/s is illustrative only, not a rate. Langfuse v3 reports hundreds of
+the about 883 B/document figure is from a separate storage run and is not
+combined with the speed-run rate. Langfuse v3 reports hundreds of
 events/s with no matched run throughput
 ([upgrade guide](https://langfuse.com/self-hosting/upgrade/upgrade-guides/upgrade-v2-to-v3)).
 No published ceiling is usable as the gate.
@@ -27,12 +27,14 @@ correct, searchable records or complete LLM runs per second, not accepted
 requests; at least five paired runs in random order plus peer-against-itself
 noise runs.
 
-Proposed pass condition (PROPOSED, no approved margin exists): median paired
-ratio at least 1.00, lower 95% bound at least 1 minus peer-against-itself noise
-capped at 5%; p95/p99 for ACK, first search and full reconstruction no more than
-10% worse than the peer at the same offered load; no unexplained loss and no lost
-field. A median of 0.99 fails. Full ingest throughput parity is required; there
-is no weakening via tolerances.
+Proposed pass condition (PROPOSED, no approved margin exists): the lower 95%
+bound of the paired throughput ratio is at least 1.00 and the median is at least
+1.00; a lower bound below 1.00 is fail or inconclusive, never pass.
+Peer-against-itself noise is used only to choose the number of pairs, never as a
+discount. Matched latency objectives (ACK, first search and full reconstruction
+at p50/p95/p99) are predeclared before any scored run and met at the same offered
+load; there is no approved tail tolerance. No unexplained loss and no lost field.
+Full ingest throughput parity is required; there is no weakening via tolerances.
 
 Peers: OpenObserve for logs and spans, Langfuse for LLM runs, a metrics engine
 chosen at G2; plus N0 (Collector direct to the same store) to expose Observer's
@@ -59,5 +61,5 @@ TEST-067 (peer gate). All NOT RUN.
 
 ## Owner decision needed
 
-G4 (peer pass margins, pinned versions, machine) before any scored run. The 5%
-noise cap and 10% tail allowance are proposals, not approved margins.
+G4 (pinned versions, machine, and the predeclared matched latency objectives)
+before any scored run. There is no approved noise discount or tail tolerance.

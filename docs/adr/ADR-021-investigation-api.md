@@ -24,13 +24,14 @@ snapshot position, watermark, matched/scanned/returned counts, sampling and
 truncation flags, limitations, remaining budget, source IDs and evidence
 references. The server enforces time range, scan bytes, rows, response bytes,
 deadline and concurrency; the agent runtime counts tokens. Pagination orders by
-event time then record ID, pins a snapshot of ingest positions, rechecks
-permission per page, and reports rows removed by retention or deletion. Ranking
-uses plain rate, error-share and quantile differences with a minimum sample and
-says "changed", never "caused". Links carry a method; time-only links are labelled
-hypotheses. Evaluations and feedback use a separate permission and endpoint and
-never change telemetry. Routine alerts read the metrics store directly and never
-depend on this API or a model.
+event time then record ID, pins a snapshot of the `indexed` (or `queryable`)
+position per partition and excludes rows above it, rechecks permission per page,
+and reports rows removed by retention or deletion. Ranking uses plain rate,
+error-share and quantile differences with a minimum sample and says "changed",
+never "caused". Links carry a method; time-only links are labelled hypotheses.
+Evaluations and feedback use a separate permission and endpoint and never change
+telemetry. Routine alerts read the metrics store directly and never depend on
+this API or a model.
 
 ## Alternatives
 

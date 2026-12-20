@@ -17,13 +17,16 @@ exists and no experimental result is claimed.
 4. Count **unique, correct, searchable** records or complete LLM runs per second,
    not accepted requests.
 5. Run at least five pairs in random order, plus peer-against-itself runs to
-   measure noise.
+   choose the number of pairs.
 
-Proposed pass condition: median paired ratio at least 1.00, lower 95% bound at
-least 1 minus peer-against-itself noise (capped at 5%); p95/p99 for ACK, first
-search and full reconstruction no more than 10% worse than the peer at the same
-offered load; no unexplained loss and no lost field. A median of 0.99 fails.
-Full ingest throughput parity is required; no weakening via tolerances.
+Proposed pass condition: lower 95% bound of the paired throughput ratio at least
+1.00 and median at least 1.00; a lower bound below 1.00 is fail or inconclusive,
+never pass. Peer-against-itself noise is used only to choose the number of pairs,
+never as a discount. Matched latency objectives (ACK, first search and full
+reconstruction at p50/p95/p99) are predeclared before any scored run and met at
+the same offered load; there is no approved tail tolerance. No unexplained loss
+and no lost field. Full ingest throughput parity is required; no weakening via
+tolerances.
 
 Peers: OpenObserve for logs and spans, Langfuse for LLM runs, a metrics engine
 chosen at G2; plus N0 (Collector direct to the same store).
@@ -49,19 +52,24 @@ figure is from a separate storage run.
   accusation, tokens per solve (all tokens, split input/cached/output), effort.
   Structured answers scored by code; free text by blinded human review with
   agreement reported.
-- **Statistics:** pair by incident, repeat each arm five times, resample by
-  incident; report paired confidence intervals and inconclusive cases. Use a
-  10-point margin, start at 100 held-out incidents, recompute after a pilot.
+- **Statistics:** pair by incident, resample by incident; report paired
+  confidence intervals and inconclusive cases. Compute sample size for the
+  non-inferiority design (no regression in accuracy, supported solves, evidence
+  validity or false certainty, plus a measurable gain) from a pilot, fix the
+  held-out set size before opening it, and recompute after the pilot.
 
-Proposed gate: pass if O3 meets either (a) lower bound of supported-solve gain
-over C above zero with tokens per solve no worse, or (b) supported solve within
-10 points of C with tokens per solve at least 30% lower; and false accusations
-are not higher. A solve rate 10 points lower than baseline does not pass. Require
-at least baseline accuracy, supported solves and evidence validity, no worse
-false certainty, and a demonstrated benefit.
+Proposed gate: pass only if, under either path, there is no regression in
+accuracy, supported solves, citation (evidence) validity or false certainty, and
+there is a measurable gain: (a) paired lower bound of supported-solve gain over C
+above zero with tokens per solve no worse, or (b) supported solve and evidence
+validity no lower than C (each paired lower bound at or above zero) with tokens
+per solve at least 30% lower. Both paths require evidence validity no lower than
+C and false accusations no higher than C. A supported-solve rate or evidence
+validity below baseline does not pass; the 30% token saving is a proposed
+threshold, not an approved margin.
 
-One hundred incidents, two arms and five repeats are 1,000 runs; the full
-ablation is several times that. Both need spending approval (G5).
+The full ablation is several times a two-arm comparison; both need spending
+approval (G5).
 
 ## 3. Load and component tests (all NOT RUN)
 
@@ -80,5 +88,6 @@ common ceiling.
 
 ## 4. Status
 
-All gates are NOT RUN. Margins (5% noise cap, 10% tail allowance, 10-point agent
-margin) are proposals from the architect, not sourced or owner-approved values.
+All gates are NOT RUN. There is no approved noise discount, tail tolerance or
+agent margin; matched latency objectives and any threshold are predeclared or set
+from a pilot before scoring.

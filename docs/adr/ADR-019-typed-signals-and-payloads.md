@@ -29,8 +29,14 @@ stays absent, never zero.
 Replace the v0.3 slice limits with configurable budgets: 4 MiB compressed and
 16 MiB decoded starting proposals, with global pre-auth and per-tenant caps
 (S10). A span is never rejected only because one attribute is large; move the
-value to the protected payload store and leave size, hash, capture status and
-reference on the span; record it as withheld without content permission.
+value to the protected payload store and leave its size, a tenant-keyed hash,
+capture status and reference on the span. The detached payload is written and
+synced in the same durability class as the referencing record before that record
+commits and is acknowledged, so a 200 never covers a span whose payload is not
+durable; otherwise refuse the request or commit the span with an explicit
+withheld/missing status. Orphan payloads are reclaimed by a bounded sweep after a
+grace period. A content hash is shown only with content permission, or keyed per
+tenant (S01); record the span as withheld without content permission.
 
 ## Alternatives
 

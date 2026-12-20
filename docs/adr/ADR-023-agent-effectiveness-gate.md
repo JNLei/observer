@@ -23,17 +23,21 @@ supported solve (correct component, fault type, onset, and every key claim
 resolves to an authorized supporting record), evidence validity, abstention,
 false accusation, tokens per solve (all tokens, split input/cached/output), and
 effort. Structured answers are scored by code; free text by blinded human review
-with agreement reported. Pair by incident, repeat each arm five times, report
-paired confidence intervals and inconclusive cases, resample by incident.
+with agreement reported. Pair by incident, report paired confidence intervals
+and inconclusive cases, resample by incident; sample size is set by a pilot, not
+assumed.
 
-Proposed gate (PROPOSED, no approved margin exists): pass if O3 meets either
-(a) the lower bound of the supported-solve gain over C is above zero with tokens
-per solve no worse, or (b) supported solve is within 10 points of C with tokens
-per solve at least 30% lower; and false accusations are not higher. A solve rate
-10 points lower than baseline does not pass. The gate requires at least baseline
-accuracy, supported solves and evidence validity, no worse false certainty, and a
-demonstrated benefit. Use a 10-point margin, start at 100 held-out incidents,
-recompute after a pilot.
+Proposed gate (PROPOSED, no approved margin exists): pass only if, under either
+path, there is no regression in accuracy, supported solves, citation (evidence)
+validity or false certainty, and there is a measurable gain: (a) the paired lower
+bound of the supported-solve gain over C is above zero with tokens per solve no
+worse, or (b) supported solve and evidence validity are no lower than C (each
+paired lower bound at or above zero) with tokens per solve at least 30% lower.
+Both paths require evidence validity no lower than C and false accusations no
+higher than C. A supported-solve rate or evidence validity below baseline does
+not pass. The 30% token saving is a proposed threshold, not an approved margin.
+Estimate the paired-difference variance from a pilot, fix the held-out set size
+before opening it, and recompute after the pilot.
 
 ## Alternatives
 
@@ -55,5 +59,5 @@ TEST-068 (agent gate), including ablations. All NOT RUN.
 
 ## Owner decision needed
 
-G5 (held-out set and spending) before opening the set. The 10-point margin and
-5-repeats design are proposals, not approved.
+G5 (held-out set and spending) before opening the set. Sample size and any
+threshold are set from a pilot, not assumed.
