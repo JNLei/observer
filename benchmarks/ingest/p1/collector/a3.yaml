@@ -1,8 +1,10 @@
 # A3 (proposed): strongest config-only control. Per-tenant bearer auth,
-# memory limiter, value redaction and a dedicated pipeline + storage directory
-# per tenant, all before the exporter. The sink cross-checks the bearer token
-# against each record's bench.tenant, so auth and tenant binding are verified
-# before persistence.
+# memory limiter, value redaction, and per-tenant trusted-tenant + stable
+# record-ID stamping before the exporter, with one pipeline and storage
+# directory per tenant. The transform overwrites nothing it trusts from the
+# client: it stamps observer.tenant from the authenticated pipeline (ignoring
+# the record's bench.tenant claim) and a bench.record_id generated once and
+# replayed verbatim by the persistent queue.
 extensions:
   bearertokenauth/a:
     token: "${env:P1_TOKEN_A}"
@@ -43,6 +45,30 @@ processors:
     blocked_values:
       - "p1-secret-[0-9a-f]+"
     summary: debug
+  transform/a:
+    error_mode: ignore
+    log_statements:
+      - context: log
+        statements:
+          - set(attributes["bench.record_id"], UUID())
+          - set(attributes["observer.tenant"], "a")
+    trace_statements:
+      - context: span
+        statements:
+          - set(attributes["bench.record_id"], UUID())
+          - set(attributes["observer.tenant"], "a")
+  transform/b:
+    error_mode: ignore
+    log_statements:
+      - context: log
+        statements:
+          - set(attributes["bench.record_id"], UUID())
+          - set(attributes["observer.tenant"], "b")
+    trace_statements:
+      - context: span
+        statements:
+          - set(attributes["bench.record_id"], UUID())
+          - set(attributes["observer.tenant"], "b")
 exporters:
   otlp_http/a:
     endpoint: "http://127.0.0.1:${env:P1_SINK_PORT}"
@@ -96,17 +122,17 @@ service:
   pipelines:
     logs/a:
       receivers: [otlp/a]
-      processors: [memory_limiter, redaction]
+      processors: [memory_limiter, redaction, transform/a]
       exporters: [otlp_http/a]
     traces/a:
       receivers: [otlp/a]
-      processors: [memory_limiter, redaction]
+      processors: [memory_limiter, redaction, transform/a]
       exporters: [otlp_http/a]
     logs/b:
       receivers: [otlp/b]
-      processors: [memory_limiter, redaction]
+      processors: [memory_limiter, redaction, transform/b]
       exporters: [otlp_http/b]
     traces/b:
       receivers: [otlp/b]
-      processors: [memory_limiter, redaction]
+      processors: [memory_limiter, redaction, transform/b]
       exporters: [otlp_http/b]

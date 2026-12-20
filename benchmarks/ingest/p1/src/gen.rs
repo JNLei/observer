@@ -106,6 +106,15 @@ fn outcome_for(status: u16) -> &'static str {
     }
 }
 
+/// Open-loop schedule shared by every worker (period pacing and the epoch
+/// anchor used to derive the intended wall-clock send time).
+#[derive(Clone, Copy)]
+struct Schedule {
+    period: Duration,
+    epoch_at_start: u128,
+    start: Instant,
+}
+
 /// One request over a fresh connection: no reuse, no retry, so a transport
 /// failure is always an unconfirmed `unknown` outcome.
 async fn send_once(
@@ -132,8 +141,7 @@ async fn worker(
     ledger: &Mutex<tokio::fs::File>,
     jobs: Arc<tokio::sync::Mutex<std::collections::VecDeque<Job>>>,
     worker_index: usize,
-    period: Duration,
-    start: Instant,
+    schedule: Schedule,
 ) -> Result<()> {
     let path = match args.signal.as_str() {
         "logs" => "/v1/logs",
@@ -151,10 +159,12 @@ async fn worker(
         };
         let global = worker_index + index * args.concurrency;
         index += 1;
-        let due = start + period * global as u32;
+        let due = schedule.start + schedule.period * global as u32;
         tokio::time::sleep_until(due).await;
 
-        let scheduled_ns = now_ns();
+        // The intended (due) wall-clock time, so generator stalls remain visible
+        // as sent_ns - scheduled_ns rather than hidden by recording actual time.
+        let scheduled_ns = schedule.epoch_at_start + due.duration_since(schedule.start).as_nanos();
         let intent = Intent {
             kind: "intent",
             run: &args.run,
@@ -166,7 +176,13 @@ async fn worker(
             scheduled_ns,
         };
         let line = format!("{}\n", json!(intent));
-        ledger.lock().await.write_all(line.as_bytes()).await?;
+        // Flush so "intent before send" is durable in the ledger before the
+        // request goes out, even if the process is killed mid-send.
+        {
+            let mut ledger = ledger.lock().await;
+            ledger.write_all(line.as_bytes()).await?;
+            ledger.flush().await?;
+        }
 
         let body = job.gzipped.clone().unwrap_or_else(|| job.wire.clone());
         let sent_ns = now_ns();
@@ -226,11 +242,11 @@ async fn worker(
                 })
             }
         };
-        ledger
-            .lock()
-            .await
-            .write_all(format!("{}\n", result).as_bytes())
-            .await?;
+        {
+            let mut ledger = ledger.lock().await;
+            ledger.write_all(format!("{}\n", result).as_bytes()).await?;
+            ledger.flush().await?;
+        }
     }
     Ok(())
 }
@@ -261,12 +277,12 @@ pub async fn run(args: GenArgs) -> Result<()> {
         let wire = match args.signal.as_str() {
             "logs" => wire::encode_logs_request(
                 (first..=last)
-                    .map(|s| gen_log(args.seed, &args.tenant, s))
+                    .map(|s| gen_log(args.seed, &args.tenant, s, &args.run))
                     .collect(),
             ),
             _ => wire::encode_traces_request(
                 (first..=last)
-                    .map(|s| gen_span(args.seed, &args.tenant, s))
+                    .map(|s| gen_span(args.seed, &args.tenant, s, &args.run))
                     .collect(),
             ),
         };
@@ -299,18 +315,28 @@ pub async fn run(args: GenArgs) -> Result<()> {
         Some(r) if r > 0.0 => args.batch as f64 / r,
         _ => 0.0,
     });
-    let start = Instant::now();
+    let schedule = Schedule {
+        period,
+        epoch_at_start: now_ns(),
+        start: Instant::now(),
+    };
     let mut handles = Vec::new();
     for i in 0..args.concurrency {
         let args = args.clone();
         let ledger = ledger.clone();
         let jobs = jobs.clone();
         handles.push(tokio::spawn(async move {
-            worker(&args, addr, &ledger, jobs, i, period, start).await
+            worker(&args, addr, &ledger, jobs, i, schedule).await
         }));
     }
-    for handle in handles {
-        handle.await??;
-    }
+    // Bound the whole send: a hung Collector must not hang the rig.
+    const GEN_TIMEOUT: Duration = Duration::from_secs(300);
+    tokio::time::timeout(GEN_TIMEOUT, async {
+        for handle in handles {
+            handle.await??;
+        }
+        Ok::<(), anyhow::Error>(())
+    })
+    .await??;
     Ok(())
 }

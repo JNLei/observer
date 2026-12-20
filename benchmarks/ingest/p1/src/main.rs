@@ -84,6 +84,7 @@ fn main() -> Result<()> {
             listen: required(&flags, "listen")?,
             control: required(&flags, "control")?,
             mode: one(&flags, "mode").unwrap_or_else(|| "ok".to_string()),
+            run: required(&flags, "run")?,
             tenant_a: one(&flags, "tenant-a"),
             tenant_b: one(&flags, "tenant-b"),
             reject_modulus: parse(&flags, "reject-modulus", 0u64)?,
@@ -91,7 +92,7 @@ fn main() -> Result<()> {
         "reconcile" => {
             let seed: u64 = parse(&flags, "seed", 0)?;
             let arm = required(&flags, "arm")?;
-            let reject_modulus: u64 = parse(&flags, "reject-modulus", 0)?;
+            let run = required(&flags, "run")?;
             let output = required(&flags, "output")?;
             let ledger_files = flags.get("ledger").cloned().unwrap_or_default();
             if ledger_files.is_empty() {
@@ -137,7 +138,7 @@ fn main() -> Result<()> {
             )
             .map_err(|e| anyhow!("opening sink db {db_path}: {e}"))?;
             let mut stmt = conn
-                .prepare("SELECT tenant, signal, seq, content FROM deliveries ORDER BY id")
+                .prepare("SELECT tenant, signal, seq, run, record_id, content FROM deliveries ORDER BY id")
                 .map_err(|e| anyhow!("querying sink db: {e}"))?;
             let deliveries = stmt
                 .query_map([], |row| {
@@ -145,14 +146,37 @@ fn main() -> Result<()> {
                         tenant: row.get(0)?,
                         signal: row.get(1)?,
                         seq: row.get::<_, i64>(2)? as u64,
-                        content: row.get(3)?,
+                        run: row.get(3)?,
+                        record_id: row.get(4)?,
+                        content: row.get(5)?,
                     })
                 })
                 .map_err(|e| anyhow!("reading sink db: {e}"))?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| anyhow!("reading sink db rows: {e}"))?;
-            let verdict =
-                reconcile::reconcile(seed, &arm, reject_modulus, &intents, &results, &deliveries);
+            let mut stmt = conn
+                .prepare("SELECT tenant, signal, seq FROM rejections ORDER BY tenant, signal, seq")
+                .map_err(|e| anyhow!("querying sink rejections: {e}"))?;
+            let rejections = stmt
+                .query_map([], |row| {
+                    Ok(reconcile::Rejection {
+                        tenant: row.get(0)?,
+                        signal: row.get(1)?,
+                        seq: row.get::<_, i64>(2)? as u64,
+                    })
+                })
+                .map_err(|e| anyhow!("reading sink rejections: {e}"))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| anyhow!("reading sink rejections rows: {e}"))?;
+            let verdict = reconcile::reconcile(
+                seed,
+                &arm,
+                &run,
+                &intents,
+                &results,
+                &deliveries,
+                &rejections,
+            );
             let out = serde_json::to_string_pretty(&verdict)?;
             std::fs::write(&output, format!("{out}\n"))?;
             println!("{out}");

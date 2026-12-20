@@ -1,28 +1,65 @@
 //! Canonical synthetic corpus shared by the generator, sink and reconciler.
 //!
-//! Every record is a pure function of `(seed, signal, seq, tenant)`, so the
-//! reconciler can reconstruct the full typed record and compare it against what
-//! the sink actually stored, instead of trusting a digest. The same module is
-//! used to *encode* (generator), *decode and fingerprint* (sink) and
-//! *reconstruct* (reconciler), so the three can never drift.
+//! Every record is a pure function of `(seed, signal, seq, tenant, run)`, so
+//! the reconciler can reconstruct the full typed record and compare it against
+//! what the sink actually stored, instead of trusting a digest. The same module
+//! is used to *encode* (generator), *decode and fingerprint* (sink) and
+//! *reconstruct* (reconciler), so the three can never drift. `run` is a
+//! per-trial label that varies between runs but is stable within a replay, so
+//! it cannot be mistaken for the stable identities `(seed, signal, seq, tenant)`.
 
 use opentelemetry_proto::tonic::common::v1::{any_value::Value as V, AnyValue, KeyValue};
 use opentelemetry_proto::tonic::logs::v1::LogRecord;
 use opentelemetry_proto::tonic::trace::v1::span::{Event, Link};
 use opentelemetry_proto::tonic::trace::v1::{Span, Status};
-use serde_json::{json, Map, Value as Json};
+use serde_json::{json, Value as Json};
 
 /// Attribute keys with a fixed meaning for the rig.
 pub const SEQ_KEY: &str = "bench.seq";
 pub const TENANT_KEY: &str = "bench.tenant";
+pub const RUN_KEY: &str = "bench.run";
 pub const SECRET_KEY: &str = "p1.secret";
 pub const SECRET_PREFIX: &str = "p1-secret-";
+/// Arm A3 stamps a stable record ID and a trusted tenant before the exporter.
+pub const RECORD_ID_KEY: &str = "bench.record_id";
+pub const TRUSTED_TENANT_KEY: &str = "observer.tenant";
+
+/// Fixed resource-level canary secret (shared by every request), matching the
+/// redaction `blocked_values` pattern. Used to prove redaction covers resource
+/// attributes, not only record attributes.
+pub const RESOURCE_CANARY: &str = "p1-secret-00cafec0de";
+
+/// Fixed scope and schema identity exercised by the wire encoder so resource,
+/// scope and schema-URL fidelity is checked, not silently dropped.
+pub const SCOPE_NAME: &str = "p1-bench";
+pub const SCOPE_VERSION: &str = "0.1.0";
+pub const SCHEMA_URL: &str = "https://p1-bench/schema/0.1.0";
+pub const SCOPE_SCHEMA_URL: &str = "";
+pub const SERVICE_NAME: &str = "p1-bench";
 
 /// Log body sizes exercised by the corpus, cycling with `seq`.
 pub const BODY_SIZES: [usize; 4] = [32, 256, 1024, 8192];
 
 /// Number of spans per parentage tree (1 root + 7 descendants).
 pub const TREE_SIZE: u64 = 8;
+
+/// Instrumentation scope decoded from a request.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScopeInfo {
+    pub name: String,
+    pub version: String,
+    pub attributes: Vec<KeyValue>,
+}
+
+impl Default for ScopeInfo {
+    fn default() -> Self {
+        ScopeInfo {
+            name: SCOPE_NAME.to_string(),
+            version: SCOPE_VERSION.to_string(),
+            attributes: Vec::new(),
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Deterministic mixing. splitmix64 keeps every derived field stable and
@@ -56,7 +93,8 @@ fn span_id_bytes(seed: u64, key: u64) -> Vec<u8> {
 }
 
 /// The synthetic per-record secret. Redacted by arm A3 before persistence; the
-/// reconciler checks it never reaches the sink as its raw value there.
+/// reconciler checks it never reaches the sink as its raw value there. Stable
+/// across replays because it is a pure function of the identity, not the run.
 pub fn secret(seed: u64, tenant: &str, signal: &str, seq: u64) -> String {
     format!(
         "{SECRET_PREFIX}{:016x}",
@@ -114,13 +152,29 @@ fn kv(key: &str, value: AnyValue) -> KeyValue {
     }
 }
 
-/// Mixed attribute types for logs, exercising every AnyValue kind.
-fn mixed_attributes(seed: u64, tenant: &str, signal: &str, seq: u64) -> Vec<KeyValue> {
+/// Resource attributes shared by every request (service name plus the resource
+/// canary). `run` is a per-record attribute, not a resource attribute.
+pub fn resource_attributes() -> Vec<KeyValue> {
+    vec![
+        kv("service.name", sv(SERVICE_NAME)),
+        kv("resource.canary", sv(RESOURCE_CANARY)),
+    ]
+}
+
+/// Mixed attribute types for logs and spans, exercising every AnyValue kind.
+/// The secret is embedded only where the pinned redaction processor masks it:
+/// the top-level attribute, the log body, span-event attributes and the
+/// resource canary. Nested map/array values are deliberately secret-free: the
+/// redaction processor does not recurse into them (verified), so a nested
+/// secret would reach the sink unredacted.
+fn mixed_attributes(seed: u64, tenant: &str, signal: &str, seq: u64, run: &str) -> Vec<KeyValue> {
     let m = mix(seed, seq, 0x4154);
+    let s = secret(seed, tenant, signal, seq);
     let mut attrs = vec![
         kv(SEQ_KEY, iv(seq as i64)),
         kv(TENANT_KEY, sv(tenant)),
-        kv(SECRET_KEY, sv(secret(seed, tenant, signal, seq))),
+        kv(RUN_KEY, sv(run)),
+        kv(SECRET_KEY, sv(s.clone())),
         kv("attr.str", sv(format!("s-{:016x}", m))),
         kv("attr.int", iv((m as i64).wrapping_mul(31))),
         kv("attr.double", dv((seq as f64) * 0.5)),
@@ -170,9 +224,12 @@ fn severity_text(severity_number: i32) -> String {
     }
 }
 
-fn log_body(seq: u64) -> String {
+fn log_body(seed: u64, tenant: &str, seq: u64) -> String {
     let size = BODY_SIZES[((seq - 1) % 4) as usize];
-    let prefix = format!("bench-log-{seq:09}-");
+    let prefix = format!(
+        "bench-log-{seq:09}-secret={}",
+        secret(seed, tenant, "logs", seq)
+    );
     let mut body = prefix.clone();
     body.extend(std::iter::repeat_n('x', size.saturating_sub(prefix.len())));
     body
@@ -187,7 +244,7 @@ fn flags(seq: u64) -> u32 {
 // Log generation.
 // ---------------------------------------------------------------------------
 
-pub fn gen_log(seed: u64, tenant: &str, seq: u64) -> LogRecord {
+pub fn gen_log(seed: u64, tenant: &str, seq: u64, run: &str) -> LogRecord {
     let severity_number = 1 + (seq % 24) as i32;
     LogRecord {
         time_unix_nano: seed * 1_000_000 + seq * 1_000,
@@ -197,10 +254,10 @@ pub fn gen_log(seed: u64, tenant: &str, seq: u64) -> LogRecord {
         trace_id: trace_id_bytes(seed, seq),
         span_id: span_id_bytes(seed, seq),
         flags: flags(seq),
-        body: Some(sv(log_body(seq))),
-        attributes: mixed_attributes(seed, tenant, "logs", seq),
+        body: Some(sv(log_body(seed, tenant, seq))),
+        attributes: mixed_attributes(seed, tenant, "logs", seq, run),
         dropped_attributes_count: 0,
-        event_name: String::new(),
+        event_name: format!("log-event-{seq}"),
     }
 }
 
@@ -228,7 +285,7 @@ fn span_kind(seq: u64) -> i32 {
     (seq % 6) as i32
 }
 
-pub fn gen_span(seed: u64, tenant: &str, seq: u64) -> Span {
+pub fn gen_span(seed: u64, tenant: &str, seq: u64, run: &str) -> Span {
     let root = tree_root(seq);
     let start = seed * 1_000_000 + seq * 10_000;
     let end = start + 500 + (seq % 100);
@@ -239,6 +296,7 @@ pub fn gen_span(seed: u64, tenant: &str, seq: u64) -> Span {
         attributes: vec![
             kv("evt.seq", iv(seq as i64)),
             kv("evt.str", sv(format!("e-{:08x}", mix(seed, seq, 0x4556)))),
+            kv("evt.secret", sv(secret(seed, tenant, "traces", seq))),
         ],
         dropped_attributes_count: 0,
     }];
@@ -264,7 +322,7 @@ pub fn gen_span(seed: u64, tenant: &str, seq: u64) -> Span {
         start_time_unix_nano: start,
         end_time_unix_nano: end,
         attributes: {
-            let mut a = mixed_attributes(seed, tenant, "traces", seq);
+            let mut a = mixed_attributes(seed, tenant, "traces", seq, run);
             a.push(kv("span.depth", iv((seq - root) as i64)));
             a.sort_by(|x, y| x.key.cmp(&y.key));
             a
@@ -333,14 +391,25 @@ fn hex(bytes: &[u8]) -> String {
     out
 }
 
-/// Attributes as a key-sorted JSON object (the secret is always rendered as
-/// received; the reconciler normalizes it separately for arm A3).
+/// Attributes as a key-sorted array of `{"key", "value"}` pairs. The array form
+/// (rather than a map) preserves duplicate keys so they are detected as a
+/// difference instead of silently collapsed.
 fn canonical_attributes(attrs: &[KeyValue]) -> Json {
-    let mut map: Map<String, Json> = Map::new();
-    for attr in attrs {
-        map.insert(attr.key.clone(), canonical_keyvalue(attr));
-    }
-    Json::Object(map)
+    let mut entries: Vec<(&str, Json)> = attrs
+        .iter()
+        .map(|kv| (kv.key.as_str(), canonical_keyvalue(kv)))
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(b.0).then_with(|| json_key(a).cmp(&json_key(b))));
+    Json::Array(
+        entries
+            .into_iter()
+            .map(|(k, v)| json!({"key": k, "value": v}))
+            .collect(),
+    )
+}
+
+fn json_key(e: &(&str, Json)) -> String {
+    e.1.to_string()
 }
 
 pub fn canonical_log(r: &LogRecord) -> Json {
@@ -355,6 +424,7 @@ pub fn canonical_log(r: &LogRecord) -> Json {
         "body": r.body.as_ref().map(canonical_anyvalue).unwrap_or_else(|| json!({"empty": true})),
         "attributes": canonical_attributes(&r.attributes),
         "dropped_attributes_count": r.dropped_attributes_count,
+        "event_name": r.event_name,
     })
 }
 
@@ -388,5 +458,47 @@ pub fn canonical_span(s: &Span) -> Json {
         "dropped_links_count": s.dropped_links_count,
         "status": s.status.as_ref().map(|st| json!({"message": st.message, "code": st.code})).unwrap_or(Json::Null),
         "flags": s.flags,
+    })
+}
+
+/// Full stored-record content: the request-level resource, scope and schema URL
+/// plus the typed record. The sink stores this; the reconciler reconstructs it.
+pub fn canonical_log_content(
+    resource: &[KeyValue],
+    scope: &ScopeInfo,
+    schema_url: &str,
+    scope_schema_url: &str,
+    record: &LogRecord,
+) -> Json {
+    json!({
+        "resource": canonical_attributes(resource),
+        "scope": {
+            "name": scope.name,
+            "version": scope.version,
+            "attributes": canonical_attributes(&scope.attributes),
+        },
+        "schema_url": schema_url,
+        "scope_schema_url": scope_schema_url,
+        "record": canonical_log(record),
+    })
+}
+
+pub fn canonical_span_content(
+    resource: &[KeyValue],
+    scope: &ScopeInfo,
+    schema_url: &str,
+    scope_schema_url: &str,
+    span: &Span,
+) -> Json {
+    json!({
+        "resource": canonical_attributes(resource),
+        "scope": {
+            "name": scope.name,
+            "version": scope.version,
+            "attributes": canonical_attributes(&scope.attributes),
+        },
+        "schema_url": schema_url,
+        "scope_schema_url": scope_schema_url,
+        "record": canonical_span(span),
     })
 }

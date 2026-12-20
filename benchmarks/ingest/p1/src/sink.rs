@@ -2,6 +2,12 @@
 //! commits every accepted delivery to a local SQLite file *before* responding,
 //! and records received/committed/replied timestamps. A raw TCP control socket
 //! switches modes and reports counters, so the orchestrator can fault it.
+//!
+//! In arm A3 (tenant tokens configured) the sink binds tenant identity from the
+//! Collector's trusted `observer.tenant` stamp and requires a stable
+//! `bench.record_id`, rather than trusting the record's own `bench.tenant`
+//! claim. Every arm verifies `bench.run` matches the trial's run ID, so a
+//! leaked Collector from an earlier trial cannot feed a later one.
 
 use crate::record;
 use crate::wire;
@@ -88,6 +94,7 @@ struct Counts {
     replied: u64,
     rejected: u64,
     auth_violations: u64,
+    run_violations: u64,
 }
 
 #[derive(Clone)]
@@ -96,6 +103,7 @@ pub struct SinkArgs {
     pub listen: String,
     pub control: String,
     pub mode: String,
+    pub run: String,
     pub tenant_a: Option<String>,
     pub tenant_b: Option<String>,
     pub reject_modulus: u64,
@@ -106,6 +114,7 @@ struct Sink {
     mode: Mutex<Mode>,
     counts: Mutex<Counts>,
     tenants: Option<(String, String)>,
+    run: String,
     reject_modulus: u64,
     sqlite_version: String,
     pragmas: Mutex<std::collections::BTreeMap<String, String>>,
@@ -132,21 +141,28 @@ fn failure(code: u16) -> Reply {
     response(code, PROTO, Bytes::new())
 }
 
-/// Extract (tenant, seq, secret) from an attribute list. Missing or malformed
-/// identity means the record is invalid for this rig.
-fn identity(
-    attrs: &[opentelemetry_proto::tonic::common::v1::KeyValue],
-) -> Option<(String, u64, String)> {
+/// Per-record identity fields extracted from attributes.
+struct RecordId {
+    claimed_tenant: String,
+    seq: u64,
+    run: String,
+    observer_tenant: Option<String>,
+    record_id: Option<String>,
+}
+
+fn identity(attrs: &[opentelemetry_proto::tonic::common::v1::KeyValue]) -> Option<RecordId> {
     use opentelemetry_proto::tonic::common::v1::any_value::Value as V;
-    let mut tenant = None;
+    let mut claimed_tenant = None;
     let mut seq = None;
-    let mut secret = None;
+    let mut run = None;
+    let mut observer_tenant = None;
+    let mut record_id = None;
     for attr in attrs {
         let value = attr.value.as_ref()?.value.as_ref()?;
         match attr.key.as_str() {
             record::TENANT_KEY => {
                 if let V::StringValue(s) = value {
-                    tenant = Some(s.clone());
+                    claimed_tenant = Some(s.clone());
                 }
             }
             record::SEQ_KEY => {
@@ -156,35 +172,68 @@ fn identity(
                     }
                 }
             }
-            record::SECRET_KEY => {
+            record::RUN_KEY => {
                 if let V::StringValue(s) = value {
-                    secret = Some(s.clone());
+                    run = Some(s.clone());
+                }
+            }
+            record::SECRET_KEY => {}
+            record::TRUSTED_TENANT_KEY => {
+                if let V::StringValue(s) = value {
+                    observer_tenant = Some(s.clone());
+                }
+            }
+            record::RECORD_ID_KEY => {
+                if let V::StringValue(s) = value {
+                    record_id = Some(s.clone());
                 }
             }
             _ => {}
         }
     }
-    Some((tenant?, seq?, secret.unwrap_or_default()))
+    Some(RecordId {
+        claimed_tenant: claimed_tenant?,
+        seq: seq?,
+        run: run?,
+        observer_tenant,
+        record_id,
+    })
 }
 
 struct Delivery {
     tenant: String,
     signal: String,
     seq: u64,
+    run: String,
+    record_id: Option<String>,
     content: String,
 }
 
-fn commit(deliveries: &[Delivery], received_ns: u128, sink: &Sink) -> Result<u128, String> {
+struct Rejection {
+    tenant: String,
+    signal: String,
+    seq: u64,
+}
+
+/// Commit accepted deliveries plus recorded rejections in one immediate
+/// transaction, returning the commit-completion timestamp (taken after
+/// `COMMIT`) and the inserted row ids.
+fn commit(
+    deliveries: &[Delivery],
+    rejections: &[Rejection],
+    received_ns: u128,
+    sink: &Sink,
+) -> Result<(u128, Vec<i64>), String> {
     let mut db = sink.db.lock().unwrap();
     let tx = db
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
-    let committed_ns = now_ns();
+    let mut ids = Vec::with_capacity(deliveries.len());
     {
         let mut stmt = tx
             .prepare(
-                "INSERT INTO deliveries(tenant, signal, seq, received_ns, committed_ns, replied_ns, content)
-                 VALUES(?1, ?2, ?3, ?4, ?5, NULL, ?6)",
+                "INSERT INTO deliveries(tenant, signal, seq, run, record_id, received_ns, committed_ns, replied_ns, content)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, 0, NULL, ?7)",
             )
             .map_err(|e| e.to_string())?;
         for d in deliveries {
@@ -192,24 +241,57 @@ fn commit(deliveries: &[Delivery], received_ns: u128, sink: &Sink) -> Result<u12
                 d.tenant,
                 d.signal,
                 d.seq as i64,
+                d.run,
+                d.record_id,
                 received_ns as i64,
-                committed_ns as i64,
                 d.content,
             ])
             .map_err(|e| e.to_string())?;
+            ids.push(tx.last_insert_rowid());
+        }
+        if !rejections.is_empty() {
+            let mut rs = tx
+                .prepare("INSERT INTO rejections(tenant, signal, seq) VALUES(?1, ?2, ?3)")
+                .map_err(|e| e.to_string())?;
+            for r in rejections {
+                rs.execute(params![r.tenant, r.signal, r.seq as i64])
+                    .map_err(|e| e.to_string())?;
+            }
         }
     }
     tx.commit().map_err(|e| e.to_string())?;
-    Ok(committed_ns)
+    // The durability point: committed_ns is taken after COMMIT returned, not
+    // before. It is written in the same UPDATE as replied_ns below so a request
+    // costs one commit plus one finalize, not three syncs.
+    let committed_ns = now_ns();
+    Ok((committed_ns, ids))
 }
 
-fn mark_replied(committed_ns: u128, sink: &Sink) -> Result<(), String> {
+/// Record `committed_ns` (and, for a normal reply, `replied_ns` taken
+/// immediately before the response is handed to hyper) in one UPDATE.
+fn finalize(ids: &[i64], committed_ns: u128, sink: &Sink, replied: bool) -> Result<(), String> {
+    if ids.is_empty() {
+        return Ok(());
+    }
     let db = sink.db.lock().unwrap();
-    db.execute(
-        "UPDATE deliveries SET replied_ns = ?1 WHERE committed_ns = ?2 AND replied_ns IS NULL",
-        params![now_ns() as i64, committed_ns as i64],
-    )
-    .map_err(|e| e.to_string())?;
+    if replied {
+        let replied_ns = now_ns() as i64;
+        let mut stmt = db
+            .prepare("UPDATE deliveries SET committed_ns = ?1, replied_ns = ?2 WHERE id = ?3")
+            .map_err(|e| e.to_string())?;
+        for id in ids {
+            stmt.execute(params![committed_ns as i64, replied_ns, id])
+                .map_err(|e| e.to_string())?;
+        }
+    } else {
+        let mut stmt = db
+            .prepare("UPDATE deliveries SET committed_ns = ?1 WHERE id = ?2")
+            .map_err(|e| e.to_string())?;
+        for id in ids {
+            stmt.execute(params![committed_ns as i64, id])
+                .map_err(|e| e.to_string())?;
+        }
+    }
     Ok(())
 }
 
@@ -247,6 +329,37 @@ async fn read_body(req: Request<Incoming>) -> Result<Vec<u8>, u16> {
     Ok(inflated)
 }
 
+/// Bind the authoritative tenant for a record. In A3 mode (tokens configured)
+/// the trusted `observer.tenant` stamp wins and `bench.record_id` must be
+/// present; otherwise the record's own claim is used.
+async fn bind_tenant(
+    id: &RecordId,
+    expected_tenant: Option<&String>,
+    sink: &Sink,
+) -> Result<String, ()> {
+    match expected_tenant {
+        None => Ok(id.claimed_tenant.clone()),
+        Some(expected) => {
+            let mut violation = false;
+            let observer = match &id.observer_tenant {
+                Some(o) if o == expected => o.clone(),
+                _ => {
+                    violation = true;
+                    String::new()
+                }
+            };
+            if id.record_id.is_none() {
+                violation = true;
+            }
+            if violation {
+                sink.counts.lock().await.auth_violations += 1;
+                return Err(());
+            }
+            Ok(observer)
+        }
+    }
+}
+
 async fn ingest(req: Request<Incoming>, sink: Arc<Sink>) -> Result<Reply, AnyError> {
     let received_ns = now_ns();
     let signal = match req.uri().path() {
@@ -262,9 +375,7 @@ async fn ingest(req: Request<Incoming>, sink: Arc<Sink>) -> Result<Reply, AnyErr
         return Ok(failure(415));
     }
 
-    // Auth cross-check (test oracle for arm A3): when tenant tokens are
-    // configured, the request must carry a matching bearer token, and every
-    // record's bench.tenant must agree with the token's tenant.
+    // Request-level auth (arm A3): the bearer token selects the tenant.
     let expected_tenant: Option<String> = match &sink.tenants {
         Some((a, b)) => {
             let header = req
@@ -316,71 +427,105 @@ async fn ingest_store(
 ) -> Result<Reply, AnyError> {
     sink.counts.lock().await.requests += 1;
     let modulus = sink.reject_modulus;
+    let expected_run = sink.run.clone();
     let mut deliveries = Vec::new();
+    let mut rejections = Vec::new();
     let mut total = 0usize;
     let mut rejected = 0usize;
 
     if signal == "logs" {
-        let records = match wire::decode_logs_request(body) {
-            Ok(r) => r,
+        let batch = match wire::decode_logs_request(body) {
+            Ok(b) => b,
             Err(code) => return Ok(failure(code)),
         };
-        for record in &records {
+        for record in &batch.records {
             total += 1;
-            let Some((tenant, seq, _secret)) = identity(&record.attributes) else {
+            let Some(id) = identity(&record.attributes) else {
                 return Ok(failure(400));
             };
-            if let Some(expected) = &expected_tenant {
-                if &tenant != expected {
-                    sink.counts.lock().await.auth_violations += 1;
-                    return Ok(failure(403));
-                }
+            if id.run != expected_run {
+                sink.counts.lock().await.run_violations += 1;
+                return Ok(failure(403));
             }
-            if mode == Mode::Partial && modulus > 0 && seq.is_multiple_of(modulus) {
+            let tenant = match bind_tenant(&id, expected_tenant.as_ref(), &sink).await {
+                Ok(t) => t,
+                Err(()) => return Ok(failure(403)),
+            };
+            if mode == Mode::Partial && modulus > 0 && id.seq.is_multiple_of(modulus) {
                 rejected += 1;
+                rejections.push(Rejection {
+                    tenant,
+                    signal: signal.to_string(),
+                    seq: id.seq,
+                });
                 continue;
             }
-            let content = record::canonical_log(record).to_string();
+            let content = record::canonical_log_content(
+                &batch.resource,
+                &batch.scope,
+                &batch.schema_url,
+                &batch.scope_schema_url,
+                record,
+            )
+            .to_string();
             deliveries.push(Delivery {
                 tenant,
                 signal: signal.to_string(),
-                seq,
+                seq: id.seq,
+                run: id.run,
+                record_id: id.record_id,
                 content,
             });
         }
     } else {
-        let spans = match wire::decode_traces_request(body) {
-            Ok(s) => s,
+        let batch = match wire::decode_traces_request(body) {
+            Ok(b) => b,
             Err(code) => return Ok(failure(code)),
         };
-        for span in &spans {
+        for span in &batch.records {
             total += 1;
-            let Some((tenant, seq, _secret)) = identity(&span.attributes) else {
+            let Some(id) = identity(&span.attributes) else {
                 return Ok(failure(400));
             };
-            if let Some(expected) = &expected_tenant {
-                if &tenant != expected {
-                    sink.counts.lock().await.auth_violations += 1;
-                    return Ok(failure(403));
-                }
+            if id.run != expected_run {
+                sink.counts.lock().await.run_violations += 1;
+                return Ok(failure(403));
             }
-            if mode == Mode::Partial && modulus > 0 && seq.is_multiple_of(modulus) {
+            let tenant = match bind_tenant(&id, expected_tenant.as_ref(), &sink).await {
+                Ok(t) => t,
+                Err(()) => return Ok(failure(403)),
+            };
+            if mode == Mode::Partial && modulus > 0 && id.seq.is_multiple_of(modulus) {
                 rejected += 1;
+                rejections.push(Rejection {
+                    tenant,
+                    signal: signal.to_string(),
+                    seq: id.seq,
+                });
                 continue;
             }
-            let content = record::canonical_span(span).to_string();
+            let content = record::canonical_span_content(
+                &batch.resource,
+                &batch.scope,
+                &batch.schema_url,
+                &batch.scope_schema_url,
+                span,
+            )
+            .to_string();
             deliveries.push(Delivery {
                 tenant,
                 signal: signal.to_string(),
-                seq,
+                seq: id.seq,
+                run: id.run,
+                record_id: id.record_id,
                 content,
             });
         }
     }
 
     let stored = deliveries.len();
-    let committed_ns = match commit(&deliveries, received_ns, &sink) {
-        Ok(ns) => ns,
+    let (committed_ns, ids) = match commit(&deliveries, &rejections, received_ns, &sink) {
+        Ok(v) => v,
         Err(e) => {
             eprintln!("sink commit failed: {e}");
             return Ok(failure(503));
@@ -396,6 +541,7 @@ async fn ingest_store(
     if mode == Mode::CommitThenDropReply {
         // Durably stored, then the reply is dropped: the Collector sees a reset
         // and will retry, producing a duplicate delivery the reconciler sees.
+        let _ = finalize(&ids, committed_ns, &sink, false);
         return Err(anyhow!("reply dropped after commit"));
     }
     let reply = if signal == "logs" {
@@ -403,7 +549,7 @@ async fn ingest_store(
     } else {
         wire::encode_traces_response(rejected)
     };
-    if let Err(e) = mark_replied(committed_ns, &sink) {
+    if let Err(e) = finalize(&ids, committed_ns, &sink, true) {
         eprintln!("sink replied-mark failed: {e}");
     }
     sink.counts.lock().await.replied += stored as u64;
@@ -444,17 +590,40 @@ async fn control_client(stream: TcpStream, sink: Arc<Sink>) -> Result<()> {
             }
             "counts" => {
                 let c = sink.counts.lock().await;
+                let unique: i64 = {
+                    let db = sink.db.lock().unwrap();
+                    db.query_row(
+                        "SELECT COUNT(DISTINCT tenant || '|' || signal || '|' || seq) FROM deliveries",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(-1)
+                };
                 format!(
                     "{}\n",
                     json!({
                         "requests": c.requests,
                         "received": c.received,
                         "committed": c.committed,
+                        "unique": unique,
                         "replied": c.replied,
                         "rejected": c.rejected,
                         "auth_violations": c.auth_violations,
+                        "run_violations": c.run_violations,
                     })
                 )
+            }
+            "tenants" => {
+                let db = sink.db.lock().unwrap();
+                let mut stmt = db
+                    .prepare("SELECT tenant, COUNT(*) FROM deliveries GROUP BY tenant")
+                    .unwrap();
+                let rows: Vec<(String, i64)> = stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .unwrap()
+                    .collect::<Result<_, _>>()
+                    .unwrap_or_default();
+                format!("{}\n", json!(rows))
             }
             "pragmas" => {
                 let p = sink.pragmas.lock().await;
@@ -501,12 +670,19 @@ fn open_db(
             tenant TEXT NOT NULL,
             signal TEXT NOT NULL,
             seq INTEGER NOT NULL,
+            run TEXT NOT NULL,
+            record_id TEXT,
             received_ns INTEGER NOT NULL,
             committed_ns INTEGER NOT NULL,
             replied_ns INTEGER,
             content TEXT NOT NULL
         );
-        CREATE INDEX IF NOT EXISTS idx_identity ON deliveries(tenant, signal, seq);",
+        CREATE INDEX IF NOT EXISTS idx_identity ON deliveries(tenant, signal, seq);
+        CREATE TABLE IF NOT EXISTS rejections (
+            tenant TEXT NOT NULL,
+            signal TEXT NOT NULL,
+            seq INTEGER NOT NULL
+        );",
     )?;
     Ok((conn, sqlite_version, pragmas))
 }
@@ -527,6 +703,7 @@ pub async fn run(args: SinkArgs) -> Result<()> {
         mode: Mutex::new(mode),
         counts: Mutex::default(),
         tenants,
+        run: args.run,
         reject_modulus: args.reject_modulus,
         sqlite_version,
         pragmas: Mutex::new(pragmas),
