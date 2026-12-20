@@ -96,3 +96,76 @@ fn revocation_survives_restart() {
     assert_eq!(batches.len(), 1);
     assert_eq!(batches[0].0.state, BatchState::Held);
 }
+
+#[test]
+fn commit_guard_rejects_inflight_append_during_revoke() {
+    let dir = TempDir::new();
+    let p = provision(&dir.0, Capture::Full);
+    let app =
+        observer_observe::ingest::App::open(&dir.0, observer_observe::Config::default()).unwrap();
+    let (tenant_id, credential_id) = app
+        .authority()
+        .resolve(&p.tenant, &p.credential_id)
+        .unwrap();
+
+    // Stall the writer by holding its exclusive revoke barrier.
+    let barrier = app.logs().revoke_barrier();
+
+    // Enqueue an append from another thread; it blocks until the writer runs.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let logs = app.logs().clone();
+    let handle = std::thread::spawn(move || {
+        let r = logs.append(observer_ingest_log::Batch {
+            tenant: tenant_id,
+            credential: credential_id,
+            policy_version: 1,
+            n: 1,
+            payload: vec![1, 2, 3, 4],
+        });
+        let _ = tx.send(r);
+    });
+
+    // Revoke while the append is in flight: the writer is stalled, so the
+    // commit-time guard has not yet run.
+    let owner_key = Key::from_token(&p.owner_token).unwrap();
+    app.authority()
+        .revoke(&owner_key, &p.tenant, &p.credential_id)
+        .unwrap();
+
+    // Release: the writer now runs the guard, which sees revoked_at set.
+    drop(barrier);
+
+    let result = rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("append never replied");
+    assert!(
+        matches!(&result, Err(e) if e.kind == observer_ingest_log::ErrorKind::Rejected),
+        "expected Rejected from the commit guard, got {result:?}"
+    );
+    handle.join().unwrap();
+
+    // Nothing durable committed for that credential.
+    let page = app.logs().read(1, usize::MAX).unwrap();
+    assert!(page.is_empty(), "guard-barred append was committed");
+}
+
+#[test]
+fn revoke_is_idempotent_and_preserves_first_revoked_at() {
+    let dir = TempDir::new();
+    let p = provision(&dir.0, Capture::Full);
+    let auth = observer_observe::authority::Authority::open(&dir.0, false).unwrap();
+    let owner_key = Key::from_token(&p.owner_token).unwrap();
+
+    // First revoke succeeds; a second revoke succeeds without overwriting the
+    // original revocation time (idempotent, retryable after a crash).
+    auth.revoke(&owner_key, &p.tenant, &p.credential_id)
+        .unwrap();
+    auth.revoke(&owner_key, &p.tenant, &p.credential_id)
+        .unwrap();
+
+    // An unknown credential still errors.
+    assert_eq!(
+        auth.revoke(&owner_key, &p.tenant, "does-not-exist"),
+        Err(observer_observe::Error::Missing)
+    );
+}

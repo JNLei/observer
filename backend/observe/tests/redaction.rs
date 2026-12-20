@@ -127,6 +127,184 @@ async fn metadata_only_withholds_log_content() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_log_string_field_is_redacted_under_full_capture() {
+    let dir = TempDir::new();
+    let p = provision(&dir.0, Capture::Full);
+    let (port, app) = spawn(&dir.0, observer_observe::Config::default()).await;
+
+    let mut rec = make_log(1);
+    rec.severity_text = format!("sev {CANARY}");
+    rec.event_name = format!("evt {CANARY}");
+    rec.body = Some(any_string(&format!("body {CANARY}")));
+    rec.attributes = vec![
+        kv("plain", any_string(&format!("attr {CANARY}"))),
+        nested_canary(),
+    ];
+    let scope = scope(&format!("scope {CANARY}"), &format!("ver {CANARY}"));
+    let body = logs_request_ex(
+        vec![rec],
+        vec![kv("service.name", any_string(&format!("res {CANARY}")))],
+        &format!("https://{CANARY}.example/res"),
+        scope,
+        &format!("https://{CANARY}.example/scope"),
+    );
+    assert_eq!(post_logs(port, &p.token, body).status, 200);
+
+    let batches = read_batches(app.logs().as_ref());
+    assert_eq!(batches.len(), 1);
+    let (_, env) = &batches[0];
+    // No canary survives in any byte of the durable payload.
+    assert!(!env
+        .request
+        .windows(CANARY.len())
+        .any(|w| w == CANARY.as_bytes()));
+    assert_eq!(env.capture, vec![CaptureStatus::Redacted]);
+
+    let req = ExportLogsServiceRequest::decode(&*env.request).unwrap();
+    let rl = &req.resource_logs[0];
+    assert_eq!(rl.schema_url, "[REDACTED]");
+    assert_eq!(
+        any_string_of(
+            rl.resource.as_ref().unwrap().attributes[0]
+                .value
+                .as_ref()
+                .unwrap()
+        ),
+        "[REDACTED]"
+    );
+    let sl = &rl.scope_logs[0];
+    assert_eq!(sl.schema_url, "[REDACTED]");
+    assert_eq!(sl.scope.as_ref().unwrap().name, "[REDACTED]");
+    assert_eq!(sl.scope.as_ref().unwrap().version, "[REDACTED]");
+    let rec = &sl.log_records[0];
+    assert_eq!(rec.severity_text, "[REDACTED]");
+    assert_eq!(rec.event_name, "[REDACTED]");
+    assert_eq!(any_string_of(rec.body.as_ref().unwrap()), "[REDACTED]");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_span_string_field_is_redacted_under_full_capture() {
+    let dir = TempDir::new();
+    let p = provision(&dir.0, Capture::Full);
+    let (port, app) = spawn(&dir.0, observer_observe::Config::default()).await;
+
+    let mut span = make_span(1);
+    span.name = format!("name {CANARY}");
+    span.trace_state = format!("ts {CANARY}");
+    span.status.as_mut().unwrap().message = format!("status {CANARY}");
+    span.events[0].name = format!("evt {CANARY}");
+    span.events[0].attributes = vec![kv(
+        "exception.message",
+        any_string(&format!("exc {CANARY}")),
+    )];
+    span.links = vec![opentelemetry_proto::tonic::trace::v1::span::Link {
+        trace_id: vec![5u8; 16],
+        span_id: vec![6u8; 8],
+        trace_state: format!("link {CANARY}"),
+        attributes: vec![kv("l", any_string(&format!("lattr {CANARY}")))],
+        ..Default::default()
+    }];
+    let scope = scope(&format!("scope {CANARY}"), &format!("ver {CANARY}"));
+    let body = traces_request_ex(
+        vec![span],
+        vec![],
+        &format!("https://{CANARY}.example/res"),
+        scope,
+        &format!("https://{CANARY}.example/scope"),
+    );
+    assert_eq!(post_spans(port, &p.token, body).status, 200);
+
+    let batches = read_batches(app.spans().as_ref());
+    assert_eq!(batches.len(), 1);
+    let (_, env) = &batches[0];
+    assert!(!env
+        .request
+        .windows(CANARY.len())
+        .any(|w| w == CANARY.as_bytes()));
+    assert_eq!(env.capture, vec![CaptureStatus::Redacted]);
+
+    let req = ExportTraceServiceRequest::decode(&*env.request).unwrap();
+    let rs = &req.resource_spans[0];
+    assert_eq!(rs.schema_url, "[REDACTED]");
+    let ss = &rs.scope_spans[0];
+    assert_eq!(ss.schema_url, "[REDACTED]");
+    assert_eq!(ss.scope.as_ref().unwrap().name, "[REDACTED]");
+    assert_eq!(ss.scope.as_ref().unwrap().version, "[REDACTED]");
+    let span = &ss.spans[0];
+    assert_eq!(span.name, "[REDACTED]");
+    assert_eq!(span.trace_state, "[REDACTED]");
+    assert_eq!(span.status.as_ref().unwrap().message, "[REDACTED]");
+    assert_eq!(span.events[0].name, "[REDACTED]");
+    assert_eq!(span.links[0].trace_state, "[REDACTED]");
+    assert_eq!(
+        any_string_of(span.links[0].attributes[0].value.as_ref().unwrap()),
+        "[REDACTED]"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn metadata_only_redacts_severity_and_clears_event_name() {
+    let dir = TempDir::new();
+    let p = provision(&dir.0, Capture::MetadataOnly);
+    let (port, app) = spawn(&dir.0, observer_observe::Config::default()).await;
+
+    let mut rec = make_log(1);
+    rec.severity_text = format!("sev {CANARY}");
+    rec.event_name = format!("evt {CANARY}");
+    assert_eq!(
+        post_logs(port, &p.token, logs_request(vec![rec], vec![])).status,
+        200
+    );
+
+    let batches = read_batches(app.logs().as_ref());
+    let (_, env) = &batches[0];
+    assert!(!env
+        .request
+        .windows(CANARY.len())
+        .any(|w| w == CANARY.as_bytes()));
+    assert_eq!(env.capture, vec![CaptureStatus::Withheld]);
+    let req = ExportLogsServiceRequest::decode(&*env.request).unwrap();
+    let rec = &req.resource_logs[0].scope_logs[0].log_records[0];
+    // Severity text is kept but redacted; event name is cleared.
+    assert_eq!(rec.severity_text, "[REDACTED]");
+    assert_eq!(rec.event_name, "");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn json_encoding_canary_is_redacted() {
+    let dir = TempDir::new();
+    let p = provision(&dir.0, Capture::Full);
+    let (port, app) = spawn(&dir.0, observer_observe::Config::default()).await;
+
+    let body = format!(
+        r#"{{"resourceLogs":[{{"scopeLogs":[{{"logRecords":[
+            {{"timeUnixNano":"1700000000000000000","severityNumber":9,"severityText":"INFO",
+              "body":{{"stringValue":"{CANARY}"}}}}
+        ]}}]}}]}}"#
+    );
+    let r = request(
+        port,
+        "POST",
+        "/v1/logs",
+        body.as_bytes(),
+        &[
+            ("content-type", "application/json".into()),
+            ("authorization", bearer(&p.token)),
+        ],
+    );
+    assert_eq!(r.status, 200);
+
+    let batches = read_batches(app.logs().as_ref());
+    assert_eq!(batches.len(), 1);
+    let (_, env) = &batches[0];
+    assert!(!env
+        .request
+        .windows(CANARY.len())
+        .any(|w| w == CANARY.as_bytes()));
+    assert_eq!(env.capture, vec![CaptureStatus::Redacted]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn metadata_only_withholds_span_content() {
     let dir = TempDir::new();
     let p = provision(&dir.0, Capture::MetadataOnly);
