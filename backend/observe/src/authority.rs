@@ -414,6 +414,35 @@ impl Authority {
         Ok(())
     }
 
+    /// Recheck a committed batch's credential before dispatch (I3b sink
+    /// consumer). The consumer has only the numeric ids stored on the batch,
+    /// not a bearer, so this returns whether that credential is still active
+    /// (present and not revoked). Never trusts anything client-supplied.
+    pub fn credential_active(&self, tenant: u64, credential: u64) -> Result<bool> {
+        let db = self.db()?;
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM credentials WHERE id=?1 AND tenant_id=?2 AND revoked_at IS NULL)",
+            params![credential as i64, tenant as i64],
+            |r| r.get(0),
+        )
+        .map_err(|_| Error::Internal)
+    }
+
+    /// Resolve a numeric tenant id (the ingest-log key) back to its name.
+    /// Used by the sink consumer to stamp the authority-derived tenant onto a
+    /// replayed record, never a client-controlled claim.
+    pub fn tenant_name(&self, tenant: u64) -> Result<String> {
+        let db = self.db()?;
+        db.query_row(
+            "SELECT name FROM tenants WHERE id=?1",
+            params![tenant as i64],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|_| Error::Internal)?
+        .ok_or(Error::Missing)
+    }
+
     /// All revoked credentials as `(tenant_id, credential_id)` pairs, for
     /// hold reconciliation on reopen.
     pub fn revoked_credentials(&self) -> Result<Vec<(u64, u64)>> {

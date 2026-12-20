@@ -200,6 +200,7 @@ mod tests {
     use opentelemetry_proto::tonic::common::v1::{AnyValue, InstrumentationScope, KeyValue};
     use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
     use opentelemetry_proto::tonic::resource::v1::Resource;
+    use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, ScopeSpans};
     use prost::Message;
 
     fn kv(key: &str, value: &str) -> KeyValue {
@@ -238,6 +239,84 @@ mod tests {
             }],
             schema_url: schema_url.into(),
         }
+    }
+
+    /// A request whose instrumentation scope is absent must decode to an
+    /// *absent* scope (empty name/version), never silently upgraded to the
+    /// corpus's populated scope. The reconciler compares stored content against
+    /// the populated scope, so conflating the two would hide a missing scope.
+    #[test]
+    fn missing_log_scope_decodes_as_absent() {
+        let req = ExportLogsServiceRequest {
+            resource_logs: vec![ResourceLogs {
+                resource: Some(Resource {
+                    attributes: record::resource_attributes(),
+                    ..Default::default()
+                }),
+                scope_logs: vec![ScopeLogs {
+                    scope: None, // absent instrumentation scope
+                    log_records: vec![record::gen_log(1, "a", 1, "run")],
+                    schema_url: record::SCOPE_SCHEMA_URL.to_string(),
+                }],
+                schema_url: record::SCHEMA_URL.to_string(),
+            }],
+        };
+        let batch = decode_logs_request(&req.encode_to_vec()).unwrap();
+        assert_eq!(batch.entries.len(), 1);
+        let scope = &batch.entries[0].scope;
+        assert_eq!(scope.name, "", "absent scope must decode to an empty name");
+        assert_eq!(
+            scope.version, "",
+            "absent scope must decode to an empty version"
+        );
+        assert!(scope.attributes.is_empty());
+        // The point of the fix: absent must be visibly different from the
+        // expected populated scope, or a missing scope would silently pass.
+        assert_ne!(*scope, record::ScopeInfo::canonical());
+    }
+
+    #[test]
+    fn missing_trace_scope_decodes_as_absent() {
+        let req = ExportTraceServiceRequest {
+            resource_spans: vec![ResourceSpans {
+                resource: Some(Resource {
+                    attributes: record::resource_attributes(),
+                    ..Default::default()
+                }),
+                scope_spans: vec![ScopeSpans {
+                    scope: None, // absent instrumentation scope
+                    spans: vec![record::gen_span(1, "a", 1, "run")],
+                    schema_url: record::SCOPE_SCHEMA_URL.to_string(),
+                }],
+                schema_url: record::SCHEMA_URL.to_string(),
+            }],
+        };
+        let batch = decode_traces_request(&req.encode_to_vec()).unwrap();
+        assert_eq!(batch.entries.len(), 1);
+        let scope = &batch.entries[0].scope;
+        assert_eq!(scope.name, "", "absent scope must decode to an empty name");
+        assert_eq!(
+            scope.version, "",
+            "absent scope must decode to an empty version"
+        );
+        assert!(scope.attributes.is_empty());
+        assert_ne!(*scope, record::ScopeInfo::canonical());
+    }
+
+    /// The generator's populated scope must survive a decode round-trip with its
+    /// name and version intact (the expected-populated side of the distinction).
+    #[test]
+    fn populated_log_scope_decodes_to_canonical() {
+        let body = encode_logs_request(vec![record::gen_log(1, "a", 1, "run")]);
+        let batch = decode_logs_request(&body).unwrap();
+        assert_eq!(batch.entries[0].scope, record::ScopeInfo::canonical());
+    }
+
+    #[test]
+    fn populated_trace_scope_decodes_to_canonical() {
+        let body = encode_traces_request(vec![record::gen_span(1, "a", 1, "run")]);
+        let batch = decode_traces_request(&body).unwrap();
+        assert_eq!(batch.entries[0].scope, record::ScopeInfo::canonical());
     }
 
     /// A merged request must keep each record's own resource, scope and schema

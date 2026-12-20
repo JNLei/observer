@@ -81,7 +81,7 @@ fn key(t: &str, s: &str, seq: u64) -> String {
 
 fn expected_content(seed: u64, run: &str, tenant: &str, signal: &str, seq: u64) -> Json {
     let resource = record::resource_attributes();
-    let scope = ScopeInfo::default();
+    let scope = ScopeInfo::canonical();
     if signal == "logs" {
         record::canonical_log_content(
             &resource,
@@ -286,6 +286,11 @@ pub fn reconcile(
     }
 
     let is_a3 = arm == "a3";
+    // Arm B with the consumer's identity stamps: typed fidelity is checked in
+    // full (no redaction masking) but the trusted tenant and record-ID checks
+    // still apply, so a client-claimed tenant or an unstable/missing record ID
+    // is flagged instead of silently passing.
+    let is_stamped = arm == "b-stamped";
     // Per-delivery checks: duplicates, corruption, redaction, transform, parents.
     let mut dup_seen: HashSet<(String, String, u64)> = HashSet::new();
     let mut corrupt_seen: HashSet<(String, String, u64)> = HashSet::new();
@@ -317,6 +322,11 @@ pub fn reconcile(
                     .map(|s| strip_a3(&mask_a3(s, &raw_secret, canary))),
                 Some(strip_a3(&mask_a3(&expected, &raw_secret, canary))),
             )
+        } else if is_stamped {
+            // Full typed fidelity; only the stamp keys (and any redaction.*
+            // markers) are stripped so the stamps themselves are not compared.
+            // `bench.tenant` stays, so a wrong client claim diverges here.
+            (stored.as_ref().map(strip_a3), Some(strip_a3(&expected)))
         } else {
             (stored.clone(), Some(expected.clone()))
         };
@@ -331,6 +341,9 @@ pub fn reconcile(
             if raw.contains(&raw_secret) || raw.contains(record::RESOURCE_CANARY) {
                 v.redaction_breach.push(key(&d.tenant, &d.signal, d.seq));
             }
+        }
+
+        if is_a3 || is_stamped {
             // The trusted tenant stamp must agree with the stored tenant and a
             // stable record ID must be present (read from the dedicated column).
             let observer = stored
@@ -351,7 +364,8 @@ pub fn reconcile(
                 }
             }
         } else if !d.content.contains(&raw_secret) || !d.content.contains(record::RESOURCE_CANARY) {
-            // Secret or resource canary altered/dropped outside the A3 arm.
+            // Secret or resource canary altered/dropped outside the A3/arm-B
+            // stamped arms.
             v.corrupt.push(key(&d.tenant, &d.signal, d.seq));
             corrupt_seen.insert(id.clone());
         }
@@ -654,5 +668,116 @@ mod tests {
         let deliveries = vec![delivery("a", "logs", 1, RUN, content)];
         let v = reconcile(7, "a3", RUN, &intents, &results, &deliveries, &[]);
         assert_eq!(v.redaction_breach, vec!["a/logs/1"]);
+    }
+
+    // -- arm-B stamped identity (b-stamped): trusted tenant + record ID -------
+
+    /// Inject the consumer's identity stamps into a record's attributes,
+    /// optionally overriding the client-claimed `bench.tenant`.
+    fn stamped_content(
+        seed: u64,
+        tenant: &str,
+        signal: &str,
+        seq: u64,
+        record_id: &str,
+        claimed: Option<&str>,
+    ) -> String {
+        let mut v: Json =
+            serde_json::from_str(&correct_content(seed, tenant, signal, seq)).unwrap();
+        let attrs = v["record"]["attributes"].as_array_mut().unwrap();
+        if let Some(c) = claimed {
+            for a in attrs.iter_mut() {
+                if a["key"] == record::TENANT_KEY {
+                    a["value"]["stringValue"] = json!(c);
+                }
+            }
+        }
+        attrs.push(json!({"key": record::TRUSTED_TENANT_KEY, "value": {"stringValue": tenant}}));
+        attrs.push(json!({"key": record::RECORD_ID_KEY, "value": {"stringValue": record_id}}));
+        v.to_string()
+    }
+
+    fn stamped_delivery(tenant: &str, signal: &str, seq: u64, record_id: &str) -> Delivery {
+        Delivery {
+            tenant: tenant.to_string(),
+            signal: signal.to_string(),
+            seq,
+            run: RUN.to_string(),
+            record_id: Some(record_id.to_string()),
+            content: stamped_content(7, tenant, signal, seq, record_id, None),
+        }
+    }
+
+    #[test]
+    fn b_stamped_accepts_stable_identity() {
+        let intents = vec![intent("a", "logs", 1, 1)];
+        let results = ok(&intents);
+        let deliveries = vec![stamped_delivery("a", "logs", 1, "rid-0")];
+        let v = reconcile(7, "b-stamped", RUN, &intents, &results, &deliveries, &[]);
+        assert!(v.a3_transform_mismatch.is_empty(), "{v:?}");
+        assert!(v.record_id_unstable.is_empty(), "{v:?}");
+        assert!(v.corrupt.is_empty(), "{v:?}");
+        assert_eq!(v.unique_delivered_count, 1);
+    }
+
+    #[test]
+    fn b_stamped_missing_record_id_flagged() {
+        let intents = vec![intent("a", "logs", 1, 1)];
+        let results = ok(&intents);
+        let d = stamped_delivery("a", "logs", 1, "rid-0");
+        let deliveries = vec![Delivery {
+            record_id: None,
+            ..d
+        }];
+        let v = reconcile(7, "b-stamped", RUN, &intents, &results, &deliveries, &[]);
+        assert_eq!(v.a3_transform_mismatch, vec!["a/logs/1"]);
+    }
+
+    #[test]
+    fn b_stamped_wrong_tenant_claim_flagged() {
+        // The record claims tenant "b" but the trusted stamp and stored tenant
+        // are "a": the typed-fidelity check must flag the diverged claim.
+        let intents = vec![intent("a", "logs", 1, 1)];
+        let results = ok(&intents);
+        let deliveries = vec![Delivery {
+            tenant: "a".to_string(),
+            signal: "logs".to_string(),
+            seq: 1,
+            run: RUN.to_string(),
+            record_id: Some("rid-0".to_string()),
+            content: stamped_content(7, "a", "logs", 1, "rid-0", Some("b")),
+        }];
+        let v = reconcile(7, "b-stamped", RUN, &intents, &results, &deliveries, &[]);
+        assert!(v.corrupt.contains(&"a/logs/1".to_string()), "{v:?}");
+        // The trusted-tenant stamp itself still agrees (a), so this is a content
+        // mismatch, not a transform mismatch.
+        assert!(v.a3_transform_mismatch.is_empty(), "{v:?}");
+    }
+
+    #[test]
+    fn b_stamped_replayed_same_id_is_duplicate_not_unstable() {
+        let intents = vec![intent("a", "logs", 1, 1)];
+        let results = ok(&intents);
+        let deliveries = vec![
+            stamped_delivery("a", "logs", 1, "rid-0"),
+            stamped_delivery("a", "logs", 1, "rid-0"),
+        ];
+        let v = reconcile(7, "b-stamped", RUN, &intents, &results, &deliveries, &[]);
+        assert_eq!(v.duplicate_deliveries, vec!["a/logs/1"]);
+        assert!(v.record_id_unstable.is_empty(), "{v:?}");
+    }
+
+    #[test]
+    fn b_stamped_mismatched_record_id_flagged() {
+        // A replay that reuses the same batch identity but with a different
+        // record ID must be flagged as unstable.
+        let intents = vec![intent("a", "logs", 1, 1)];
+        let results = ok(&intents);
+        let deliveries = vec![
+            stamped_delivery("a", "logs", 1, "rid-0"),
+            stamped_delivery("a", "logs", 1, "rid-1"),
+        ];
+        let v = reconcile(7, "b-stamped", RUN, &intents, &results, &deliveries, &[]);
+        assert_eq!(v.record_id_unstable, vec!["a/logs/1"]);
     }
 }

@@ -107,6 +107,11 @@ pub struct SinkArgs {
     pub tenant_a: Option<String>,
     pub tenant_b: Option<String>,
     pub reject_modulus: u64,
+    /// Arm-B identity mode: bind the tenant from the trusted `observer.tenant`
+    /// stamp and require `bench.record_id`, never from the record's own
+    /// `bench.tenant` claim. No bearer token is checked in this mode (the
+    /// intake already authenticated).
+    pub trust_stamps: bool,
 }
 
 struct Sink {
@@ -116,6 +121,7 @@ struct Sink {
     tenants: Option<(String, String)>,
     run: String,
     reject_modulus: u64,
+    trust_stamps: bool,
     sqlite_version: String,
     pragmas: Mutex<std::collections::BTreeMap<String, String>>,
 }
@@ -329,14 +335,28 @@ async fn read_body(req: Request<Incoming>) -> Result<Vec<u8>, u16> {
     Ok(inflated)
 }
 
-/// Bind the authoritative tenant for a record. In A3 mode (tokens configured)
-/// the trusted `observer.tenant` stamp wins and `bench.record_id` must be
-/// present; otherwise the record's own claim is used.
+/// Bind the authoritative tenant for a record.
+///
+/// * Arm-B identity mode (`trust_stamps`): the trusted `observer.tenant` stamp
+///   is authoritative and `bench.record_id` must be present; the record's own
+///   `bench.tenant` claim is never trusted.
+/// * Arm A3 (tokens configured): the bearer token selects the tenant, and the
+///   `observer.tenant` stamp must agree; `bench.record_id` must be present.
+/// * Otherwise (plain arm B): the record's own claim is used.
 async fn bind_tenant(
     id: &RecordId,
     expected_tenant: Option<&String>,
     sink: &Sink,
 ) -> Result<String, ()> {
+    if sink.trust_stamps && expected_tenant.is_none() {
+        let violation =
+            id.observer_tenant.as_deref().is_none_or(str::is_empty) || id.record_id.is_none();
+        if violation {
+            sink.counts.lock().await.auth_violations += 1;
+            return Err(());
+        }
+        return Ok(id.observer_tenant.clone().unwrap());
+    }
     match expected_tenant {
         None => Ok(id.claimed_tenant.clone()),
         Some(expected) => {
@@ -707,6 +727,7 @@ pub async fn run(args: SinkArgs) -> Result<()> {
         tenants,
         run: args.run,
         reject_modulus: args.reject_modulus,
+        trust_stamps: args.trust_stamps,
         sqlite_version,
         pragmas: Mutex::new(pragmas),
     });

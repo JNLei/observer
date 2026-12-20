@@ -9,8 +9,12 @@ use std::{
     env, fs::OpenOptions, net::SocketAddr, os::unix::fs::OpenOptionsExt, path::PathBuf, sync::Arc,
 };
 
-use observer_observe::{authority::Authority, build_runtime, ingest, Config, Error, Result};
+use observer_observe::{
+    authority::Authority, build_runtime, capture::RedactionConfig, consumer, ingest, Config, Error,
+    Result,
+};
 use tokio::net::TcpListener;
+use tokio::sync::watch;
 
 fn main() {
     if let Err(e) = run() {
@@ -51,12 +55,103 @@ fn run() -> Result<()> {
         return Err(Error::Invalid);
     }
 
-    let cfg = Config::default();
+    // Benchmark-only opt-ins (loopback, synthetic fixtures). Absent -> the
+    // production defaults. `OBSERVE_SYNTHETIC_SPANS` accepts seed-derived
+    // span timestamps outside the realtime window; `OBSERVE_NO_REDACT` clears
+    // the blocked-substring list so the P1 fidelity run keeps typed content.
+    let mut cfg = Config::default();
+    if env::var_os("OBSERVE_SYNTHETIC_SPANS").is_some() {
+        cfg.span_window_ns = None;
+    }
+    if env::var_os("OBSERVE_NO_REDACT").is_some() {
+        cfg.redaction = RedactionConfig {
+            blocked_substrings: Vec::new(),
+        };
+    }
     let app = Arc::new(ingest::App::open(&dir, cfg.clone())?);
     let runtime = build_runtime(&cfg)?;
+
+    // Opt-in I3b sink consumers: one per signal, bounded, independent, with
+    // graceful shutdown. Absent -> intake-only (I3a behaviour preserved).
+    let sink_logs = env::var("OBSERVE_SINK_LOGS").ok();
+    let sink_spans = env::var("OBSERVE_SINK_SPANS").ok();
+    let consumer_cfg = consumer::ConsumerConfig {
+        stamp_identity: env::var_os("OBSERVE_STAMP_IDENTITY").is_some(),
+        ..consumer::ConsumerConfig::default()
+    };
+
     runtime.block_on(async {
         let listener = TcpListener::bind(addr).await?;
         println!("LISTENING {}", listener.local_addr()?);
-        ingest::serve(listener, app).await
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let mut consumers = Vec::new();
+        if let Some(url) = sink_logs {
+            require_loopback_url(&url)?;
+            consumers.push((
+                "logs",
+                tokio::spawn(consumer::run(
+                    consumer::Signal::Logs,
+                    app.logs().clone(),
+                    app.authority().clone(),
+                    url,
+                    consumer_cfg.clone(),
+                    shutdown_rx.clone(),
+                )),
+            ));
+        }
+        if let Some(url) = sink_spans {
+            require_loopback_url(&url)?;
+            consumers.push((
+                "spans",
+                tokio::spawn(consumer::run(
+                    consumer::Signal::Spans,
+                    app.spans().clone(),
+                    app.authority().clone(),
+                    url,
+                    consumer_cfg.clone(),
+                    shutdown_rx.clone(),
+                )),
+            ));
+        }
+        let server = tokio::spawn(async move {
+            let _ = ingest::serve(listener, app).await;
+        });
+        wait_for_shutdown().await;
+        let _ = shutdown_tx.send(true);
+        // Stop accepting at once so SIGTERM terminates the process; consumers
+        // finish at most one in-flight dispatch (bounded by request_timeout)
+        // and any outstanding batches stay durably committed in the log.
+        server.abort();
+        for (name, c) in consumers {
+            match c.await {
+                Ok(stats) => eprintln!("observe consumer {name}: {stats:?}"),
+                Err(e) => eprintln!("observe consumer {name}: task failed: {e}"),
+            }
+        }
+        Ok(())
     })
+}
+
+/// A sink URL must be a loopback HTTP destination; anything else is refused at
+/// startup rather than failing per dispatch.
+fn require_loopback_url(url: &str) -> Result<()> {
+    match url.parse::<hyper::Uri>() {
+        Ok(uri)
+            if matches!(uri.host(), Some("127.0.0.1") | Some("localhost"))
+                && matches!(uri.scheme_str(), Some("http")) =>
+        {
+            Ok(())
+        }
+        _ => Err(Error::Invalid),
+    }
+}
+
+/// Block until SIGTERM or SIGINT, then return (triggering graceful stop).
+async fn wait_for_shutdown() {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut term = signal(SignalKind::terminate()).expect("install SIGTERM handler");
+    tokio::select! {
+        _ = term.recv() => {}
+        _ = tokio::signal::ctrl_c() => {}
+    }
 }

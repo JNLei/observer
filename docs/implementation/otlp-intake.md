@@ -10,11 +10,47 @@ in `backend/observe`. Reviewed base: `91bd38bf9d909143e8e4a8a3fbc6e971df315d57`.
 capture/redaction, durable commit to per-signal logs, and OTLP
 success/partial/4xx/429/503 replies.
 
-**Explicitly not here (I3b/I4):** no consumer, no sink, no real adapter, no
-delivery loop, no positions/watermarks status API, no replay or checkpoint
-driving. A `200` means *durably committed to the local ingest log*, **never**
-indexed, queryable or delivered. There is no searchability and no delivery in
-this increment, so "committed" and "searchable" are never conflated.
+**Explicitly not here (I4):** no positions/watermarks status API, no
+`indexed`/`queryable` positions, no recorded per-record dispositions, no
+orphan budget and no per-tenant fairness scheduling. A `200` means *durably
+committed to the local ingest log*; delivery to a configured sink is the
+asynchronous I3b consumer's job, never the ACK's.
+
+## Sink consumer (P1 I3b)
+
+An opt-in per-signal sink consumer (`consumer::run`) drains each durable ingest
+log into a configured OTLP/HTTP sink, one batch in flight per signal. It is
+enabled only when `OBSERVE_SINK_LOGS` / `OBSERVE_SINK_SPANS` name a loopback
+`http://` URL; otherwise the binary stays an intake-only I3a server. The
+consumer:
+
+* never gates the client ACK (the ACK is the intake's `append`);
+* advances its read cursor **strictly past** each settled batch (`position+1`,
+  because `read` is inclusive), so a held tail cannot busy-spin and a held head
+  never wedges another tenant; a page that dispatched nothing sleeps
+  `poll_interval`;
+* rechecks the batch credential against the authority before dispatch and
+  holds (never sends) a revoked credential, preserving holds across reopen; a
+  failed hold or failed retirement keeps the cursor put instead of advancing;
+* retires a batch **only** on the sink's confirmed complete success (`200`
+  with zero rejected). A partial-success `200`, a permanent 4xx/5xx, or a
+  corrupt batch is *preserved* (held) and the consumer *fails closed* (stops
+  that signal) with visible stats/stderr — never retried and never replayed
+  after restart;
+* retries only 429/502/503/504 (honouring `Retry-After`, clamped so
+  `Retry-After: 0` cannot hot-loop) and ambiguous (timeout/reset/lost reply)
+  outcomes with exponential backoff; a replayed ambiguous delivery may
+  duplicate;
+* skips held batches without losing them (retirement excludes held rows);
+* (benchmark opt-in `OBSERVE_STAMP_IDENTITY`) stamps each replayed record with
+  the authority-derived `observer.tenant` and a stable `batch_id + ordinal`
+  `bench.record_id`, overwriting any client-supplied claim of those reserved
+  keys.
+
+SIGTERM/SIGINT stop accepting at once, then let each consumer finish at most
+one in-flight dispatch (bounded by `request_timeout`); outstanding batches stay
+durably committed in the log. The I2 schema (dispositions, checkpoints,
+per-tenant positions) is left intact for I4.
 
 ## Trust boundary
 
@@ -126,9 +162,9 @@ exactly (`application/json`), so `application/json; charset=utf-8` is a 415.
 
 ## Backlog
 
-- I3b: sink consumer (adapter write path, adapter error classes).
-- I4: async consumer, checkpoint/replay, holds, quarantine, positions
-  (`committed`/`indexed`/`queryable`), orphan budget, fairness.
+- I4: async consumer, checkpoint/replay, positions
+  (`committed`/`indexed`/`queryable`), per-record dispositions, orphan budget,
+  fairness.
 - Detached payloads (large values), per TEST-063, are not implemented.
 
 ## Tests (local-only, synthetic fixtures)
@@ -163,11 +199,17 @@ host fault injection, disk fill, real data or untrusted network exposure.
   overflow.
 - `limits.rs` — TEST-051 gzip bomb / oversized / record limit; tenant quota 429
   vs global pressure 503.
+- `consumer.rs` — I3b sink consumer: drain/dispatch/retire on success; revoked
+  credential held and never dispatched; ambiguous drop-reply not retired;
+  partial/permanent rejections preserved and fail closed (never retried);
+  503 backs off and is not retired; held tail skipped once (no spin); a held
+  head batch does not wedge another tenant; SIGTERM exits promptly with
+  blocked consumers; identity stamps override reserved client keys;
+  independent logs+spans consumers drain concurrently.
 
-**Outstanding (I3b/I4):** sink-specific TEST-056 delivery-side cases, TEST-058
-(store outage/backlog drain), TEST-060/061 (positions/duplicates), TEST-057
-throughput. `TEST-057` must additionally account for I2's separate maintenance
-syncs later.
+**Outstanding (I4):** TEST-058 (store outage/backlog drain), TEST-060/061
+(positions/duplicates), TEST-057 throughput. `TEST-057` must additionally
+account for I2's separate maintenance syncs later.
 
 ## No claims
 

@@ -442,7 +442,15 @@ fn prepare(
 ) -> Result<Prepared> {
     match signal {
         Signal::Logs => prepare_logs(raw, gzip, json, grant, &cfg.limits, &cfg.redaction),
-        Signal::Spans => prepare_spans(raw, gzip, json, grant, &cfg.limits, &cfg.redaction),
+        Signal::Spans => prepare_spans(
+            raw,
+            gzip,
+            json,
+            grant,
+            &cfg.limits,
+            &cfg.redaction,
+            cfg.span_window_ns,
+        ),
     }
 }
 
@@ -572,12 +580,16 @@ fn prepare_spans(
     grant: &Grant,
     limits: &Limits,
     redaction: &RedactionConfig,
+    span_window_ns: Option<u64>,
 ) -> Result<Prepared> {
     let request = otlp::traces(raw, gzip, json, limits)?;
     let full = grant.capture == Capture::Full;
-    let now = crate::now_ns() as u64;
-    let window =
-        now.saturating_sub(48 * 3_600 * 1_000_000_000)..=now.saturating_add(600 * 1_000_000_000);
+    // Realtime window is the production default; `None` accepts synthetic
+    // (benchmark) timestamps that are still positive, monotonic and bounded.
+    let window = span_window_ns.map(|back| {
+        let now = crate::now_ns() as u64;
+        now.saturating_sub(back)..=now.saturating_add(600 * 1_000_000_000)
+    });
     let mut accepted = 0usize;
     let mut rejected = 0usize;
     let mut statuses: Vec<CaptureStatus> = Vec::new();
@@ -593,7 +605,11 @@ fn prepare_spans(
             scope_redacted |= capture::redact_str(&mut ss.schema_url, redaction);
             let mut out_spans = Vec::new();
             for mut span in ss.spans {
-                if !valid_span(&span) || !window.contains(&span.start_time_unix_nano) {
+                if !valid_span(&span)
+                    || window
+                        .as_ref()
+                        .is_some_and(|w| !w.contains(&span.start_time_unix_nano))
+                {
                     rejected += 1;
                     continue;
                 }

@@ -35,6 +35,7 @@ pub mod admission;
 pub mod api;
 pub mod authority;
 pub mod capture;
+pub mod consumer;
 pub mod ingest;
 pub mod otlp;
 pub mod otlp_json;
@@ -154,6 +155,12 @@ pub struct Config {
     pub admission_tenant_bytes: usize,
     /// Absolute body-read deadline.
     pub body_timeout: Duration,
+    /// Span acceptance window in nanoseconds: accepted spans must start within
+    /// `[now - span_window_ns, now + 600s]`. `None` accepts any positive,
+    /// monotonic span timestamp — the opt-in used by the synthetic P1
+    /// benchmark fixtures, which use seed-derived timestamps rather than wall
+    /// clock. Production default keeps the realtime window.
+    pub span_window_ns: Option<u64>,
 }
 
 impl Config {
@@ -202,6 +209,7 @@ impl Default for Config {
             admission_tenant_requests: 16,
             admission_tenant_bytes: 32 * 1024 * 1024,
             body_timeout: Duration::from_secs(2),
+            span_window_ns: Some(48 * 3_600 * 1_000_000_000),
         }
     }
 }
