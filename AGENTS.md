@@ -18,7 +18,7 @@ The architecture is designed around:
 
 The authoritative architecture specification is:
 
-docs/architecture/AI_Native_Observability_Architecture_Spec_v0.5.1.md
+docs/architecture/AI_Native_Observability_Architecture_Spec_v0.6.md
 
 Before architecture-affecting implementation:
 1. Read the relevant specification sections.

@@ -1,7 +1,7 @@
 # Implementation roadmap
 
 This is an implementation plan, not an architectural decision record or a
-release commitment. The [v0.5.1 architecture](../architecture/AI_Native_Observability_Architecture_Spec_v0.5.1.md)
+release commitment. The [v0.6 architecture](../architecture/AI_Native_Observability_Architecture_Spec_v0.6.md)
 remains authoritative. Milestones are independently verifiable increments;
 the listed dependencies must be available before integrating a later slice.
 The complete acceptance tests apply to the finished capabilities, not merely

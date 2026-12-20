@@ -1,1 +1,1 @@
-../../AI_Native_Observability_Architecture_Spec_v0.5.1.md
+../../old design/AI_Native_Observability_Architecture_Spec_v0.5.1.md

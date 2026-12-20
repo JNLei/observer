@@ -85,3 +85,33 @@ owner approval. Full TEST-038 also requires a reviewed decision record.
 Traceability includes REQ-008, 025–029, 035–039, ADR-I1/I2/I4/I5,
 ADR-REC-01–06, ADR-LANG-01, ADR-BENCH-01, TEST-029–030, 032–038, 043–045,
 051, 054–055 and architecture §§23–26.
+
+## Revision 2 (proposed): peer comparison
+
+This addendum is **proposed** and does not edit the M1 text above. It records the
+v0.6 peer-throughput gate procedure (architecture Section 30, TEST-067) as a
+workload extension for the scored charter. Direction is CONFIRMED by the task;
+numbers and margins are PROPOSED and nothing has been run.
+
+Match the selected peer's sustained throughput on a matched profile with
+comparable tail latency, durability and fidelity (REQ-041). Same machine type,
+total resources, corpus, retention, query mix and typed fields for both stacks;
+count every Observer process and its store. Matched durability (peer sync
+enabled, peer defaults reported and labelled). Highest rate with stable backlog
+through at least one full compaction cycle. Count unique, correct, searchable
+records or complete LLM runs per second, not accepted requests. At least five
+paired runs in random order plus peer-against-itself noise runs.
+
+Proposed pass condition: median paired ratio at least 1.00, lower 95% bound at
+least 1 minus peer-against-itself noise (capped at 5%); p95/p99 for ACK, first
+search and full reconstruction no more than 10% worse than the peer at the same
+offered load; no unexplained loss and no lost field. A median of 0.99 fails. Full
+ingest throughput parity is required; no weakening via tolerances. No approved
+margin exists.
+
+Peers: OpenObserve for logs and spans, Langfuse for LLM runs, a metrics engine
+chosen at G2; plus N0 (Collector direct to the same store) to expose Observer's
+own overhead. For OpenObserve use the reported run totals (about 95k/s) only as
+context; do not combine the storage run and the speed run for a rate.
+
+Traceability adds REQ-041, REQ-042, ADR-022 and TEST-067.

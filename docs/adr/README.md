@@ -1,8 +1,13 @@
 # Architecture decision records
 
 The authoritative existing decision register is in the [architecture
-specification](../architecture/AI_Native_Observability_Architecture_Spec_v0.5.1.md#11-architecture-decisions-register).
+specification](../architecture/AI_Native_Observability_Architecture_Spec_v0.6.md#11-architecture-decisions-register).
 Add new reviewed ADRs here when a consequential architectural decision is made.
 The language preference, engines, policy engine, license, and deployment topology
-remain at the statuses recorded in that specification; no new ADR is accepted by
-this foundation.
+remain at the statuses recorded in that specification.
+
+The v0.6 revision adds ADR-017 through ADR-023 as separate files in this
+directory. They are PROPOSED (documentation only) except the direction parts of
+ADR-022 and ADR-023, and record the v0.6 ingest log, delivery positions,
+typed signals, storage candidates, investigation API, peer-matching gate and
+agent-effectiveness gate.
