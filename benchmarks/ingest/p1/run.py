@@ -66,7 +66,11 @@ NOT_RUN = [
     "Linux",
 ]
 
-OWNED_PIDS: "set[int]" = set()
+# Live children we own (signalled via their Child handle, never a bare PID), and
+# every PID this run started (written to owned.pids so a later re-run can detect
+# a crashed predecessor's leftovers).
+OWNED: "set[Child]" = set()
+STARTED_PIDS: "set[int]" = set()
 
 
 def require(condition, message):
@@ -163,7 +167,9 @@ class Child:
         self.log = directory / (name + ".log")
         with self.log.open("ab") as output:
             self.proc = subprocess.Popen(cmd, cwd=directory, env=env, stdout=output, stderr=output)
-        OWNED_PIDS.add(self.proc.pid)
+        self._reaped = False
+        OWNED.add(self)
+        STARTED_PIDS.add(self.proc.pid)
 
     def alive(self):
         if self.proc.poll() is not None:
@@ -174,17 +180,24 @@ class Child:
         return True
 
     def stop(self, signum=signal.SIGKILL):
-        if self.proc.returncode is not None:
-            OWNED_PIDS.discard(self.proc.pid)
+        if self._reaped:
+            OWNED.discard(self)
             return
-        self.proc.send_signal(signum)
+        self._reaped = True
+        # Reap first, without signalling: a child that already exited must not
+        # have its (possibly reused) PID signalled.
+        if self.proc.poll() is None:
+            try:
+                self.proc.send_signal(signum)
+            except ProcessLookupError:
+                pass
         try:
             _, status, usage = os.wait4(self.proc.pid, 0)
         except ChildProcessError:
-            OWNED_PIDS.discard(self.proc.pid)
+            OWNED.discard(self)
             return
         self.proc.returncode = os.waitstatus_to_exitcode(status)
-        OWNED_PIDS.discard(self.proc.pid)
+        OWNED.discard(self)
         self.usage.append(dict(
             process=self.name, exit_code=self.proc.returncode,
             user_cpu_s=usage.ru_utime, system_cpu_s=usage.ru_stime,
@@ -193,17 +206,10 @@ class Child:
 
 
 def reap_owned():
-    """SIGKILL and reap every child we started but have not stopped. Only
-    removes a PID once it is confirmed gone, so a failed reap stays tracked."""
-    for pid in list(OWNED_PIDS):
-        if pid_alive(pid):
-            try:
-                os.kill(pid, signal.SIGKILL)
-                os.waitpid(pid, 0)
-            except (OSError, ChildProcessError):
-                pass
-        if not pid_alive(pid):
-            OWNED_PIDS.discard(pid)
+    """Stop (SIGKILL) every child we still own. Each Child reaps its own process
+    handle first, so a reused PID is never signalled."""
+    for child in list(OWNED):
+        child.stop()
 
 
 def confirm_no_stale_children(out_dir):
@@ -433,7 +439,9 @@ class Runner:
         counts = json.loads(control(control_port, "counts"))
         return {"unique_reached": unique >= expected_unique,
                 "unique": counts.get("unique", 0),
-                "committed": counts.get("committed", 0)}
+                "committed": counts.get("committed", 0),
+                "run_violations": counts.get("run_violations", 0),
+                "auth_violations": counts.get("auth_violations", 0)}
 
     def _start(self, trial_dir, arm, ports, tokens, run_id, queue_dir, sink_mode="ok",
                modulus=0, tokens_for_sink=None):
@@ -443,16 +451,21 @@ class Runner:
         sink = Child("sink", self.sink_cmd(trial_dir / "sink.db", sink_port, control_port,
                                            sink_mode, run_id, tokens_for_sink, modulus),
                      runtime_env(), trial_dir, usage)
-        wait_for(lambda: sink.alive() and control(control_port, "version") != "", "sink readiness")
-        collector = Child("collector",
-                          [self.collector, "--config", str(HERE / "collector" / f"{arm}.yaml")],
-                          env, trial_dir, usage)
-        receiver_ports_needed = [otlp_a, otlp_b] if arm == "a3" else [otlp_a]
-        wait_for(lambda: collector.alive() and all(port_open(p) for p in receiver_ports_needed),
-                 f"{arm} Collector receiver readiness", 60)
-        wait_for(lambda: collector.alive() and http(metrics, "/metrics")[0] == 200,
-                 f"{arm} Collector metrics", 30)
-        return sink, collector, usage, env, control_port
+        try:
+            wait_for(lambda: sink.alive() and control(control_port, "version") != "", "sink readiness")
+            collector = Child("collector",
+                              [self.collector, "--config", str(HERE / "collector" / f"{arm}.yaml")],
+                              env, trial_dir, usage)
+            receiver_ports_needed = [otlp_a, otlp_b] if arm == "a3" else [otlp_a]
+            wait_for(lambda: collector.alive() and all(port_open(p) for p in receiver_ports_needed),
+                     f"{arm} Collector receiver readiness", 60)
+            wait_for(lambda: collector.alive() and http(metrics, "/metrics")[0] == 200,
+                     f"{arm} Collector metrics", 30)
+            return sink, collector, usage, env, control_port
+        except Exception:
+            # A startup failure must not leave the sink running until run end.
+            sink.stop()
+            raise
 
     # --- trials ------------------------------------------------------------
 
@@ -466,7 +479,7 @@ class Runner:
         ledger_paths = []
         expected = records * 2 * len(signals)
         batches = -(-records // batch) * 2 * len(signals)
-        drain, pragmas, metrics, usage = {}, {}, {}, []
+        drain, pragmas, metrics, usage, sink_counts = {}, {}, {}, [], {}
         try:
             sink, collector, usage, _env, control_port = self._start(
                 trial_dir, arm, ports, tokens, run_id, trial_dir / "queue",
@@ -494,6 +507,7 @@ class Runner:
             drain = self.drain(control_port, ports[4], expected, arm)
             pragmas = json.loads(control(control_port, "pragmas"))
             metrics = metrics_snapshot(ports[4])
+            sink_counts = json.loads(control(control_port, "counts"))
         finally:
             if collector is not None:
                 collector.stop()
@@ -503,6 +517,7 @@ class Runner:
                                  trial_dir / "sink.db", trial_dir / "verdict.json")
         run.update(verdict=verdict,
                    clean=self.verdict_clean(verdict, expected, batches),
+                   sink_run_violations=sink_counts.get("run_violations", 0),
                    drain=drain, sink_pragmas=pragmas,
                    collector_metrics=metrics, process_usage=usage)
         return run
@@ -554,9 +569,18 @@ class Runner:
         verdict = self.reconcile(seed, arm, run_id, ledger_paths,
                                  trial_dir / "sink.db", trial_dir / "verdict.json")
         clean = self.clean(verdict)
-        expected_clean = not delete_queue
-        run.update(verdict=verdict, clean=clean, expected_clean=expected_clean,
-                   ok=(clean == expected_clean), drain=drain, process_usage=usage)
+        if delete_queue:
+            # Planted loss: every intended record must be missing (full loss), not
+            # merely a dirty verdict.
+            ok = (not clean
+                  and verdict["intent_record_count"] == records
+                  and len(verdict["acked_missing"]) == records)
+        else:
+            ok = clean
+        run.update(verdict=verdict, clean=clean, expected_clean=not delete_queue,
+                   ok=ok, drain=drain,
+                   sink_run_violations=drain.get("run_violations", 0),
+                   process_usage=usage)
         return run
 
     def a0_blocked_trial(self, seed, records, batch, out_dir):
@@ -616,7 +640,7 @@ class Runner:
         ok = (not verdict["acked_missing"] and not verdict["rejected_present"]
               and verdict["sink_rejection_count"] > 0
               and len(verdict["acked_discarded"]) == verdict["sink_rejection_count"])
-        run.update(verdict=verdict, ok=ok, clean=False, process_usage=usage)
+        run.update(verdict=verdict, ok=ok, clean=self.clean(verdict), process_usage=usage)
         return run
 
     def drop_reply_trial(self, arm, seed, records, batch, out_dir):
@@ -637,7 +661,12 @@ class Runner:
             def first_commit():
                 return json.loads(control(control_port, "counts"))["committed"] >= records
             wait_for(first_commit, f"{arm} first sink commit", 60)
-            time.sleep(7)  # let the 5s retry re-send and commit the same batch again
+            # Bounded wait for the retried re-send to actually commit the same
+            # batch again (duplicate identities), instead of a fixed sleep that
+            # races the Collector's randomized 5s retry.
+            def duplicate_committed():
+                return json.loads(control(control_port, "counts"))["committed"] >= 2 * records
+            wait_for(duplicate_committed, f"{arm} duplicate re-commit", 20)
         finally:
             if collector is not None:
                 collector.stop()
@@ -646,11 +675,17 @@ class Runner:
         verdict = self.reconcile(seed, arm, run_id, ledger_paths,
                                  trial_dir / "sink.db", trial_dir / "verdict.json")
         dups = len(verdict["duplicate_deliveries"])
+        clean = self.clean(verdict)
         if arm == "a3":
-            ok = (dups > 0 and not verdict["record_id_unstable"] and not verdict["acked_missing"])
+            ok = (dups > 0
+                  and not verdict["acked_missing"]
+                  and not verdict["corrupt"]
+                  and not verdict["redaction_breach"]
+                  and not verdict["a3_transform_mismatch"]
+                  and not verdict["record_id_unstable"])
         else:
             ok = (dups > 0 and not verdict["acked_missing"] and not verdict["corrupt"])
-        run.update(verdict=verdict, duplicates=dups, ok=ok, clean=False, process_usage=usage)
+        run.update(verdict=verdict, duplicates=dups, ok=ok, clean=clean, process_usage=usage)
         return run
 
     def a3_wrong_claim_trial(self, seed, records, batch, out_dir):
@@ -741,6 +776,15 @@ def metadata(binary, collector):
         "p1_bench_sha256": digest(Path(binary)),
         "config_sha256": {arm: digest(HERE / "collector" / f"{arm}.yaml") for arm in ARMS},
         "not_run": NOT_RUN,
+        "redaction_limit": ("top-level record attributes, log body, span-event attributes and "
+                            "resource attributes only; nested map/array attribute values are not "
+                            "masked by the pinned redactionprocessor"),
+        "smoke_scope": {
+            "arms": list(ARMS),
+            "signals": ["logs", "traces", "logs+traces"],
+            "tenants": ["a", "b"],
+            "note": "records per tenant+signal and batch are set by --records/--batch",
+        },
     }
     return info
 
@@ -810,7 +854,7 @@ def main():
             run_trial("a2-batching", runner.a2_batching_trial, args.seed, max(args.records, 2000), args.batch, out_dir)
     finally:
         reap_owned()
-        (out_dir / "owned.pids").write_text(" ".join(str(p) for p in sorted(OWNED_PIDS)))
+        (out_dir / "owned.pids").write_text(" ".join(str(p) for p in sorted(STARTED_PIDS)))
 
     result["failed"] = failed
     (out_dir / "result.json").write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")

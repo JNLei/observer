@@ -14,23 +14,32 @@ use opentelemetry_proto::tonic::logs::v1::LogRecord;
 use opentelemetry_proto::tonic::trace::v1::Span;
 use prost::Message;
 
-/// A decoded logs request, preserving the resource, scope and schema URLs the
-/// raw `LogRecord` list would otherwise discard.
-pub struct LogsBatch {
+/// One decoded log record plus its own request context. Carrying resource,
+/// scope and both schema URLs per record means a merged request cannot leak one
+/// group's context onto another group's records, and a later group's corruption
+/// stays attached to its own records instead of being silently dropped.
+pub struct LogEntry {
     pub resource: Vec<KeyValue>,
     pub scope: ScopeInfo,
     pub schema_url: String,
     pub scope_schema_url: String,
-    pub records: Vec<LogRecord>,
+    pub record: LogRecord,
 }
 
-/// A decoded traces request, preserving resource, scope and schema URLs.
-pub struct TracesBatch {
+pub struct TraceEntry {
     pub resource: Vec<KeyValue>,
     pub scope: ScopeInfo,
     pub schema_url: String,
     pub scope_schema_url: String,
-    pub records: Vec<Span>,
+    pub span: Span,
+}
+
+pub struct LogsBatch {
+    pub entries: Vec<LogEntry>,
+}
+
+pub struct TracesBatch {
+    pub entries: Vec<TraceEntry>,
 }
 
 fn scope_info(name: String, version: String, attributes: Vec<KeyValue>) -> ScopeInfo {
@@ -93,57 +102,55 @@ pub fn encode_traces_request(spans: Vec<Span>) -> Vec<u8> {
 /// Any decode failure is mapped to the HTTP status the sink should return.
 pub fn decode_logs_request(bytes: &[u8]) -> Result<LogsBatch, u16> {
     let request = ExportLogsServiceRequest::decode(bytes).map_err(|_| 400u16)?;
-    let mut batch = LogsBatch {
-        resource: Vec::new(),
-        scope: ScopeInfo::default(),
-        schema_url: String::new(),
-        scope_schema_url: String::new(),
-        records: Vec::new(),
-    };
-    for (i, group) in request.resource_logs.into_iter().enumerate() {
-        if i == 0 {
-            batch.schema_url = group.schema_url;
-            batch.resource = group.resource.map(|r| r.attributes).unwrap_or_default();
-        }
-        for scope in group.scope_logs {
-            if i == 0 {
-                batch.scope_schema_url = scope.schema_url;
-                if let Some(s) = scope.scope {
-                    batch.scope = scope_info(s.name, s.version, s.attributes);
-                }
+    let mut entries = Vec::new();
+    for group in request.resource_logs {
+        let schema_url = group.schema_url;
+        let resource = group.resource.map(|r| r.attributes).unwrap_or_default();
+        for scope_logs in group.scope_logs {
+            let scope_schema_url = scope_logs.schema_url;
+            let scope = match scope_logs.scope {
+                Some(s) => scope_info(s.name, s.version, s.attributes),
+                None => ScopeInfo::default(),
+            };
+            for record in scope_logs.log_records {
+                entries.push(LogEntry {
+                    resource: resource.clone(),
+                    scope: scope.clone(),
+                    schema_url: schema_url.clone(),
+                    scope_schema_url: scope_schema_url.clone(),
+                    record,
+                });
             }
-            batch.records.extend(scope.log_records);
         }
     }
-    Ok(batch)
+    Ok(LogsBatch { entries })
 }
 
 /// Decode a traces request body into its spans and request context, in order.
 pub fn decode_traces_request(bytes: &[u8]) -> Result<TracesBatch, u16> {
     let request = ExportTraceServiceRequest::decode(bytes).map_err(|_| 400u16)?;
-    let mut batch = TracesBatch {
-        resource: Vec::new(),
-        scope: ScopeInfo::default(),
-        schema_url: String::new(),
-        scope_schema_url: String::new(),
-        records: Vec::new(),
-    };
-    for (i, group) in request.resource_spans.into_iter().enumerate() {
-        if i == 0 {
-            batch.schema_url = group.schema_url;
-            batch.resource = group.resource.map(|r| r.attributes).unwrap_or_default();
-        }
-        for scope in group.scope_spans {
-            if i == 0 {
-                batch.scope_schema_url = scope.schema_url;
-                if let Some(s) = scope.scope {
-                    batch.scope = scope_info(s.name, s.version, s.attributes);
-                }
+    let mut entries = Vec::new();
+    for group in request.resource_spans {
+        let schema_url = group.schema_url;
+        let resource = group.resource.map(|r| r.attributes).unwrap_or_default();
+        for scope_spans in group.scope_spans {
+            let scope_schema_url = scope_spans.schema_url;
+            let scope = match scope_spans.scope {
+                Some(s) => scope_info(s.name, s.version, s.attributes),
+                None => ScopeInfo::default(),
+            };
+            for span in scope_spans.spans {
+                entries.push(TraceEntry {
+                    resource: resource.clone(),
+                    scope: scope.clone(),
+                    schema_url: schema_url.clone(),
+                    scope_schema_url: scope_schema_url.clone(),
+                    span,
+                });
             }
-            batch.records.extend(scope.spans);
         }
     }
-    Ok(batch)
+    Ok(TracesBatch { entries })
 }
 
 /// Decode a logs response, returning the rejected-record count (`None` when the

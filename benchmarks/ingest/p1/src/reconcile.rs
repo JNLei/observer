@@ -619,4 +619,40 @@ mod tests {
         let v = reconcile(7, "a3", RUN, &intents, &results, &deliveries, &[]);
         assert_eq!(v.redaction_breach, vec!["a/logs/1"]);
     }
+
+    /// A later resource group's context is part of each record's content, so a
+    /// corrupted resource attribute in a merged request is detected as corrupt
+    /// (the wire fix that carries per-record resource/scope/schema).
+    #[test]
+    fn detects_corrupted_resource() {
+        let intents = vec![intent("a", "logs", 1, 1)];
+        let results = ok(&intents);
+        let mut content: serde_json::Value =
+            serde_json::from_str(&correct_content(7, "a", "logs", 1)).unwrap();
+        for attr in content["resource"].as_array_mut().unwrap() {
+            if attr["key"] == "service.name" {
+                attr["value"]["stringValue"] = serde_json::json!("corrupted-service");
+            }
+        }
+        let deliveries = vec![delivery("a", "logs", 1, RUN, content.to_string())];
+        let v = reconcile(7, "a1", RUN, &intents, &results, &deliveries, &[]);
+        assert_eq!(v.corrupt, vec!["a/logs/1"]);
+    }
+
+    /// Raw resource canary reaching the sink in A3 must be a redaction breach,
+    /// even when the record secret itself was masked (the nested/later-group
+    /// redaction regression).
+    #[test]
+    fn a3_detects_raw_resource_canary() {
+        let intents = vec![intent("a", "logs", 1, 1)];
+        let results = ok(&intents);
+        let mut content = correct_content(7, "a", "logs", 1);
+        // Mask the record secret (as redaction would) but leave the resource
+        // canary raw, simulating a later group whose resource was not redacted.
+        content = content.replace(&record::secret(7, "a", "logs", 1), "****");
+        assert!(content.contains(record::RESOURCE_CANARY));
+        let deliveries = vec![delivery("a", "logs", 1, RUN, content)];
+        let v = reconcile(7, "a3", RUN, &intents, &results, &deliveries, &[]);
+        assert_eq!(v.redaction_breach, vec!["a/logs/1"]);
+    }
 }

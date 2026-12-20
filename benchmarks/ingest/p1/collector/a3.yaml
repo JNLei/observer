@@ -5,6 +5,14 @@
 # client: it stamps observer.tenant from the authenticated pipeline (ignoring
 # the record's bench.tenant claim) and a bench.record_id generated once and
 # replayed verbatim by the persistent queue.
+#
+# KNOWN LIMIT: the pinned redactionprocessor masks matched values only in
+# top-level record attributes, the log body, span-event attributes and resource
+# attributes. It does NOT recurse into nested map/array attribute values, so a
+# secret inside a nested map/array would reach the queue unredacted. The
+# synthetic corpus therefore keeps secrets out of nested values, and the
+# redaction_breach finding is meaningful only for the masked locations, not for
+# nested ones.
 extensions:
   bearertokenauth/a:
     token: "${env:P1_TOKEN_A}"
@@ -46,7 +54,7 @@ processors:
       - "p1-secret-[0-9a-f]+"
     summary: debug
   transform/a:
-    error_mode: ignore
+    error_mode: propagate
     log_statements:
       - context: log
         statements:
@@ -58,7 +66,7 @@ processors:
           - set(attributes["bench.record_id"], UUID())
           - set(attributes["observer.tenant"], "a")
   transform/b:
-    error_mode: ignore
+    error_mode: propagate
     log_statements:
       - context: log
         statements:

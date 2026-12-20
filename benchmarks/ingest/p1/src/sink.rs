@@ -438,7 +438,8 @@ async fn ingest_store(
             Ok(b) => b,
             Err(code) => return Ok(failure(code)),
         };
-        for record in &batch.records {
+        for entry in &batch.entries {
+            let record = &entry.record;
             total += 1;
             let Some(id) = identity(&record.attributes) else {
                 return Ok(failure(400));
@@ -461,10 +462,10 @@ async fn ingest_store(
                 continue;
             }
             let content = record::canonical_log_content(
-                &batch.resource,
-                &batch.scope,
-                &batch.schema_url,
-                &batch.scope_schema_url,
+                &entry.resource,
+                &entry.scope,
+                &entry.schema_url,
+                &entry.scope_schema_url,
                 record,
             )
             .to_string();
@@ -482,7 +483,8 @@ async fn ingest_store(
             Ok(b) => b,
             Err(code) => return Ok(failure(code)),
         };
-        for span in &batch.records {
+        for entry in &batch.entries {
+            let span = &entry.span;
             total += 1;
             let Some(id) = identity(&span.attributes) else {
                 return Ok(failure(400));
@@ -505,10 +507,10 @@ async fn ingest_store(
                 continue;
             }
             let content = record::canonical_span_content(
-                &batch.resource,
-                &batch.scope,
-                &batch.schema_url,
-                &batch.scope_schema_url,
+                &entry.resource,
+                &entry.scope,
+                &entry.schema_url,
+                &entry.scope_schema_url,
                 span,
             )
             .to_string();
