@@ -4,10 +4,29 @@
 
 mod common;
 
+use std::sync::{Arc, Barrier};
+use std::thread;
 use std::time::Duration;
 
 use observer_ingest_log::failpoint::{Failpoint, FailpointConfig};
-use observer_ingest_log::{test_payload, ErrorKind, IngestLog, OpenOptions, SqliteLog};
+use observer_ingest_log::{
+    test_payload, Appended, ErrorKind, IngestLog, OpenOptions, Result, SqliteLog,
+};
+
+fn concurrent_appends(log: &Arc<SqliteLog>, n: usize, seed: u64) -> Vec<Result<Appended>> {
+    let barrier = Arc::new(Barrier::new(n));
+    let handles: Vec<_> = (0..n)
+        .map(|i| {
+            let log = log.clone();
+            let barrier = barrier.clone();
+            thread::spawn(move || {
+                barrier.wait();
+                log.append(common::batch(1, test_payload(seed, i as u64)))
+            })
+        })
+        .collect();
+    handles.into_iter().map(|h| h.join().unwrap()).collect()
+}
 
 #[test]
 fn commit_error_faults_partition_until_reopen() {
@@ -106,5 +125,68 @@ fn sync_error_withholds_success_and_batch_is_durable() {
     assert!(!log2.stats().faulted);
     let a = log2.append(common::batch(1, test_payload(2, 10))).unwrap();
     assert!(a.position > 3);
+    common::cleanup(&dir);
+}
+
+#[test]
+fn multiwaiter_commit_error_no_success() {
+    // One injected commit failure must fault the partition and give every
+    // waiter in the group an error — never a success.
+    let dir = common::temp_dir("mw-commit");
+    let opts = OpenOptions {
+        group_linger: Duration::from_millis(300),
+        failpoint: Some(FailpointConfig::at(Failpoint::CommitError, 1)),
+        ..OpenOptions::default()
+    };
+    let log = Arc::new(common::open_with(&dir, "m", &opts));
+    let results = concurrent_appends(&log, 16, 20);
+    assert_eq!(
+        results.iter().filter(|r| r.is_ok()).count(),
+        0,
+        "no waiter may succeed on a commit fault"
+    );
+    assert!(results.iter().all(|r| r
+        .as_ref()
+        .err()
+        .map(|e| e.kind == ErrorKind::CommitFailed)
+        .unwrap_or(false)));
+    assert!(log.stats().faulted, "partition must fault");
+    assert_eq!(log.stats().batches, 0, "nothing may commit");
+    common::cleanup(&dir);
+}
+
+#[test]
+fn multiwaiter_sync_error_durable_but_unacknowledged() {
+    // One injected post-commit sync failure withholds success from every
+    // waiter, but the whole group is durable and survives reopen.
+    let dir = common::temp_dir("mw-sync");
+    let path = common::db_path(&dir, "m");
+    let opts = OpenOptions {
+        group_linger: Duration::from_millis(300),
+        failpoint: Some(FailpointConfig::at(Failpoint::SyncError, 1)),
+        ..OpenOptions::default()
+    };
+    let log = Arc::new(SqliteLog::open(&path, &opts).unwrap());
+    let results = concurrent_appends(&log, 16, 21);
+    assert_eq!(
+        results.iter().filter(|r| r.is_ok()).count(),
+        0,
+        "success withheld on a sync fault"
+    );
+    assert!(results.iter().all(|r| r
+        .as_ref()
+        .err()
+        .map(|e| e.kind == ErrorKind::SyncFailed)
+        .unwrap_or(false)));
+    assert!(log.stats().faulted);
+    // All 16 are durable despite the withheld ACK.
+    assert_eq!(log.read(0, usize::MAX).unwrap().len(), 16);
+    drop(log);
+    let log2 = SqliteLog::open(&path, &OpenOptions::default()).unwrap();
+    assert_eq!(
+        log2.read(0, usize::MAX).unwrap().len(),
+        16,
+        "group survives reopen"
+    );
     common::cleanup(&dir);
 }

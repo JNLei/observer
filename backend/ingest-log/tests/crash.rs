@@ -1,16 +1,25 @@
 //! SIGKILL crash/recovery suite (requires the `failpoints` feature).
 //!
-//! 200 seeded process kills (5 pause failpoints × 40 seeds). Each child
-//! appends deterministic batches, recording acknowledged positions to an
-//! external ledger, then blocks at a configured failpoint via a barrier file.
-//! The parent SIGKILLs it and reconciles the reopened database against the
-//! ledger: every acknowledged position is recovered byte-exact, no partial
-//! request is ever visible, and positions stay monotonic.
+//! 200 seeded process kills (5 pause failpoints × 40 seeds). Each child appends
+//! deterministic batches, recording each acknowledged position to an external
+//! ledger that is fsynced per line, then blocks at a configured pause failpoint.
+//! The parent waits for the failpoint barrier, then waits for the ledger to hold
+//! the *complete, nonempty, expected* acknowledged set before SIGKILLing the
+//! child. On reopen it reconciles: every acknowledged position is recovered
+//! byte-exact, no partial request is ever visible, positions stay monotonic, and
+//! the durable row count matches the per-failpoint expectation.
+//!
+//! These kills are deterministic pause-point interruptions, not real syscall
+//! interposition (see the coordinator's external probe for kill-inside-fsync
+//! evidence). `DuringCheckpoint` pauses between the database sync and the WAL
+//! reset of the explicit two-stage checkpoint, interrupting an in-progress
+//! checkpoint on the WAL-reset recovery path.
 
 #![cfg(feature = "failpoints")]
 
 mod common;
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -37,6 +46,30 @@ fn seeds() -> u64 {
         .unwrap_or(40)
 }
 
+/// The `at`-th occurrence of each failpoint. `at` is always in `[2, COUNT]` so
+/// every trial acknowledges at least one record (the ledger is non-vacuous).
+fn at_for(seed: u64) -> u64 {
+    (seed % (COUNT - 1)) + 2
+}
+
+/// Expected durable and acknowledged counts for a failpoint fired at `at`.
+fn expectations(point: Failpoint, at: u64) -> (u64, u64) {
+    match point {
+        // Append `at` is in-flight (inserted but not committed / not inserted):
+        // `at - 1` rows durable, all acknowledged.
+        Failpoint::BeforeInsert | Failpoint::AfterInsert | Failpoint::BeforeCommit => {
+            (at - 1, at - 1)
+        }
+        // Append `at` committed but not yet replied: durable but unacknowledged.
+        Failpoint::AfterCommit => (at, at - 1),
+        // Append `at` committed and acknowledged, then the checkpoint is
+        // interrupted between its database sync and WAL reset.
+        Failpoint::DuringCheckpoint => (at, at),
+        // Error failpoints are not part of the crash suite.
+        _ => unreachable!("crash suite uses only pause failpoints"),
+    }
+}
+
 #[test]
 fn sigkill_crash_recovery() {
     let bin = env!("CARGO_BIN_EXE_crash-child");
@@ -47,7 +80,7 @@ fn sigkill_crash_recovery() {
     for point in KILL_FAILPOINTS {
         for seed in 0..seeds {
             total += 1;
-            let at = (seed % COUNT) + 1;
+            let at = at_for(seed);
             if let Err(e) = run_kill(bin, &parent, point, seed, at) {
                 failures += 1;
                 eprintln!("FAIL {point:?} seed={seed} at={at}: {e}");
@@ -109,53 +142,99 @@ fn run_kill(bin: &str, parent: &Path, point: Failpoint, seed: u64, at: u64) -> R
         return Err("child did not reach the failpoint barrier".into());
     }
 
+    // Require the complete, nonempty expected acknowledged ledger before the
+    // kill, so the trial is never vacuous and the kill lands at a state where
+    // exactly the expected records have been acknowledged.
+    let (_, expect_acked) = expectations(point, at);
+    if !wait_for_ledger(&ledger, expect_acked, Duration::from_secs(10))? {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!(
+            "ledger did not reach {expect_acked} acknowledged records"
+        ));
+    }
+
     child.kill().map_err(|e| format!("SIGKILL: {e}"))?;
     child.wait().map_err(|e| format!("wait: {e}"))?;
 
     reconcile(&db, &ledger, seed, point, at)
 }
 
-fn reconcile(db: &Path, ledger: &Path, seed: u64, point: Failpoint, at: u64) -> Result<(), String> {
-    let mut ledger_positions: Vec<i64> = Vec::new();
-    if ledger.exists() {
-        let text = std::fs::read_to_string(ledger).map_err(|e| format!("read ledger: {e}"))?;
-        for line in text.lines() {
-            if line.trim().is_empty() {
-                continue;
-            }
-            let mut parts = line.split_whitespace();
-            let _i: u64 = parts
-                .next()
-                .ok_or("ledger malformed")?
-                .parse::<u64>()
-                .map_err(|e| e.to_string())?;
-            let pos: i64 = parts
-                .next()
-                .ok_or("ledger malformed")?
-                .parse::<i64>()
-                .map_err(|e| e.to_string())?;
-            ledger_positions.push(pos);
+fn wait_for_ledger(ledger: &Path, expect: u64, timeout: Duration) -> Result<bool, String> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if ledger_lines(ledger)? == expect {
+            return Ok(true);
         }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Ok(ledger_lines(ledger)? == expect)
+}
+
+fn ledger_lines(ledger: &Path) -> Result<u64, String> {
+    if !ledger.exists() {
+        return Ok(0);
+    }
+    let text = std::fs::read_to_string(ledger).map_err(|e| format!("read ledger: {e}"))?;
+    Ok(text.lines().filter(|l| !l.trim().is_empty()).count() as u64)
+}
+
+fn read_ledger(ledger: &Path) -> Result<Vec<(u64, i64)>, String> {
+    let mut out = Vec::new();
+    if !ledger.exists() {
+        return Ok(out);
+    }
+    let text = std::fs::read_to_string(ledger).map_err(|e| format!("read ledger: {e}"))?;
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let index: u64 = parts
+            .next()
+            .ok_or("ledger malformed")?
+            .parse::<u64>()
+            .map_err(|e| e.to_string())?;
+        let position: i64 = parts
+            .next()
+            .ok_or("ledger malformed")?
+            .parse::<i64>()
+            .map_err(|e| e.to_string())?;
+        out.push((index, position));
+    }
+    Ok(out)
+}
+
+fn reconcile(db: &Path, ledger: &Path, seed: u64, point: Failpoint, at: u64) -> Result<(), String> {
+    let (expect_durable, expect_acked) = expectations(point, at);
+
+    // Complete, nonempty ledger: exactly the expected acknowledged set.
+    let ledger_entries = read_ledger(ledger)?;
+    if ledger_entries.len() as u64 != expect_acked {
+        return Err(format!(
+            "ledger has {} acknowledged records, expected {expect_acked}",
+            ledger_entries.len()
+        ));
+    }
+    if expect_acked == 0 {
+        return Err("expected acknowledged ledger is empty (non-vacuous violation)".into());
     }
 
     let log = SqliteLog::open(db, &OpenOptions::default()).map_err(|e| format!("reopen: {e}"))?;
+    // read() verifies digest, ID lengths and row shape; a partial/corrupt row
+    // surfaces as an error rather than corrupt bytes.
     let batches = log.read(0, usize::MAX).map_err(|e| format!("read: {e}"))?;
 
-    // Deterministic durable count per failpoint class.
-    let expect = match point {
-        Failpoint::BeforeInsert | Failpoint::AfterInsert | Failpoint::BeforeCommit => at - 1,
-        _ => at,
-    };
-    if batches.len() as u64 != expect {
+    if batches.len() as u64 != expect_durable {
         return Err(format!(
-            "expected {expect} durable batches, found {}",
+            "expected {expect_durable} durable batches, found {}",
             batches.len()
         ));
     }
 
-    // Positions monotonic; every durable batch complete and byte-correct.
-    let ledger_set: std::collections::HashSet<i64> = ledger_positions.iter().copied().collect();
+    // Positions monotonic and complete (no partial request).
     let mut prev = 0i64;
+    let mut positions = HashSet::new();
     for b in &batches {
         if b.position <= prev {
             return Err(format!(
@@ -164,11 +243,15 @@ fn reconcile(db: &Path, ledger: &Path, seed: u64, point: Failpoint, at: u64) -> 
             ));
         }
         prev = b.position;
+        positions.insert(b.position);
         if !(1..=COUNT as i64).contains(&b.position) {
             return Err(format!("position {} out of range", b.position));
         }
         if b.tenant != 1 || b.n != 1 {
             return Err(format!("bad metadata at position {}", b.position));
+        }
+        if b.batch_id == [0u8; 16] {
+            return Err(format!("zero batch_id at position {}", b.position));
         }
         if b.sha256.to_vec() != Sha256::digest(&b.payload).to_vec() {
             return Err(format!("sha256 mismatch at position {}", b.position));
@@ -178,27 +261,55 @@ fn reconcile(db: &Path, ledger: &Path, seed: u64, point: Failpoint, at: u64) -> 
         }
     }
 
-    // Every acknowledged (ledger) position must be recovered byte-exact.
-    for pos in &ledger_positions {
-        if !batches.iter().any(|b| b.position == *pos) {
-            return Err(format!("acknowledged position {pos} not recovered"));
+    // Every acknowledged record is recovered byte-exact at its recorded
+    // position (independent ledger, not the stored digest).
+    let acked_positions: HashSet<i64> = ledger_entries.iter().map(|(_, p)| *p).collect();
+    for (index, position) in &ledger_entries {
+        match batches.iter().find(|b| b.position == *position) {
+            Some(b) => {
+                if b.payload != test_payload(seed, *index) {
+                    return Err(format!(
+                        "acknowledged record {index} at position {position} is not byte-exact"
+                    ));
+                }
+            }
+            None => return Err(format!("acknowledged position {position} not recovered")),
         }
+    }
+
+    // No acknowledged position may be missing, and no partial/extra request.
+    if positions.len() as u64 != expect_durable {
+        return Err("duplicate or unexpected positions".into());
     }
 
     match point {
         Failpoint::BeforeInsert | Failpoint::AfterInsert | Failpoint::BeforeCommit => {
-            if batches.iter().any(|b| b.position == at as i64) {
+            if positions.contains(&(at as i64)) {
                 return Err(format!("in-flight batch {at} must not be durable"));
             }
-            if ledger_set.contains(&(at as i64)) {
+            if acked_positions.contains(&(at as i64)) {
                 return Err(format!("in-flight batch {at} was acknowledged"));
             }
         }
-        _ => {
-            if !batches.iter().any(|b| b.position == at as i64) {
+        Failpoint::AfterCommit => {
+            if !positions.contains(&(at as i64)) {
                 return Err(format!("durable-but-unacknowledged batch {at} missing"));
             }
+            if acked_positions.contains(&(at as i64)) {
+                return Err(format!("batch {at} must be unacknowledged"));
+            }
         }
+        Failpoint::DuringCheckpoint => {
+            if !positions.contains(&(at as i64)) {
+                return Err(format!(
+                    "acknowledged batch {at} missing after interrupted checkpoint"
+                ));
+            }
+            if !acked_positions.contains(&(at as i64)) {
+                return Err(format!("batch {at} must be acknowledged"));
+            }
+        }
+        _ => unreachable!("crash suite uses only pause failpoints"),
     }
     Ok(())
 }

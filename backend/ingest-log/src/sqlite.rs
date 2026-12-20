@@ -5,6 +5,7 @@
 //! connections so a long reader never blocks the writer (and vice versa). WAL
 //! checkpoints are throttled by policy and are separate from ACK.
 
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions as FsOpenOptions};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
@@ -18,8 +19,8 @@ use sha2::{Digest, Sha256};
 
 use crate::failpoint::{self, Failpoint, FailpointConfig};
 use crate::{
-    Appended, Batch, BatchState, CommitGuard, DurabilityClass, Error, ErrorKind, IngestLog,
-    Position, Result, Stats, StoredBatch, TenantId, TenantStats,
+    Appended, Batch, BatchState, CommitGuard, CredentialId, DurabilityClass, Error, ErrorKind,
+    IngestLog, Position, Result, Stats, StoredBatch, TenantId, TenantStats,
 };
 
 /// Minimum linked SQLite version (WAL-reset fix and the WAL contract used here).
@@ -66,7 +67,10 @@ CREATE TABLE IF NOT EXISTS tenant_usage (
 );
 "#;
 
-const RETIRE_SQL: &str = "DELETE FROM batches WHERE pos <= ?1 AND state != 1";
+const RETIRE_SQL: &str =
+    "DELETE FROM batches WHERE pos <= ?1 AND state != 1 RETURNING tenant, length(payload)";
+const HOLD_SQL: &str = "UPDATE batches SET state = 1 \
+    WHERE pos <= ?1 AND tenant = ?2 AND credential = ?3 AND state != 1";
 const CHECKPOINT_SQL: &str = "INSERT INTO checkpoints(consumer, pos, updated_ns) VALUES (?1, ?2, ?3) \
     ON CONFLICT(consumer) DO UPDATE SET pos = MAX(pos, excluded.pos), updated_ns = excluded.updated_ns";
 const READ_SQL: &str = "SELECT pos, tenant, tenant_seq, batch_id, credential, policy_version, \
@@ -95,6 +99,21 @@ pub struct OpenOptions {
     pub expected_owner_uid: Option<u32>,
     /// Reject a database whose file mode exposes group/other bits.
     pub require_private_mode: bool,
+    /// Hard bound on the WAL file size while a reader pins it (default
+    /// 64 MiB). When exceeded, new appends are refused with [`ErrorKind::Full`]
+    /// but retirement and checkpoints still progress; once the reader leaves
+    /// and the WAL is checkpointed, appends resume. Must be at least
+    /// `wal_checkpoint_bytes` for self-healing.
+    pub max_wal_bytes: u64,
+    /// Maximum payload bytes for a single batch (default 64 MiB). A larger
+    /// batch is refused before enqueue without faulting the partition.
+    pub max_batch_bytes: usize,
+    /// Maximum number of requests queued to the writer (default 4096).
+    /// Exceeding it returns [`ErrorKind::Overloaded`].
+    pub queue_max_requests: usize,
+    /// Maximum queued payload bytes (default 256 MiB). Exceeding it returns
+    /// [`ErrorKind::Overloaded`].
+    pub queue_max_bytes: usize,
     /// Pre-commit credential recheck (I3 revocation seam).
     pub commit_guard: Arc<dyn CommitGuard>,
     /// Failpoint configuration (test only; no-op unless `failpoints` enabled).
@@ -115,6 +134,10 @@ impl Default for OpenOptions {
             tenant_byte_quota: None,
             expected_owner_uid: None,
             require_private_mode: true,
+            max_wal_bytes: 64 * 1024 * 1024,
+            max_batch_bytes: 64 * 1024 * 1024,
+            queue_max_requests: 4096,
+            queue_max_bytes: 256 * 1024 * 1024,
             commit_guard: Arc::new(crate::AllowAll),
             failpoint: None,
         }
@@ -128,6 +151,8 @@ enum Command {
         reply: mpsc::Sender<Result<u64>>,
     },
     Hold {
+        tenant: TenantId,
+        credential: CredentialId,
         position: Position,
         reply: mpsc::Sender<Result<u64>>,
     },
@@ -167,11 +192,19 @@ struct Inner {
     committed: AtomicU64,
     syncs: AtomicU64,
     faulted: AtomicBool,
+    /// True while the WAL exceeds `max_wal_bytes` and a pinned reader prevents
+    /// truncation; appends are refused (but progress still runs) until cleared.
+    wal_full: AtomicBool,
+    /// Queued payload bytes currently in the command channel (soft bound).
+    queued_bytes: AtomicU64,
     barrier: RwLock<()>,
     group_max_requests: usize,
     group_max_bytes: usize,
     group_linger: Duration,
     wal_checkpoint_bytes: u64,
+    max_wal_bytes: u64,
+    max_batch_bytes: usize,
+    queue_max_bytes: usize,
     max_pages: Option<u32>,
     tenant_byte_quota: Option<u64>,
     global_byte_quota: Option<u64>,
@@ -182,7 +215,7 @@ struct Inner {
 /// SQLite [`IngestLog`].
 pub struct SqliteLog {
     inner: Arc<Inner>,
-    sender: Option<mpsc::Sender<Command>>,
+    sender: Option<mpsc::SyncSender<Command>>,
     writer: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -211,7 +244,10 @@ impl SqliteLog {
     /// Open (or create) a log at `path`, validating the environment and
     /// spawning the single writer thread.
     pub fn open(path: &Path, options: &OpenOptions) -> Result<SqliteLog> {
-        let lock_path = sidecar_path(path, ".lock");
+        // Resolve symlinks so the lock and ownership checks key on the real
+        // file identity, not the path the caller supplied.
+        let path = resolve_path(path)?;
+        let lock_path = sidecar_path(&path, ".lock");
         let lock_file = FsOpenOptions::new()
             .create(true)
             .truncate(false)
@@ -228,18 +264,20 @@ impl SqliteLog {
             ));
         }
 
-        let existed = path.exists();
-        if !existed {
+        // A zero-length file (a kill between file creation and the first
+        // SQLite write) is treated as a brand-new database, not refused.
+        let existed_nonempty = fs::metadata(&path).map(|m| m.len() > 0).unwrap_or(false);
+        if !existed_nonempty && !path.exists() {
             let _ = FsOpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
-                .open(path)
+                .open(&path)
                 .map_err(|e| Error::io(format!("create {}: {e}", path.display())))?;
         }
-        validate_file(path, options)?;
+        validate_file(&path, options)?;
 
-        let conn = Connection::open(path).map_err(Error::from_sqlite)?;
+        let conn = Connection::open(&path).map_err(Error::from_sqlite)?;
         // The single writer never contends for the write lock. Keep the
         // writer busy_timeout at zero so a WAL TRUNCATE checkpoint returns
         // SQLITE_BUSY immediately when a long reader pins the WAL, rather
@@ -260,7 +298,7 @@ impl SqliteLog {
             ));
         }
 
-        if existed {
+        if existed_nonempty {
             // An existing database must already be in WAL mode; do not
             // silently convert a database opened in a weaker journal mode.
             let jm: String = conn
@@ -298,9 +336,35 @@ impl SqliteLog {
             ));
         }
 
-        #[cfg(target_os = "macos")]
-        conn.execute_batch("PRAGMA fullfsync=ON;")
+        // Disable SQLite's implicit autocheckpoint so checkpoints never run
+        // inside COMMIT (before the ACK); only the explicit post-ACK
+        // checkpoint in the writer loop may checkpoint. Read it back.
+        conn.execute_batch("PRAGMA wal_autocheckpoint=0;")
             .map_err(Error::from_sqlite)?;
+        let autockpt: i64 = conn
+            .query_row("PRAGMA wal_autocheckpoint", [], |r| r.get(0))
+            .map_err(Error::from_sqlite)?;
+        if autockpt != 0 {
+            return Err(Error::new(
+                ErrorKind::InvalidStartup,
+                format!("wal_autocheckpoint is {autockpt}, expected 0"),
+            ));
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            conn.execute_batch("PRAGMA fullfsync=ON;")
+                .map_err(Error::from_sqlite)?;
+            let fullfsync: i64 = conn
+                .query_row("PRAGMA fullfsync", [], |r| r.get(0))
+                .map_err(Error::from_sqlite)?;
+            if fullfsync != 1 {
+                return Err(Error::new(
+                    ErrorKind::InvalidStartup,
+                    format!("fullfsync is {fullfsync}, expected 1 (ON)"),
+                ));
+            }
+        }
 
         if let Some(p) = options.max_pages {
             conn.execute_batch(&format!("PRAGMA max_page_count={p};"))
@@ -333,24 +397,41 @@ impl SqliteLog {
             Some(_) => {}
         }
 
-        // Initialize the committed watermark from the true last position so it
-        // is monotonic across reopen.
-        let max_pos: i64 = conn
-            .query_row("SELECT COALESCE(MAX(pos),0) FROM batches", [], |r| r.get(0))
-            .unwrap_or(0);
+        // Verify integrity of every retained row (digest, field lengths, IDs)
+        // so a corrupted database is refused here rather than serving bad
+        // bytes on read.
+        if existed_nonempty {
+            verify_integrity(&conn)?;
+        }
 
-        let (sender, receiver) = mpsc::channel();
+        // Committed watermark is the highest position ever allocated
+        // (AUTOINCREMENT sequence), so it stays monotonic across full
+        // retirement. Propagate read errors instead of defaulting to 0.
+        let max_pos: i64 = conn
+            .query_row(
+                "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'batches'), 0)",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(Error::from_sqlite)?;
+
+        let (sender, receiver) = mpsc::sync_channel(options.queue_max_requests.max(1));
         let inner = Arc::new(Inner {
             path: path.to_path_buf(),
             _lock_file: lock_file,
             committed: AtomicU64::new(max_pos as u64),
             syncs: AtomicU64::new(0),
             faulted: AtomicBool::new(false),
+            wal_full: AtomicBool::new(false),
+            queued_bytes: AtomicU64::new(0),
             barrier: RwLock::new(()),
             group_max_requests: options.group_max_requests.max(1),
             group_max_bytes: options.group_max_bytes.max(1),
             group_linger: options.group_linger,
             wal_checkpoint_bytes: options.wal_checkpoint_bytes,
+            max_wal_bytes: options.max_wal_bytes,
+            max_batch_bytes: options.max_batch_bytes.max(1),
+            queue_max_bytes: options.queue_max_bytes,
             max_pages: options.max_pages,
             tenant_byte_quota: options.tenant_byte_quota,
             global_byte_quota: options.global_byte_quota,
@@ -372,11 +453,56 @@ impl SqliteLog {
     }
 
     fn send(&self, cmd: Command) -> Result<()> {
-        self.sender
+        let sender = self
+            .sender
             .as_ref()
-            .ok_or_else(|| Error::new(ErrorKind::Closed, "writer closed"))?
-            .send(cmd)
-            .map_err(|_| Error::new(ErrorKind::Closed, "writer closed"))
+            .ok_or_else(|| Error::new(ErrorKind::Closed, "writer closed"))?;
+        let bytes = cmd.payload_bytes();
+        // Per-batch size bound: refuse before enqueue, never faulting the
+        // partition (excess input must not take the writer down).
+        if bytes > self.inner.max_batch_bytes {
+            return Err(Error::new(
+                ErrorKind::Full,
+                format!(
+                    "batch of {bytes} bytes exceeds max_batch_bytes {}",
+                    self.inner.max_batch_bytes
+                ),
+            ));
+        }
+        // Queued-byte bound (soft): refuse before enqueue. Account the bytes
+        // *before* the channel send so the writer's dequeue decrement can never
+        // underflow the counter; roll back if the send is refused.
+        if bytes > 0 {
+            let queued = self.inner.queued_bytes.load(Ordering::SeqCst) as usize;
+            if queued.saturating_add(bytes) > self.inner.queue_max_bytes {
+                return Err(Error::new(
+                    ErrorKind::Overloaded,
+                    "ingestion queue byte bound exceeded",
+                ));
+            }
+            self.inner
+                .queued_bytes
+                .fetch_add(bytes as u64, Ordering::SeqCst);
+        }
+        match sender.try_send(cmd) {
+            Ok(()) => Ok(()),
+            Err(mpsc::TrySendError::Full(_)) => {
+                if bytes > 0 {
+                    self.inner
+                        .queued_bytes
+                        .fetch_sub(bytes as u64, Ordering::SeqCst);
+                }
+                Err(Error::new(ErrorKind::Overloaded, "ingestion queue full"))
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => {
+                if bytes > 0 {
+                    self.inner
+                        .queued_bytes
+                        .fetch_sub(bytes as u64, Ordering::SeqCst);
+                }
+                Err(Error::new(ErrorKind::Closed, "writer closed"))
+            }
+        }
     }
 
     /// Shared side of the commit/revoke lock. I3 holds this across its
@@ -396,19 +522,39 @@ impl SqliteLog {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Mark batches up to `position` as held (retained, never retired).
-    /// Exposed for the I3 revocation hold; goes through the writer.
-    pub fn hold(&self, position: Position) -> Result<u64> {
+    /// Mark batches for one credential up to `position` as held (retained,
+    /// never retired). Scoped to `(tenant, credential)` so I3 can revoke a
+    /// single credential without holding every tenant's rows.
+    pub fn hold(
+        &self,
+        tenant: TenantId,
+        credential: CredentialId,
+        position: Position,
+    ) -> Result<u64> {
         let (reply, rx) = mpsc::channel();
-        self.send(Command::Hold { position, reply })?;
+        self.send(Command::Hold {
+            tenant,
+            credential,
+            position,
+            reply,
+        })?;
         rx.recv()
             .map_err(|_| Error::new(ErrorKind::Closed, "writer closed"))?
     }
 
-    /// Open a fresh WAL read connection (long-reader tests, low-level reads).
+    /// Open a fresh read-only WAL read connection (long-reader tests,
+    /// low-level reads). Opened with `SQLITE_OPEN_READ_ONLY` and `query_only`
+    /// so a read path can never write.
     #[doc(hidden)]
     pub fn read_connection(&self) -> Result<Connection> {
-        let conn = Connection::open(&self.inner.path).map_err(Error::from_sqlite)?;
+        use rusqlite::OpenFlags;
+        let conn = Connection::open_with_flags(
+            &self.inner.path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_URI
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(Error::from_sqlite)?;
         conn.busy_timeout(READ_TIMEOUT)
             .map_err(Error::from_sqlite)?;
         conn.execute_batch("PRAGMA query_only=ON;")
@@ -436,11 +582,13 @@ impl IngestLog for SqliteLog {
     fn read(&self, from: Position, max_bytes: usize) -> Result<Vec<StoredBatch>> {
         let conn = self.read_connection()?;
         let mut stmt = conn.prepare(READ_SQL).map_err(Error::from_sqlite)?;
-        let rows = stmt.query_map([from], stored_batch_from_row)?;
+        let mut rows = stmt.query(params![from]).map_err(Error::from_sqlite)?;
         let mut out = Vec::new();
         let mut bytes = 0usize;
-        for row in rows {
-            let b = row.map_err(Error::from_sqlite)?;
+        while let Some(row) = rows.next().map_err(Error::from_sqlite)? {
+            // Verifies the digest and field lengths; returns Corrupt rather
+            // than ever handing back corrupt bytes.
+            let b = stored_batch_from_row(row)?;
             bytes += b.payload.len();
             out.push(b);
             if bytes >= max_bytes {
@@ -451,6 +599,14 @@ impl IngestLog for SqliteLog {
     }
 
     fn checkpoint(&self, consumer: &str, position: Position) -> Result<()> {
+        // Reject a checkpoint beyond the committed watermark (never committed).
+        let committed = self.inner.committed.load(Ordering::SeqCst) as i64;
+        if position > committed {
+            return Err(Error::new(
+                ErrorKind::InvalidPosition,
+                format!("checkpoint position {position} exceeds committed {committed}"),
+            ));
+        }
         let (reply, rx) = mpsc::channel();
         self.send(Command::Checkpoint {
             consumer: consumer.to_string(),
@@ -527,22 +683,84 @@ impl IngestLog for SqliteLog {
     }
 }
 
-fn stored_batch_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredBatch> {
-    let batch_id: Vec<u8> = row.get(3)?;
-    let sha: Vec<u8> = row.get(8)?;
+fn stored_batch_from_row(row: &rusqlite::Row<'_>) -> Result<StoredBatch> {
+    let batch_id: Vec<u8> = row.get(3).map_err(Error::from_sqlite)?;
+    let sha: Vec<u8> = row.get(8).map_err(Error::from_sqlite)?;
+    let position: i64 = row.get(0).map_err(Error::from_sqlite)?;
+    let tenant_seq: i64 = row.get(2).map_err(Error::from_sqlite)?;
+    let n: i64 = row.get(7).map_err(Error::from_sqlite)?;
+    let state: i64 = row.get(9).map_err(Error::from_sqlite)?;
+    let payload: Vec<u8> = row.get(10).map_err(Error::from_sqlite)?;
+
+    // Validate IDs, digests and retained-row shape; never hand back corrupt
+    // bytes or zero-filled placeholders for malformed columns.
+    let batch_id: [u8; 16] = batch_id.try_into().map_err(|b: Vec<u8>| {
+        Error::new(
+            ErrorKind::Corrupt,
+            format!("batch_id has {} bytes, expected 16", b.len()),
+        )
+    })?;
+    if batch_id == [0u8; 16] {
+        return Err(Error::new(ErrorKind::Corrupt, "batch_id is all-zero"));
+    }
+    let sha256: [u8; 32] = sha.try_into().map_err(|s: Vec<u8>| {
+        Error::new(
+            ErrorKind::Corrupt,
+            format!("sha256 has {} bytes, expected 32", s.len()),
+        )
+    })?;
+    if Sha256::digest(&payload).as_slice() != sha256.as_slice() {
+        return Err(Error::new(ErrorKind::Corrupt, "payload sha256 mismatch"));
+    }
+    if position <= 0 {
+        return Err(Error::new(
+            ErrorKind::Corrupt,
+            format!("invalid position {position}"),
+        ));
+    }
+    if tenant_seq <= 0 {
+        return Err(Error::new(
+            ErrorKind::Corrupt,
+            format!("invalid tenant_seq {tenant_seq}"),
+        ));
+    }
+    if state != 0 && state != 1 {
+        return Err(Error::new(
+            ErrorKind::Corrupt,
+            format!("invalid batch state {state}"),
+        ));
+    }
+    let state = BatchState::from_i64(state);
+
     Ok(StoredBatch {
-        position: row.get(0)?,
-        tenant: row.get::<_, i64>(1)? as u64,
-        tenant_seq: row.get(2)?,
-        batch_id: batch_id.try_into().unwrap_or([0u8; 16]),
-        credential: row.get::<_, i64>(4)? as u64,
-        policy_version: row.get::<_, i64>(5)? as u64,
-        ingested_ns: row.get(6)?,
-        n: row.get::<_, i64>(7)? as u64,
-        sha256: sha.try_into().unwrap_or([0u8; 32]),
-        state: BatchState::from_i64(row.get::<_, i64>(9)?),
-        payload: row.get(10)?,
+        position,
+        tenant: row.get::<_, i64>(1).map_err(Error::from_sqlite)? as u64,
+        tenant_seq,
+        batch_id,
+        credential: row.get::<_, i64>(4).map_err(Error::from_sqlite)? as u64,
+        policy_version: row.get::<_, i64>(5).map_err(Error::from_sqlite)? as u64,
+        ingested_ns: row.get(6).map_err(Error::from_sqlite)?,
+        n: n as u64,
+        sha256,
+        state,
+        payload,
     })
+}
+
+/// Scan every retained row and validate its digest and field lengths.
+/// Refuses to open a corrupted database instead of serving bad bytes later.
+fn verify_integrity(conn: &Connection) -> Result<()> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT pos, tenant, tenant_seq, batch_id, credential, policy_version, \
+                  ingested_ns, n, sha256, state, payload FROM batches ORDER BY pos ASC",
+        )
+        .map_err(Error::from_sqlite)?;
+    let mut rows = stmt.query([]).map_err(Error::from_sqlite)?;
+    while let Some(row) = rows.next().map_err(Error::from_sqlite)? {
+        stored_batch_from_row(row)?;
+    }
+    Ok(())
 }
 
 fn writer_main(mut conn: Connection, rx: mpsc::Receiver<Command>, inner: Arc<Inner>) {
@@ -551,12 +769,14 @@ fn writer_main(mut conn: Connection, rx: mpsc::Receiver<Command>, inner: Arc<Inn
             Ok(c) => c,
             Err(_) => break, // all senders dropped
         };
+        dequeue(&inner, &first);
 
         let mut group = vec![first];
         let mut group_bytes = group[0].payload_bytes();
         while group.len() < inner.group_max_requests {
             match rx.try_recv() {
                 Ok(cmd) => {
+                    dequeue(&inner, &cmd);
                     group_bytes += cmd.payload_bytes();
                     group.push(cmd);
                     if group_bytes >= inner.group_max_bytes {
@@ -578,6 +798,7 @@ fn writer_main(mut conn: Connection, rx: mpsc::Receiver<Command>, inner: Arc<Inn
                 }
                 match rx.recv_timeout(remaining) {
                     Ok(cmd) => {
+                        dequeue(&inner, &cmd);
                         group_bytes += cmd.payload_bytes();
                         group.push(cmd);
                         if group.len() >= inner.group_max_requests
@@ -599,31 +820,179 @@ fn writer_main(mut conn: Connection, rx: mpsc::Receiver<Command>, inner: Arc<Inn
 
         commit_group(&mut conn, group, &inner);
 
-        // Separate from ACK: throttle WAL growth by policy.
-        let should_checkpoint = inner.max_pages.is_some()
-            || inner.wal_checkpoint_bytes == 0
-            || fs::metadata(sidecar_path(&inner.path, "-wal"))
-                .map(|m| m.len() > inner.wal_checkpoint_bytes)
-                .unwrap_or(false);
-        if should_checkpoint {
-            let _ = failpoint::maybe_trigger(&inner.failpoint, Failpoint::DuringCheckpoint);
-            let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, i64>(2)?,
-                ))
-            });
+        // Separate from ACK: throttle WAL growth by policy, faulting on a
+        // checkpoint I/O error and never retrying the sync.
+        checkpoint_wal(&conn, &inner);
+    }
+}
+
+fn dequeue(inner: &Inner, cmd: &Command) {
+    let bytes = cmd.payload_bytes();
+    if bytes > 0 {
+        inner.queued_bytes.fetch_sub(bytes as u64, Ordering::SeqCst);
+    }
+}
+
+fn wal_ckpt_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<(i64, i64, i64)> {
+    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+}
+
+/// Explicit post-ACK WAL checkpoint. Runs the two-stage checkpoint (copy+sync
+/// frames, then reset/truncate) with the pause failpoint between the stages so
+/// the crash suite can interrupt a checkpoint that has already synced the
+/// database file but not yet reset the WAL. A busy reset (pinned reader) is
+/// normal; any other error latches the partition (no retry).
+fn checkpoint_wal(conn: &Connection, inner: &Inner) {
+    // Never checkpoint once faulted.
+    if inner.faulted.load(Ordering::SeqCst) {
+        return;
+    }
+    let should_checkpoint = inner.wal_full.load(Ordering::SeqCst)
+        || inner.max_pages.is_some()
+        || inner.wal_checkpoint_bytes == 0
+        || fs::metadata(sidecar_path(&inner.path, "-wal"))
+            .map(|m| m.len() > inner.wal_checkpoint_bytes)
+            .unwrap_or(false);
+    if !should_checkpoint {
+        return;
+    }
+
+    // Stage 1: copy all WAL frames into the database and sync it (FULL); the
+    // WAL stays intact so a crash here is still fully recoverable.
+    if conn
+        .query_row("PRAGMA wal_checkpoint(FULL)", [], wal_ckpt_row)
+        .is_err()
+    {
+        inner.faulted.store(true, Ordering::SeqCst);
+        return;
+    }
+
+    // Stage 2: pause failpoint between the database sync and the WAL reset.
+    let _ = failpoint::maybe_trigger(&inner.failpoint, Failpoint::DuringCheckpoint);
+
+    // Stage 3: reset/truncate the WAL. Busy is normal (reader pins the WAL);
+    // any other error latches the partition without retrying.
+    match conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], wal_ckpt_row) {
+        Ok((busy, _, _)) => {
+            if busy != 0 {
+                let over = fs::metadata(sidecar_path(&inner.path, "-wal"))
+                    .map(|m| m.len() > inner.max_wal_bytes)
+                    .unwrap_or(false);
+                inner.wal_full.store(over, Ordering::SeqCst);
+            } else {
+                inner.wal_full.store(false, Ordering::SeqCst);
+            }
+        }
+        Err(_) => {
+            inner.faulted.store(true, Ordering::SeqCst);
         }
     }
 }
 
 fn commit_group(conn: &mut Connection, group: Vec<Command>, inner: &Arc<Inner>) {
+    // The shared/exclusive commit/revoke barrier spans both sub-transactions
+    // so I3 revocation stays atomic with respect to the whole group.
     let _barrier = inner
         .barrier
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
 
+    // Progress (retire/hold/checkpoint) commits first in its own transaction
+    // so a full or failing append group can never lose delivery progress or
+    // retirement.
+    let mut progress = Vec::new();
+    let mut appends = Vec::new();
+    for cmd in group {
+        match cmd {
+            Command::Append(_) => appends.push(cmd),
+            _ => progress.push(cmd),
+        }
+    }
+
+    if !progress.is_empty() && !commit_progress(conn, progress, inner) {
+        // Progress hard-error faulted the partition; appends are refused.
+        if !appends.is_empty() {
+            reply_all_err(appends, Error::new(ErrorKind::Faulted, "partition faulted"));
+        }
+        return;
+    }
+    if !appends.is_empty() {
+        commit_appends(conn, appends, inner);
+    }
+}
+
+/// Commit retirement, holds and checkpoints. Returns false only when a hard
+/// error faulted the partition (the group has already been replied to).
+fn commit_progress(conn: &mut Connection, group: Vec<Command>, inner: &Arc<Inner>) -> bool {
+    let tx = match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
+        Ok(tx) => tx,
+        Err(e) => {
+            let e = Error::from_sqlite(e);
+            inner.faulted.store(true, Ordering::SeqCst);
+            reply_all_err(group, e);
+            return false;
+        }
+    };
+    let now = now_ns();
+    let mut preps: Vec<Prep> = Vec::with_capacity(group.len());
+    for cmd in &group {
+        match cmd {
+            Command::Retire { position, .. } => match retire_rows(&tx, *position) {
+                Ok(n) => preps.push(Prep::OkRetire(n)),
+                Err(e) => {
+                    drop(tx);
+                    inner.faulted.store(true, Ordering::SeqCst);
+                    reply_all_err(group, e);
+                    return false;
+                }
+            },
+            Command::Hold {
+                tenant,
+                credential,
+                position,
+                ..
+            } => match tx.execute(
+                HOLD_SQL,
+                params![position, *tenant as i64, *credential as i64],
+            ) {
+                Ok(n) => preps.push(Prep::OkHold(n as u64)),
+                Err(e) => {
+                    let e = Error::from_sqlite(e);
+                    drop(tx);
+                    inner.faulted.store(true, Ordering::SeqCst);
+                    reply_all_err(group, e);
+                    return false;
+                }
+            },
+            Command::Checkpoint {
+                consumer, position, ..
+            } => match tx.execute(CHECKPOINT_SQL, params![consumer, position, now]) {
+                Ok(_) => preps.push(Prep::OkCheckpoint),
+                Err(e) => {
+                    let e = Error::from_sqlite(e);
+                    drop(tx);
+                    inner.faulted.store(true, Ordering::SeqCst);
+                    reply_all_err(group, e);
+                    return false;
+                }
+            },
+            Command::Append(_) => unreachable!("progress phase has no appends"),
+        }
+    }
+
+    if let Err(e) = tx.commit() {
+        let e = Error::from_sqlite(e);
+        inner.faulted.store(true, Ordering::SeqCst);
+        reply_all_err(group, e);
+        return false;
+    }
+    reply_success(group, preps);
+    true
+}
+
+/// Commit appends with per-request refusal for quota/guard/WAL-bound misses and
+/// group rollback (partition stays live) for a real SQLITE_FULL.
+fn commit_appends(conn: &mut Connection, group: Vec<Command>, inner: &Arc<Inner>) {
     let tx = match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
         Ok(tx) => tx,
         Err(e) => {
@@ -637,82 +1006,47 @@ fn commit_group(conn: &mut Connection, group: Vec<Command>, inner: &Arc<Inner>) 
     let now = now_ns();
     let mut preps: Vec<Prep> = Vec::with_capacity(group.len());
     let mut hard_error: Option<Error> = None;
-    let mut refuse: Option<Error> = None;
+    let mut full: Option<Error> = None;
 
     for cmd in &group {
-        match cmd {
-            Command::Append(req) => {
-                let _ = failpoint::maybe_trigger(&inner.failpoint, Failpoint::BeforeInsert);
-                match insert_batch(&tx, &req.batch, now, inner) {
-                    Ok(appended) => preps.push(Prep::OkAppend(appended)),
-                    Err(e) if matches!(e.kind, ErrorKind::Rejected | ErrorKind::QuotaExceeded) => {
-                        preps.push(Prep::Reject(e));
-                    }
-                    Err(e) if e.kind == ErrorKind::Full => {
-                        refuse = Some(e);
-                        break;
-                    }
-                    Err(e) => {
-                        hard_error = Some(e);
-                        break;
-                    }
-                }
-                let _ = failpoint::maybe_trigger(&inner.failpoint, Failpoint::AfterInsert);
-            }
-            Command::Retire { position, .. } => match tx.execute(RETIRE_SQL, params![position]) {
-                Ok(n) => preps.push(Prep::OkRetire(n as u64)),
-                Err(e) => {
-                    let e = Error::from_sqlite(e);
-                    if e.kind == ErrorKind::Full {
-                        refuse = Some(e);
-                    } else {
-                        hard_error = Some(e);
-                    }
-                    break;
-                }
-            },
-            Command::Hold { position, .. } => {
-                match tx.execute(
-                    "UPDATE batches SET state = 1 WHERE pos <= ?1 AND state != 1",
-                    params![position],
-                ) {
-                    Ok(n) => preps.push(Prep::OkHold(n as u64)),
-                    Err(e) => {
-                        let e = Error::from_sqlite(e);
-                        if e.kind == ErrorKind::Full {
-                            refuse = Some(e);
-                        } else {
-                            hard_error = Some(e);
-                        }
-                        break;
-                    }
-                }
-            }
-            Command::Checkpoint {
-                consumer, position, ..
-            } => match tx.execute(CHECKPOINT_SQL, params![consumer, position, now]) {
-                Ok(_) => preps.push(Prep::OkCheckpoint),
-                Err(e) => {
-                    let e = Error::from_sqlite(e);
-                    if e.kind == ErrorKind::Full {
-                        refuse = Some(e);
-                    } else {
-                        hard_error = Some(e);
-                    }
-                    break;
-                }
-            },
+        let Command::Append(req) = cmd else {
+            unreachable!("append phase has only appends")
+        };
+        let _ = failpoint::maybe_trigger(&inner.failpoint, Failpoint::BeforeInsert);
+        if inner.wal_full.load(Ordering::SeqCst) {
+            // Pinned reader holds the WAL over its bound: refuse only appends
+            // (progress already committed in its own transaction).
+            preps.push(Prep::Reject(Error::new(
+                ErrorKind::Full,
+                "WAL bound reached while a reader pins the log",
+            )));
+            continue;
         }
+        match insert_batch(&tx, &req.batch, now, inner) {
+            Ok(appended) => preps.push(Prep::OkAppend(appended)),
+            Err(e) if matches!(e.kind, ErrorKind::Rejected | ErrorKind::QuotaExceeded) => {
+                preps.push(Prep::Reject(e));
+            }
+            Err(e) if e.kind == ErrorKind::Full => {
+                full = Some(e);
+                break;
+            }
+            Err(e) => {
+                hard_error = Some(e);
+                break;
+            }
+        }
+        let _ = failpoint::maybe_trigger(&inner.failpoint, Failpoint::AfterInsert);
     }
 
-    if let Some(e) = refuse {
-        drop(tx); // rollback; earlier data survives, partition stays live
+    if let Some(e) = hard_error {
+        drop(tx); // rollback appends
+        inner.faulted.store(true, Ordering::SeqCst);
         reply_all_err(group, e);
         return;
     }
-    if let Some(e) = hard_error {
-        drop(tx); // rollback
-        inner.faulted.store(true, Ordering::SeqCst);
+    if let Some(e) = full {
+        drop(tx); // rollback appends; progress already committed, partition live
         reply_all_err(group, e);
         return;
     }
@@ -762,6 +1096,31 @@ fn commit_group(conn: &mut Connection, group: Vec<Command>, inner: &Arc<Inner>) 
     reply_success(group, preps);
 }
 
+/// Delete retired rows and reclaim their bytes from `tenant_usage` in the same
+/// transaction (quota is freed atomically; the tenant sequence is kept).
+fn retire_rows(tx: &Transaction<'_>, position: Position) -> Result<u64> {
+    let mut per_tenant: HashMap<i64, i64> = HashMap::new();
+    let mut count = 0i64;
+    {
+        let mut stmt = tx.prepare(RETIRE_SQL).map_err(Error::from_sqlite)?;
+        let mut rows = stmt.query(params![position]).map_err(Error::from_sqlite)?;
+        while let Some(row) = rows.next().map_err(Error::from_sqlite)? {
+            let tenant: i64 = row.get(0).map_err(Error::from_sqlite)?;
+            let bytes: i64 = row.get(1).map_err(Error::from_sqlite)?;
+            *per_tenant.entry(tenant).or_insert(0) += bytes;
+            count += 1;
+        }
+    }
+    for (tenant, bytes) in per_tenant {
+        tx.execute(
+            "UPDATE tenant_usage SET bytes = MAX(0, bytes - ?1) WHERE tenant = ?2",
+            params![bytes, tenant],
+        )
+        .map_err(Error::from_sqlite)?;
+    }
+    Ok(count as u64)
+}
+
 fn insert_batch(tx: &Transaction<'_>, batch: &Batch, now: i64, inner: &Inner) -> Result<Appended> {
     if !inner.commit_guard.allow(batch.tenant, batch.credential)? {
         return Err(Error::new(
@@ -773,14 +1132,16 @@ fn insert_batch(tx: &Transaction<'_>, batch: &Batch, now: i64, inner: &Inner) ->
         ));
     }
 
+    // Quota and sequence reads propagate SQLite errors (never default to 0 on
+    // a real I/O failure, which would silently skip the quota check).
     if let Some(q) = inner.tenant_byte_quota {
         let used: i64 = tx
             .query_row(
-                "SELECT COALESCE(bytes,0) FROM tenant_usage WHERE tenant = ?1",
+                "SELECT COALESCE((SELECT bytes FROM tenant_usage WHERE tenant = ?1), 0)",
                 params![batch.tenant as i64],
                 |r| r.get(0),
             )
-            .unwrap_or(0);
+            .map_err(Error::from_sqlite)?;
         if used as u64 + batch.payload.len() as u64 > q {
             return Err(Error::new(
                 ErrorKind::QuotaExceeded,
@@ -795,22 +1156,31 @@ fn insert_batch(tx: &Transaction<'_>, batch: &Batch, now: i64, inner: &Inner) ->
 
     if let Some(q) = inner.global_byte_quota {
         let used: i64 = tx
-            .query_row("SELECT COALESCE(SUM(bytes),0) FROM tenant_usage", [], |r| {
-                r.get(0)
-            })
-            .unwrap_or(0);
+            .query_row(
+                "SELECT COALESCE((SELECT SUM(bytes) FROM tenant_usage), 0)",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(Error::from_sqlite)?;
+        // Per-request refusal: one tenant's miss must not refuse the group.
         if used as u64 + batch.payload.len() as u64 > q {
-            return Err(Error::new(ErrorKind::Full, "global byte quota exceeded"));
+            return Err(Error::new(
+                ErrorKind::QuotaExceeded,
+                format!(
+                    "global byte quota exceeded (used={used}, want={})",
+                    batch.payload.len()
+                ),
+            ));
         }
     }
 
     let seq: i64 = tx
         .query_row(
-            "SELECT COALESCE(seq,0) FROM tenant_usage WHERE tenant = ?1",
+            "SELECT COALESCE((SELECT seq FROM tenant_usage WHERE tenant = ?1), 0)",
             params![batch.tenant as i64],
             |r| r.get(0),
         )
-        .unwrap_or(0);
+        .map_err(Error::from_sqlite)?;
     let tenant_seq = seq + 1;
 
     let mut batch_id = [0u8; 16];
@@ -929,6 +1299,14 @@ fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
 
 fn validate_file(path: &Path, options: &OpenOptions) -> Result<()> {
     let md = fs::metadata(path).map_err(|e| Error::io(format!("stat {}: {e}", path.display())))?;
+    // A database reachable through a second name (hard link) would bypass the
+    // exclusive lock; reject it.
+    if md.nlink() > 1 {
+        return Err(Error::new(
+            ErrorKind::InvalidStartup,
+            format!("database has {} hard links, expected 1", md.nlink()),
+        ));
+    }
     let expected = options
         .expected_owner_uid
         .unwrap_or_else(|| unsafe { libc::geteuid() });
@@ -948,6 +1326,27 @@ fn validate_file(path: &Path, options: &OpenOptions) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Resolve a database path to its real (symlink-free) location so the
+/// exclusive lock and ownership checks key on file identity. For a file that
+/// does not exist yet, canonicalize the parent and keep the file name.
+fn resolve_path(path: &Path) -> Result<PathBuf> {
+    match fs::canonicalize(path) {
+        Ok(p) => Ok(p),
+        Err(_) => {
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let canon_parent = fs::canonicalize(parent)
+                .map_err(|e| Error::io(format!("resolve {}: {e}", parent.display())))?;
+            let name = path.file_name().ok_or_else(|| {
+                Error::new(ErrorKind::InvalidStartup, "database path has no file name")
+            })?;
+            Ok(canon_parent.join(name))
+        }
+    }
 }
 
 fn now_ns() -> i64 {

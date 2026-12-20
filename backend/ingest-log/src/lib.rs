@@ -56,6 +56,12 @@
 use std::fmt;
 use std::sync::Arc;
 
+// Failpoints are test-only instrumentation: refuse to compile a release build
+// (where `debug_assertions` is off) with the feature enabled, so failpoints can
+// never reach production.
+#[cfg(all(feature = "failpoints", not(debug_assertions)))]
+compile_error!("the `failpoints` feature is for crash/fault tests only and cannot be enabled in release builds");
+
 pub mod failpoint;
 pub mod sqlite;
 
@@ -181,6 +187,11 @@ pub enum ErrorKind {
     CommitFailed,
     /// Injected/failed post-commit sync; outcome ambiguous, partition faulted.
     SyncFailed,
+    /// Ingestion queue is at its count or byte bound; caller should back off.
+    Overloaded,
+    /// A checkpoint/position argument refers to a position beyond the
+    /// committed watermark (never committed).
+    InvalidPosition,
 }
 
 /// Sanitized error. Never contains raw payload bytes.

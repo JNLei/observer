@@ -7,7 +7,9 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use observer_ingest_log::{test_payload, BatchState, ErrorKind, IngestLog, OpenOptions, SqliteLog};
+use observer_ingest_log::{
+    test_payload, BatchState, CommitGuard, ErrorKind, IngestLog, OpenOptions, Result, SqliteLog,
+};
 
 // ---------------------------------------------------------------------------
 // Group commit.
@@ -237,11 +239,17 @@ fn long_reader_does_not_block_and_wal_is_bounded() {
     let wal_during_reader = log.stats().wal_bytes;
     assert!(wal_during_reader > 0, "WAL size not measured");
 
-    // Once the reader releases, the checkpoint policy truncates the WAL.
+    // Once the reader releases, the post-ACK checkpoint truncates the WAL.
+    // The checkpoint runs asynchronously after the append's reply, so poll
+    // (each append also triggers a checkpoint) until the WAL shrinks.
     reader.execute_batch("ROLLBACK;").unwrap();
     drop(reader);
-    log.append(common::batch(1, test_payload(3, 0))).unwrap(); // triggers checkpoint
-    let wal_after = log.stats().wal_bytes;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut wal_after = log.stats().wal_bytes;
+    while wal_after >= 64 * 1024 && Instant::now() < deadline {
+        log.append(common::batch(1, test_payload(3, 0))).unwrap();
+        wal_after = log.stats().wal_bytes;
+    }
     assert!(
         wal_after < 64 * 1024,
         "WAL not truncated after reader released: {wal_after} bytes"
@@ -263,7 +271,7 @@ fn retire_skips_held_batches() {
     for i in 0..5u64 {
         log.append(common::batch(1, test_payload(5, i))).unwrap();
     }
-    assert_eq!(log.hold(3).unwrap(), 3);
+    assert_eq!(log.hold(1, 1, 3).unwrap(), 3);
     assert_eq!(log.retire(5).unwrap(), 2, "retire must skip held batches");
     let got = log.read(0, usize::MAX).unwrap();
     assert_eq!(got.len(), 3);
@@ -472,6 +480,364 @@ fn rejects_unknown_format_version() {
     let err = SqliteLog::open(&path, &OpenOptions::default()).unwrap_err();
     assert_eq!(err.kind, ErrorKind::InvalidStartup);
     assert!(err.to_string().contains("format_version"), "{err}");
+    common::cleanup(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// Retirement reclaims quota (tenant and global) atomically; the committed
+// watermark survives full retirement.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn retirement_reclaims_quota_and_committed_survives() {
+    let dir = common::temp_dir("reclaim");
+    let path = common::db_path(&dir, "r");
+    let opts = OpenOptions {
+        tenant_byte_quota: Some(1000),
+        global_byte_quota: Some(1000),
+        ..OpenOptions::default()
+    };
+    {
+        let log = SqliteLog::open(&path, &opts).unwrap();
+        for _ in 0..5u64 {
+            log.append(common::batch(1, vec![0x11u8; 200])).unwrap();
+        }
+        // Tenant 1 is at 1000/1000 and the global quota is at 1000/1000.
+        assert_eq!(
+            log.append(common::batch(1, vec![0x11u8; 200]))
+                .unwrap_err()
+                .kind,
+            ErrorKind::QuotaExceeded
+        );
+        assert_eq!(
+            log.append(common::batch(2, vec![0x22u8; 200]))
+                .unwrap_err()
+                .kind,
+            ErrorKind::QuotaExceeded
+        );
+
+        // Retiring all reclaims both quotas in the same transaction, and the
+        // tenant sequence is not lost.
+        assert_eq!(log.retire(5).unwrap(), 5);
+        assert_eq!(log.stats().bytes, 0);
+        let a = log.append(common::batch(1, vec![0x11u8; 200])).unwrap();
+        assert_eq!(a.tenant_seq, 6, "tenant sequence must not reset");
+        let b = log.append(common::batch(2, vec![0x22u8; 200])).unwrap();
+        assert_eq!(b.tenant_seq, 1);
+    }
+    {
+        // The committed watermark is monotonic across full retirement + reopen.
+        let log = SqliteLog::open(&path, &opts).unwrap();
+        assert_eq!(log.stats().committed, 7, "committed must not reset to 0");
+    }
+    common::cleanup(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// A global-quota miss refuses only the offending request, not the whole group.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn global_quota_refuses_only_the_offending_request() {
+    let dir = common::temp_dir("gqiso");
+    let opts = OpenOptions {
+        global_byte_quota: Some(10_000),
+        group_linger: Duration::from_millis(200),
+        ..OpenOptions::default()
+    };
+    let log = Arc::new(common::open_with(&dir, "g", &opts));
+
+    let barrier = Arc::new(Barrier::new(10)); // 9 workers + the main thread
+    let mut handles = Vec::new();
+    for t in 1..=8u64 {
+        let log = log.clone();
+        let barrier = barrier.clone();
+        handles.push(thread::spawn(move || {
+            barrier.wait();
+            log.append(common::batch(t, vec![t as u8; 100]))
+        }));
+    }
+    {
+        let log = log.clone();
+        let barrier = barrier.clone();
+        handles.push(thread::spawn(move || {
+            barrier.wait();
+            log.append(common::batch(9, vec![9u8; 20_000]))
+        }));
+    }
+    barrier.wait();
+    let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+
+    assert_eq!(
+        results.iter().filter(|r| r.is_ok()).count(),
+        8,
+        "8 small tenants fit"
+    );
+    let refused = results
+        .iter()
+        .filter(|r| {
+            r.as_ref()
+                .err()
+                .map(|e| e.kind == ErrorKind::QuotaExceeded)
+                .unwrap_or(false)
+        })
+        .count();
+    assert_eq!(refused, 1, "only the 20 KB request is refused");
+    common::cleanup(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// A pinned reader removes the page-cap bound; the WAL bound refuses appends
+// (Full, not a fault) while still allowing retirement, and recovers.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn wal_bound_refuses_appends_while_reader_pinned() {
+    let dir = common::temp_dir("walbound");
+    let opts = OpenOptions {
+        max_wal_bytes: 256 * 1024,
+        wal_checkpoint_bytes: 0, // checkpoint every commit (policy)
+        ..OpenOptions::default()
+    };
+    let log = common::open_with(&dir, "w", &opts);
+
+    for _ in 0..4u64 {
+        log.append(common::batch(1, vec![0u8; 4096])).unwrap();
+    }
+
+    let reader = log.read_connection().unwrap();
+    reader.execute_batch("BEGIN;").unwrap();
+    let _: i64 = reader
+        .query_row("SELECT COUNT(*) FROM batches", [], |r| r.get(0))
+        .unwrap();
+
+    let mut committed = 4u64;
+    let mut got_full = false;
+    for _ in 0..10_000 {
+        match log.append(common::batch(1, vec![0u8; 4096])) {
+            Ok(_) => committed += 1,
+            Err(e) => {
+                assert_eq!(e.kind, ErrorKind::Full, "WAL bound must yield Full");
+                got_full = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        got_full,
+        "WAL bound must refuse appends while the reader pins the WAL"
+    );
+    assert!(
+        !log.stats().faulted,
+        "WAL bound must not fault the partition"
+    );
+
+    // Retirement still progresses while the WAL is at its bound.
+    let retired = log.retire(committed as i64).unwrap();
+    assert!(retired > 0, "retire must progress at the WAL bound");
+
+    // Once the reader leaves, the next checkpoints truncate the WAL and
+    // appends resume.
+    reader.execute_batch("ROLLBACK;").unwrap();
+    drop(reader);
+    let mut resumed = false;
+    for _ in 0..10 {
+        match log.append(common::batch(1, vec![0u8; 4096])) {
+            Ok(_) => {
+                resumed = true;
+                break;
+            }
+            Err(e) => assert_eq!(e.kind, ErrorKind::Full),
+        }
+    }
+    assert!(resumed, "appends must resume after the reader leaves");
+    common::cleanup(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// Bounded memory: oversized batch and queue overload are refused without
+// faulting the partition.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn oversized_batch_is_refused_without_faulting() {
+    let dir = common::temp_dir("oversize");
+    let opts = OpenOptions {
+        max_batch_bytes: 1024,
+        ..OpenOptions::default()
+    };
+    let log = common::open_with(&dir, "o", &opts);
+    let err = log.append(common::batch(1, vec![0u8; 1025])).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Full);
+    assert!(
+        !log.stats().faulted,
+        "oversized batch must not fault the partition"
+    );
+    // Other tenants are unaffected.
+    let a = log.append(common::batch(2, vec![0u8; 10])).unwrap();
+    assert!(a.position > 0);
+    common::cleanup(&dir);
+}
+
+struct OnceSlowGuard(std::sync::atomic::AtomicBool);
+impl CommitGuard for OnceSlowGuard {
+    fn allow(&self, _tenant: u64, _credential: u64) -> Result<bool> {
+        if !self.0.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        Ok(true)
+    }
+}
+
+#[test]
+fn queue_overload_returns_error() {
+    let dir = common::temp_dir("queue");
+    let opts = OpenOptions {
+        queue_max_requests: 1,
+        commit_guard: Arc::new(OnceSlowGuard(std::sync::atomic::AtomicBool::new(false))),
+        ..OpenOptions::default()
+    };
+    let log = Arc::new(common::open_with(&dir, "q", &opts));
+
+    // The first group blocks the writer in the guard for 300 ms while 16
+    // writers flood the bounded queue (capacity 1).
+    let barrier = Arc::new(Barrier::new(16));
+    let handles: Vec<_> = (0..16u64)
+        .map(|i| {
+            let log = log.clone();
+            let barrier = barrier.clone();
+            thread::spawn(move || {
+                barrier.wait();
+                log.append(common::batch(1, vec![i as u8; 8]))
+            })
+        })
+        .collect();
+    let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+
+    let overloaded = results
+        .iter()
+        .filter(|r| {
+            r.as_ref()
+                .err()
+                .map(|e| e.kind == ErrorKind::Overloaded)
+                .unwrap_or(false)
+        })
+        .count();
+    let ok = results.iter().filter(|r| r.is_ok()).count();
+    assert!(overloaded >= 1, "bounded queue must yield Overloaded");
+    assert!(ok >= 1, "some appends must still commit");
+    assert!(
+        !log.stats().faulted,
+        "overload must not fault the partition"
+    );
+    common::cleanup(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// Integrity: a flipped payload byte is rejected on reopen (and never served).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn corrupted_payload_is_rejected_on_open() {
+    let dir = common::temp_dir("corrupt");
+    let path = common::db_path(&dir, "c");
+    {
+        let log = SqliteLog::open(&path, &OpenOptions::default()).unwrap();
+        log.append(common::batch(1, vec![0x5Au8; 3000])).unwrap();
+        // Force a full checkpoint so the payload is in the main database file.
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let _: (i64, i64, i64) = conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        drop(conn);
+    }
+    let mut bytes = std::fs::read(&path).unwrap();
+    let pos = bytes
+        .windows(64)
+        .position(|w| w.iter().all(|&b| b == 0x5A))
+        .expect("payload present in the database file");
+    bytes[pos + 10] ^= 0xFF;
+    std::fs::write(&path, &bytes).unwrap();
+
+    let err = SqliteLog::open(&path, &OpenOptions::default()).unwrap_err();
+    assert_eq!(
+        err.kind,
+        ErrorKind::Corrupt,
+        "reopen must refuse corrupt bytes"
+    );
+    common::cleanup(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// Exclusive ownership: symlink and hard-link openers are rejected.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn symlink_opener_is_rejected() {
+    let dir = common::temp_dir("symlink");
+    let path = common::db_path(&dir, "a");
+    let log = SqliteLog::open(&path, &OpenOptions::default()).unwrap();
+    let link = dir.join("link.db");
+    std::os::unix::fs::symlink(&path, &link).unwrap();
+    let err = SqliteLog::open(&link, &OpenOptions::default()).unwrap_err();
+    assert_eq!(
+        err.kind,
+        ErrorKind::AlreadyOpen,
+        "symlink opener must share the real lock"
+    );
+    drop(log);
+    common::cleanup(&dir);
+}
+
+#[test]
+fn hardlink_is_rejected() {
+    let dir = common::temp_dir("hardlink");
+    let path = common::db_path(&dir, "a");
+    let log = SqliteLog::open(&path, &OpenOptions::default()).unwrap();
+    let link = dir.join("b.db");
+    std::fs::hard_link(&path, &link).unwrap();
+    drop(log);
+    let err = SqliteLog::open(&path, &OpenOptions::default()).unwrap_err();
+    assert_eq!(
+        err.kind,
+        ErrorKind::InvalidStartup,
+        "hard-linked database must be refused"
+    );
+    common::cleanup(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// Interrupted initialization (zero-length file) is treated as new.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn zero_length_file_is_treated_as_new() {
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = common::temp_dir("zerolen");
+    let path = common::db_path(&dir, "z");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .unwrap();
+    let log = SqliteLog::open(&path, &OpenOptions::default()).unwrap();
+    let a = log.append(common::batch(1, vec![1u8; 16])).unwrap();
+    assert_eq!(a.position, 1);
+    common::cleanup(&dir);
+}
+
+#[test]
+fn checkpoint_beyond_committed_is_rejected() {
+    let dir = common::temp_dir("ckptfuture");
+    let log = common::open(&dir, "c");
+    log.append(common::batch(1, vec![1u8; 8])).unwrap();
+    log.append(common::batch(1, vec![2u8; 8])).unwrap();
+    let err = log.checkpoint("c", 1_000_000).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::InvalidPosition);
+    log.checkpoint("c", 2).unwrap();
     common::cleanup(&dir);
 }
 
