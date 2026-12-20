@@ -36,7 +36,9 @@ pub enum Failpoint {
     /// Pause after COMMIT, before replying (kill window: durable,
     /// unacknowledged).
     AfterCommit,
-    /// Pause just before the post-commit WAL checkpoint runs (kill window).
+    /// Pause between the checkpoint's database sync (FULL) and its WAL reset
+    /// (TRUNCATE), interrupting an in-progress checkpoint on the WAL-reset
+    /// recovery path (kill window).
     DuringCheckpoint,
     /// Inject a commit failure: the writer withholds success, rolls back and
     /// faults the partition.

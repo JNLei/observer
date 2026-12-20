@@ -170,10 +170,15 @@ pub enum ErrorKind {
     Corrupt,
     /// Partition is faulted after a commit/sync failure; reopen required.
     Faulted,
-    /// Tenant byte quota exceeded (per-batch refusal).
+    /// Tenant byte quota exceeded (per-request refusal, retryable — 429).
     QuotaExceeded,
-    /// Global byte quota or disk/page cap exhausted (group refusal).
+    /// Global byte quota, disk/page capacity or WAL bound exhausted
+    /// (capacity refusal, retryable — 503). Per-request where the limit is a
+    /// quota or the WAL bound; group-wide only for a real SQLITE_FULL, which
+    /// rolls back the whole append transaction.
     Full,
+    /// Batch is larger than `max_batch_bytes` (non-retryable — 413).
+    TooLarge,
     /// Batch barred by the pre-commit guard (revocation seam).
     Rejected,
     /// A second opener is blocked by the exclusive process lock.

@@ -99,14 +99,21 @@ pub struct OpenOptions {
     pub expected_owner_uid: Option<u32>,
     /// Reject a database whose file mode exposes group/other bits.
     pub require_private_mode: bool,
-    /// Hard bound on the WAL file size while a reader pins it (default
-    /// 64 MiB). When exceeded, new appends are refused with [`ErrorKind::Full`]
-    /// but retirement and checkpoints still progress; once the reader leaves
-    /// and the WAL is checkpointed, appends resume. Must be at least
-    /// `wal_checkpoint_bytes` for self-healing.
+    /// Hard bound on the WAL file size (default 64 MiB). Appends are refused
+    /// with [`ErrorKind::Full`] once the WAL exceeds this and a reader pins it;
+    /// the worst-case overshoot is one group commit. Must be at least
+    /// `wal_checkpoint_bytes` (rejected at open otherwise) so the checkpoint
+    /// policy still runs once this bound is reached.
     pub max_wal_bytes: u64,
+    /// Extra WAL headroom above `max_wal_bytes` reserved for maintenance
+    /// (retirement/checkpoint) commits (default 4 MiB). Progress is refused
+    /// with [`ErrorKind::Full`] only once the WAL exceeds
+    /// `max_wal_bytes + maintenance_headroom`, so consumers can keep making
+    /// progress (and free space) even after appends stop — but growth is still
+    /// bounded.
+    pub maintenance_headroom: u64,
     /// Maximum payload bytes for a single batch (default 64 MiB). A larger
-    /// batch is refused before enqueue without faulting the partition.
+    /// batch is refused before enqueue with [`ErrorKind::TooLarge`].
     pub max_batch_bytes: usize,
     /// Maximum number of requests queued to the writer (default 4096).
     /// Exceeding it returns [`ErrorKind::Overloaded`].
@@ -135,6 +142,7 @@ impl Default for OpenOptions {
             expected_owner_uid: None,
             require_private_mode: true,
             max_wal_bytes: 64 * 1024 * 1024,
+            maintenance_headroom: 4 * 1024 * 1024,
             max_batch_bytes: 64 * 1024 * 1024,
             queue_max_requests: 4096,
             queue_max_bytes: 256 * 1024 * 1024,
@@ -192,9 +200,6 @@ struct Inner {
     committed: AtomicU64,
     syncs: AtomicU64,
     faulted: AtomicBool,
-    /// True while the WAL exceeds `max_wal_bytes` and a pinned reader prevents
-    /// truncation; appends are refused (but progress still runs) until cleared.
-    wal_full: AtomicBool,
     /// Queued payload bytes currently in the command channel (soft bound).
     queued_bytes: AtomicU64,
     barrier: RwLock<()>,
@@ -203,6 +208,7 @@ struct Inner {
     group_linger: Duration,
     wal_checkpoint_bytes: u64,
     max_wal_bytes: u64,
+    maintenance_headroom: u64,
     max_batch_bytes: usize,
     queue_max_bytes: usize,
     max_pages: Option<u32>,
@@ -247,6 +253,21 @@ impl SqliteLog {
         // Resolve symlinks so the lock and ownership checks key on the real
         // file identity, not the path the caller supplied.
         let path = resolve_path(path)?;
+
+        // The hard WAL bound must be at least the soft checkpoint threshold,
+        // otherwise the checkpoint policy would never run before appends are
+        // refused and the log could stall full even without a reader.
+        if options.wal_checkpoint_bytes > 0 && options.max_wal_bytes < options.wal_checkpoint_bytes
+        {
+            return Err(Error::new(
+                ErrorKind::InvalidStartup,
+                format!(
+                    "max_wal_bytes {} must be >= wal_checkpoint_bytes {}",
+                    options.max_wal_bytes, options.wal_checkpoint_bytes
+                ),
+            ));
+        }
+
         let lock_path = sidecar_path(&path, ".lock");
         let lock_file = FsOpenOptions::new()
             .create(true)
@@ -404,16 +425,22 @@ impl SqliteLog {
             verify_integrity(&conn)?;
         }
 
-        // Committed watermark is the highest position ever allocated
-        // (AUTOINCREMENT sequence), so it stays monotonic across full
-        // retirement. Propagate read errors instead of defaulting to 0.
-        let max_pos: i64 = conn
+        // Committed watermark is the highest position ever allocated: the
+        // AUTOINCREMENT sequence, cross-checked against the highest retained
+        // row so a reset `sqlite_sequence` (or direct tampering) can never
+        // report a watermark below the data that is actually present. It stays
+        // monotonic across full retirement. Propagate read errors.
+        let seq: i64 = conn
             .query_row(
                 "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'batches'), 0)",
                 [],
                 |r| r.get(0),
             )
             .map_err(Error::from_sqlite)?;
+        let max_row: i64 = conn
+            .query_row("SELECT COALESCE(MAX(pos),0) FROM batches", [], |r| r.get(0))
+            .map_err(Error::from_sqlite)?;
+        let max_pos = seq.max(max_row);
 
         let (sender, receiver) = mpsc::sync_channel(options.queue_max_requests.max(1));
         let inner = Arc::new(Inner {
@@ -422,7 +449,6 @@ impl SqliteLog {
             committed: AtomicU64::new(max_pos as u64),
             syncs: AtomicU64::new(0),
             faulted: AtomicBool::new(false),
-            wal_full: AtomicBool::new(false),
             queued_bytes: AtomicU64::new(0),
             barrier: RwLock::new(()),
             group_max_requests: options.group_max_requests.max(1),
@@ -430,6 +456,7 @@ impl SqliteLog {
             group_linger: options.group_linger,
             wal_checkpoint_bytes: options.wal_checkpoint_bytes,
             max_wal_bytes: options.max_wal_bytes,
+            maintenance_headroom: options.maintenance_headroom,
             max_batch_bytes: options.max_batch_bytes.max(1),
             queue_max_bytes: options.queue_max_bytes,
             max_pages: options.max_pages,
@@ -459,30 +486,39 @@ impl SqliteLog {
             .ok_or_else(|| Error::new(ErrorKind::Closed, "writer closed"))?;
         let bytes = cmd.payload_bytes();
         // Per-batch size bound: refuse before enqueue, never faulting the
-        // partition (excess input must not take the writer down).
+        // partition (excess input must not take the writer down). Too-large is
+        // non-retryable, distinct from a transient capacity Full.
         if bytes > self.inner.max_batch_bytes {
             return Err(Error::new(
-                ErrorKind::Full,
+                ErrorKind::TooLarge,
                 format!(
                     "batch of {bytes} bytes exceeds max_batch_bytes {}",
                     self.inner.max_batch_bytes
                 ),
             ));
         }
-        // Queued-byte bound (soft): refuse before enqueue. Account the bytes
-        // *before* the channel send so the writer's dequeue decrement can never
-        // underflow the counter; roll back if the send is refused.
+        // Queued-byte bound: reserve atomically (compare-and-swap) so racing
+        // senders can never oversubscribe the bound. Account the bytes *before*
+        // the channel send so the writer's dequeue decrement never underflows;
+        // roll the reservation back if the send is refused.
         if bytes > 0 {
-            let queued = self.inner.queued_bytes.load(Ordering::SeqCst) as usize;
-            if queued.saturating_add(bytes) > self.inner.queue_max_bytes {
+            let limit = self.inner.queue_max_bytes as u64;
+            let reserved =
+                self.inner
+                    .queued_bytes
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+                        if cur + (bytes as u64) > limit {
+                            None
+                        } else {
+                            Some(cur + (bytes as u64))
+                        }
+                    });
+            if reserved.is_err() {
                 return Err(Error::new(
                     ErrorKind::Overloaded,
                     "ingestion queue byte bound exceeded",
                 ));
             }
-            self.inner
-                .queued_bytes
-                .fetch_add(bytes as u64, Ordering::SeqCst);
         }
         match sender.try_send(cmd) {
             Ok(()) => Ok(()),
@@ -747,8 +783,9 @@ fn stored_batch_from_row(row: &rusqlite::Row<'_>) -> Result<StoredBatch> {
     })
 }
 
-/// Scan every retained row and validate its digest and field lengths.
-/// Refuses to open a corrupted database instead of serving bad bytes later.
+/// Scan every retained row and validate its digest, field lengths and metadata
+/// (per-tenant gap-free sequence and `tenant_usage` consistency). Refuses to
+/// open a corrupted database instead of serving bad bytes later.
 fn verify_integrity(conn: &Connection) -> Result<()> {
     let mut stmt = conn
         .prepare(
@@ -757,8 +794,69 @@ fn verify_integrity(conn: &Connection) -> Result<()> {
         )
         .map_err(Error::from_sqlite)?;
     let mut rows = stmt.query([]).map_err(Error::from_sqlite)?;
+    // tenant -> (count, min_seq, max_seq, retained_bytes)
+    let mut per_tenant: HashMap<i64, (i64, i64, i64, i64)> = HashMap::new();
     while let Some(row) = rows.next().map_err(Error::from_sqlite)? {
-        stored_batch_from_row(row)?;
+        let b = stored_batch_from_row(row)?;
+        let e = per_tenant
+            .entry(b.tenant as i64)
+            .or_insert((0, i64::MAX, 0, 0));
+        e.0 += 1;
+        e.1 = e.1.min(b.tenant_seq);
+        e.2 = e.2.max(b.tenant_seq);
+        e.3 += b.payload.len() as i64;
+    }
+    drop(rows);
+    drop(stmt);
+
+    for (tenant, (count, min_seq, max_seq, retained_bytes)) in &per_tenant {
+        // Retained sequence must be a consecutive suffix (no gaps), which also
+        // catches a tampered tenant attribution.
+        if *max_seq - *min_seq + 1 != *count {
+            return Err(Error::new(
+                ErrorKind::Corrupt,
+                format!(
+                    "tenant {tenant} tenant_seq not consecutive: min {min_seq}, max {max_seq}, count {count}"
+                ),
+            ));
+        }
+        let (bytes, seq): (i64, i64) = conn
+            .query_row(
+                "SELECT COALESCE((SELECT bytes FROM tenant_usage WHERE tenant = ?1), 0), \
+                        COALESCE((SELECT seq FROM tenant_usage WHERE tenant = ?1), 0)",
+                params![tenant],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(Error::from_sqlite)?;
+        if bytes != *retained_bytes {
+            return Err(Error::new(
+                ErrorKind::Corrupt,
+                format!("tenant {tenant} usage bytes {bytes} != retained {retained_bytes}"),
+            ));
+        }
+        if seq != *max_seq {
+            return Err(Error::new(
+                ErrorKind::Corrupt,
+                format!("tenant {tenant} usage seq {seq} != max tenant_seq {max_seq}"),
+            ));
+        }
+    }
+
+    // A tenant present in tenant_usage with no retained rows must have
+    // reclaimed all its bytes (its sequence is preserved).
+    let mut stmt = conn
+        .prepare("SELECT tenant, bytes FROM tenant_usage")
+        .map_err(Error::from_sqlite)?;
+    let mut rows = stmt.query([]).map_err(Error::from_sqlite)?;
+    while let Some(row) = rows.next().map_err(Error::from_sqlite)? {
+        let tenant: i64 = row.get(0).map_err(Error::from_sqlite)?;
+        let bytes: i64 = row.get(1).map_err(Error::from_sqlite)?;
+        if !per_tenant.contains_key(&tenant) && bytes != 0 {
+            return Err(Error::new(
+                ErrorKind::Corrupt,
+                format!("tenant {tenant} has no rows but {bytes} bytes retained"),
+            ));
+        }
     }
     Ok(())
 }
@@ -847,12 +945,9 @@ fn checkpoint_wal(conn: &Connection, inner: &Inner) {
     if inner.faulted.load(Ordering::SeqCst) {
         return;
     }
-    let should_checkpoint = inner.wal_full.load(Ordering::SeqCst)
-        || inner.max_pages.is_some()
+    let should_checkpoint = inner.max_pages.is_some()
         || inner.wal_checkpoint_bytes == 0
-        || fs::metadata(sidecar_path(&inner.path, "-wal"))
-            .map(|m| m.len() > inner.wal_checkpoint_bytes)
-            .unwrap_or(false);
+        || wal_size(inner) > inner.wal_checkpoint_bytes;
     if !should_checkpoint {
         return;
     }
@@ -870,23 +965,22 @@ fn checkpoint_wal(conn: &Connection, inner: &Inner) {
     // Stage 2: pause failpoint between the database sync and the WAL reset.
     let _ = failpoint::maybe_trigger(&inner.failpoint, Failpoint::DuringCheckpoint);
 
-    // Stage 3: reset/truncate the WAL. Busy is normal (reader pins the WAL);
-    // any other error latches the partition without retrying.
+    // Stage 3: reset/truncate the WAL. Busy (a pinned reader) is normal; any
+    // other error latches the partition without retrying. The WAL bound is
+    // enforced pre-commit in `commit_appends`/`commit_progress`, not here.
     match conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], wal_ckpt_row) {
-        Ok((busy, _, _)) => {
-            if busy != 0 {
-                let over = fs::metadata(sidecar_path(&inner.path, "-wal"))
-                    .map(|m| m.len() > inner.max_wal_bytes)
-                    .unwrap_or(false);
-                inner.wal_full.store(over, Ordering::SeqCst);
-            } else {
-                inner.wal_full.store(false, Ordering::SeqCst);
-            }
-        }
+        Ok(_) => {}
         Err(_) => {
             inner.faulted.store(true, Ordering::SeqCst);
         }
     }
+}
+
+/// Current WAL file size (0 when absent).
+fn wal_size(inner: &Inner) -> u64 {
+    fs::metadata(sidecar_path(&inner.path, "-wal"))
+        .map(|m| m.len())
+        .unwrap_or(0)
 }
 
 fn commit_group(conn: &mut Connection, group: Vec<Command>, inner: &Arc<Inner>) {
@@ -923,76 +1017,118 @@ fn commit_group(conn: &mut Connection, group: Vec<Command>, inner: &Arc<Inner>) 
 
 /// Commit retirement, holds and checkpoints. Returns false only when a hard
 /// error faulted the partition (the group has already been replied to).
+///
+/// Each command commits in its own transaction: SQLite rolls back the *whole*
+/// transaction on SQLITE_FULL (savepoints included), so per-command
+/// transactions are what let a grouped retirement still free space when a
+/// grouped checkpoint hits the page cap. A pre-commit `Full` here is a capacity
+/// refusal (roll back, reply `Full`, stay live), never a partition fault.
 fn commit_progress(conn: &mut Connection, group: Vec<Command>, inner: &Arc<Inner>) -> bool {
-    let tx = match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
-        Ok(tx) => tx,
-        Err(e) => {
-            let e = Error::from_sqlite(e);
-            inner.faulted.store(true, Ordering::SeqCst);
-            reply_all_err(group, e);
-            return false;
-        }
-    };
+    // Maintenance WAL bound: refuse progress (Full) once the WAL exceeds
+    // max_wal_bytes + maintenance_headroom, without faulting, so repeated
+    // checkpoints/retirement under a pinned reader stay bounded.
+    if wal_size(inner)
+        > inner
+            .max_wal_bytes
+            .saturating_add(inner.maintenance_headroom)
+    {
+        reply_all_err(
+            group,
+            Error::new(
+                ErrorKind::Full,
+                "WAL maintenance bound reached while a reader pins the log",
+            ),
+        );
+        return true; // partition stays live
+    }
+
     let now = now_ns();
     let mut preps: Vec<Prep> = Vec::with_capacity(group.len());
     for cmd in &group {
-        match cmd {
-            Command::Retire { position, .. } => match retire_rows(&tx, *position) {
-                Ok(n) => preps.push(Prep::OkRetire(n)),
-                Err(e) => {
-                    drop(tx);
-                    inner.faulted.store(true, Ordering::SeqCst);
-                    reply_all_err(group, e);
-                    return false;
-                }
-            },
+        let tx = match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
+            Ok(tx) => tx,
+            Err(e) => {
+                let e = Error::from_sqlite(e);
+                inner.faulted.store(true, Ordering::SeqCst);
+                reply_all_err(group, e);
+                return false;
+            }
+        };
+        let step: Result<Prep> = match cmd {
+            Command::Retire { position, .. } => retire_rows(&tx, *position).map(Prep::OkRetire),
             Command::Hold {
                 tenant,
                 credential,
                 position,
                 ..
-            } => match tx.execute(
-                HOLD_SQL,
-                params![position, *tenant as i64, *credential as i64],
-            ) {
-                Ok(n) => preps.push(Prep::OkHold(n as u64)),
-                Err(e) => {
-                    let e = Error::from_sqlite(e);
-                    drop(tx);
-                    inner.faulted.store(true, Ordering::SeqCst);
-                    reply_all_err(group, e);
-                    return false;
-                }
-            },
+            } => tx
+                .execute(
+                    HOLD_SQL,
+                    params![position, *tenant as i64, *credential as i64],
+                )
+                .map(|n| Prep::OkHold(n as u64))
+                .map_err(Error::from_sqlite),
             Command::Checkpoint {
                 consumer, position, ..
-            } => match tx.execute(CHECKPOINT_SQL, params![consumer, position, now]) {
-                Ok(_) => preps.push(Prep::OkCheckpoint),
+            } => tx
+                .execute(CHECKPOINT_SQL, params![consumer, position, now])
+                .map(|_| Prep::OkCheckpoint)
+                .map_err(Error::from_sqlite),
+            Command::Append(_) => unreachable!("progress phase has no appends"),
+        };
+        match step {
+            Ok(prep) => match tx.commit() {
+                Ok(()) => {
+                    inner.syncs.fetch_add(1, Ordering::SeqCst);
+                    preps.push(prep);
+                }
                 Err(e) => {
                     let e = Error::from_sqlite(e);
-                    drop(tx);
-                    inner.faulted.store(true, Ordering::SeqCst);
-                    reply_all_err(group, e);
-                    return false;
+                    if e.kind == ErrorKind::Full {
+                        // Capacity refusal at COMMIT: rolled back, stay live.
+                        preps.push(Prep::Reject(e));
+                    } else {
+                        inner.faulted.store(true, Ordering::SeqCst);
+                        reply_all_err(group, e);
+                        return false;
+                    }
                 }
             },
-            Command::Append(_) => unreachable!("progress phase has no appends"),
+            Err(e) if e.kind == ErrorKind::Full => {
+                // SQLITE_FULL already rolled back the transaction; stay live.
+                drop(tx);
+                preps.push(Prep::Reject(e));
+            }
+            Err(e) => {
+                drop(tx);
+                inner.faulted.store(true, Ordering::SeqCst);
+                reply_all_err(group, e);
+                return false;
+            }
         }
-    }
-
-    if let Err(e) = tx.commit() {
-        let e = Error::from_sqlite(e);
-        inner.faulted.store(true, Ordering::SeqCst);
-        reply_all_err(group, e);
-        return false;
     }
     reply_success(group, preps);
     true
 }
 
-/// Commit appends with per-request refusal for quota/guard/WAL-bound misses and
-/// group rollback (partition stays live) for a real SQLITE_FULL.
+/// Commit appends with per-request refusal for guard/tenant-quota/global-quota
+/// misses and the WAL bound, and a whole-group rollback (partition stays live)
+/// for a real SQLITE_FULL.
 fn commit_appends(conn: &mut Connection, group: Vec<Command>, inner: &Arc<Inner>) {
+    // Append WAL bound: refuse appends (Full) before the transaction once the
+    // WAL exceeds its bound (a pinned reader prevents truncation). Progress was
+    // already committed in its own transaction.
+    if wal_size(inner) > inner.max_wal_bytes {
+        reply_all_err(
+            group,
+            Error::new(
+                ErrorKind::Full,
+                "WAL bound reached while a reader pins the log",
+            ),
+        );
+        return;
+    }
+
     let tx = match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
         Ok(tx) => tx,
         Err(e) => {
@@ -1013,21 +1149,16 @@ fn commit_appends(conn: &mut Connection, group: Vec<Command>, inner: &Arc<Inner>
             unreachable!("append phase has only appends")
         };
         let _ = failpoint::maybe_trigger(&inner.failpoint, Failpoint::BeforeInsert);
-        if inner.wal_full.load(Ordering::SeqCst) {
-            // Pinned reader holds the WAL over its bound: refuse only appends
-            // (progress already committed in its own transaction).
-            preps.push(Prep::Reject(Error::new(
-                ErrorKind::Full,
-                "WAL bound reached while a reader pins the log",
-            )));
+        // Per-request refusal for guard/tenant-quota/global-quota: reject just
+        // this request, never the group.
+        if let Err(e) = quota_check(&tx, &req.batch, inner) {
+            preps.push(Prep::Reject(e));
             continue;
         }
-        match insert_batch(&tx, &req.batch, now, inner) {
+        match insert_row(&tx, &req.batch, now) {
             Ok(appended) => preps.push(Prep::OkAppend(appended)),
-            Err(e) if matches!(e.kind, ErrorKind::Rejected | ErrorKind::QuotaExceeded) => {
-                preps.push(Prep::Reject(e));
-            }
             Err(e) if e.kind == ErrorKind::Full => {
+                // Real SQLITE_FULL: SQLite rolls back the whole transaction.
                 full = Some(e);
                 break;
             }
@@ -1040,13 +1171,16 @@ fn commit_appends(conn: &mut Connection, group: Vec<Command>, inner: &Arc<Inner>
     }
 
     if let Some(e) = hard_error {
-        drop(tx); // rollback appends
+        drop(tx); // roll back best-effort; the partition is faulted regardless
         inner.faulted.store(true, Ordering::SeqCst);
         reply_all_err(group, e);
         return;
     }
     if let Some(e) = full {
-        drop(tx); // rollback appends; progress already committed, partition live
+        // SQLITE_FULL already rolled back the whole transaction (SQLite frees
+        // the page cache on DiskFull, so COMMIT was never reached and nothing
+        // is acknowledged). Reply Full to every waiter and stay live.
+        drop(tx);
         reply_all_err(group, e);
         return;
     }
@@ -1072,7 +1206,8 @@ fn commit_appends(conn: &mut Connection, group: Vec<Command>, inner: &Arc<Inner>
     }
 
     // COMMIT succeeded: the data is durable. Advance the synced watermark and
-    // the commit counter before anything that withholds the ACK.
+    // count the sync only if at least one batch actually committed (an
+    // all-refused group performs no data sync).
     let mut max_pos = 0i64;
     for p in &preps {
         if let Prep::OkAppend(a) = p {
@@ -1081,8 +1216,8 @@ fn commit_appends(conn: &mut Connection, group: Vec<Command>, inner: &Arc<Inner>
     }
     if max_pos > 0 {
         inner.committed.store(max_pos as u64, Ordering::SeqCst);
+        inner.syncs.fetch_add(1, Ordering::SeqCst);
     }
-    inner.syncs.fetch_add(1, Ordering::SeqCst);
 
     // Post-commit sync failure: the batch is durable but the success is
     // withheld and the partition faults (ambiguous commit).
@@ -1121,7 +1256,9 @@ fn retire_rows(tx: &Transaction<'_>, position: Position) -> Result<u64> {
     Ok(count as u64)
 }
 
-fn insert_batch(tx: &Transaction<'_>, batch: &Batch, now: i64, inner: &Inner) -> Result<Appended> {
+/// Per-request admission checks (guard, tenant quota, global quota). Errors are
+/// per-request refusals, never a group or partition refusal.
+fn quota_check(tx: &Transaction<'_>, batch: &Batch, inner: &Inner) -> Result<()> {
     if !inner.commit_guard.allow(batch.tenant, batch.credential)? {
         return Err(Error::new(
             ErrorKind::Rejected,
@@ -1132,8 +1269,8 @@ fn insert_batch(tx: &Transaction<'_>, batch: &Batch, now: i64, inner: &Inner) ->
         ));
     }
 
-    // Quota and sequence reads propagate SQLite errors (never default to 0 on
-    // a real I/O failure, which would silently skip the quota check).
+    // Quota reads propagate SQLite errors (never default to 0 on a real I/O
+    // failure, which would silently skip the quota check).
     if let Some(q) = inner.tenant_byte_quota {
         let used: i64 = tx
             .query_row(
@@ -1162,10 +1299,11 @@ fn insert_batch(tx: &Transaction<'_>, batch: &Batch, now: i64, inner: &Inner) ->
                 |r| r.get(0),
             )
             .map_err(Error::from_sqlite)?;
-        // Per-request refusal: one tenant's miss must not refuse the group.
+        // Global capacity (503): per-request refusal, distinct from tenant
+        // quota (429) and from a non-retryable too-large (413).
         if used as u64 + batch.payload.len() as u64 > q {
             return Err(Error::new(
-                ErrorKind::QuotaExceeded,
+                ErrorKind::Full,
                 format!(
                     "global byte quota exceeded (used={used}, want={})",
                     batch.payload.len()
@@ -1174,6 +1312,12 @@ fn insert_batch(tx: &Transaction<'_>, batch: &Batch, now: i64, inner: &Inner) ->
         }
     }
 
+    Ok(())
+}
+
+/// Insert one batch row and update `tenant_usage`. SQLite errors here are a
+/// real capacity (SQLITE_FULL) or I/O failure, not an admission refusal.
+fn insert_row(tx: &Transaction<'_>, batch: &Batch, now: i64) -> Result<Appended> {
     let seq: i64 = tx
         .query_row(
             "SELECT COALESCE((SELECT seq FROM tenant_usage WHERE tenant = ?1), 0)",
@@ -1232,11 +1376,20 @@ fn reply_success(group: Vec<Command>, preps: Vec<Prep>) {
             (Command::Retire { reply, .. }, Prep::OkRetire(n)) => {
                 let _ = reply.send(Ok(n));
             }
+            (Command::Retire { reply, .. }, Prep::Reject(e)) => {
+                let _ = reply.send(Err(e));
+            }
             (Command::Hold { reply, .. }, Prep::OkHold(n)) => {
                 let _ = reply.send(Ok(n));
             }
+            (Command::Hold { reply, .. }, Prep::Reject(e)) => {
+                let _ = reply.send(Err(e));
+            }
             (Command::Checkpoint { reply, .. }, Prep::OkCheckpoint) => {
                 let _ = reply.send(Ok(()));
+            }
+            (Command::Checkpoint { reply, .. }, Prep::Reject(e)) => {
+                let _ = reply.send(Err(e));
             }
             _ => {
                 // Mismatch: writer invariant broken; drop the reply so the

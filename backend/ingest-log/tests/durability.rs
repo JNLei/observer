@@ -509,11 +509,12 @@ fn retirement_reclaims_quota_and_committed_survives() {
                 .kind,
             ErrorKind::QuotaExceeded
         );
+        // Tenant 2 fits its tenant quota but misses the global quota (503).
         assert_eq!(
             log.append(common::batch(2, vec![0x22u8; 200]))
                 .unwrap_err()
                 .kind,
-            ErrorKind::QuotaExceeded
+            ErrorKind::Full
         );
 
         // Retiring all reclaims both quotas in the same transaction, and the
@@ -578,7 +579,7 @@ fn global_quota_refuses_only_the_offending_request() {
         .filter(|r| {
             r.as_ref()
                 .err()
-                .map(|e| e.kind == ErrorKind::QuotaExceeded)
+                .map(|e| e.kind == ErrorKind::Full)
                 .unwrap_or(false)
         })
         .count();
@@ -668,7 +669,7 @@ fn oversized_batch_is_refused_without_faulting() {
     };
     let log = common::open_with(&dir, "o", &opts);
     let err = log.append(common::batch(1, vec![0u8; 1025])).unwrap_err();
-    assert_eq!(err.kind, ErrorKind::Full);
+    assert_eq!(err.kind, ErrorKind::TooLarge);
     assert!(
         !log.stats().faulted,
         "oversized batch must not fault the partition"
@@ -838,6 +839,361 @@ fn checkpoint_beyond_committed_is_rejected() {
     let err = log.checkpoint("c", 1_000_000).unwrap_err();
     assert_eq!(err.kind, ErrorKind::InvalidPosition);
     log.checkpoint("c", 2).unwrap();
+    common::cleanup(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// Maintenance (progress) commits are WAL-bounded under a pinned reader.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn progress_updates_are_wal_bounded() {
+    let dir = common::temp_dir("walprogress");
+    let opts = OpenOptions {
+        max_wal_bytes: 256 * 1024,
+        maintenance_headroom: 64 * 1024,
+        wal_checkpoint_bytes: 0, // checkpoint every commit
+        ..OpenOptions::default()
+    };
+    let log = common::open_with(&dir, "w", &opts);
+    for _ in 0..4u64 {
+        log.append(common::batch(1, vec![0u8; 4096])).unwrap();
+    }
+
+    let reader = log.read_connection().unwrap();
+    reader.execute_batch("BEGIN;").unwrap();
+    let _: i64 = reader
+        .query_row("SELECT COUNT(*) FROM batches", [], |r| r.get(0))
+        .unwrap();
+
+    // Appends stop at the append bound.
+    let mut append_full = false;
+    for _ in 0..10_000 {
+        match log.append(common::batch(1, vec![0u8; 4096])) {
+            Ok(_) => {}
+            Err(e) => {
+                assert_eq!(e.kind, ErrorKind::Full);
+                append_full = true;
+                break;
+            }
+        }
+    }
+    assert!(append_full, "appends must stop at the WAL bound");
+
+    // Sustained checkpoint() progress is refused (Full) once the maintenance
+    // headroom is exhausted, without faulting the partition.
+    let mut checkpoints_full = false;
+    for i in 0..10_000u64 {
+        match log.checkpoint(&format!("c{i}"), 1) {
+            Ok(()) => {}
+            Err(e) => {
+                assert_eq!(
+                    e.kind,
+                    ErrorKind::Full,
+                    "progress must be refused, got {e:?}"
+                );
+                checkpoints_full = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        checkpoints_full,
+        "progress must be refused once the headroom is exhausted"
+    );
+    assert!(
+        !log.stats().faulted,
+        "the WAL bound must not fault the partition"
+    );
+    assert!(
+        log.stats().wal_bytes <= 256 * 1024 + 64 * 1024 + 64 * 1024,
+        "WAL overshot the maintenance bound: {}",
+        log.stats().wal_bytes
+    );
+
+    // Release the reader: checkpoints resume.
+    reader.execute_batch("ROLLBACK;").unwrap();
+    drop(reader);
+    let mut resumed = false;
+    for i in 0..10_000u64 {
+        match log.checkpoint(&format!("d{i}"), 1) {
+            Ok(()) => {
+                resumed = true;
+                break;
+            }
+            Err(e) => assert_eq!(e.kind, ErrorKind::Full),
+        }
+    }
+    assert!(resumed, "checkpoints must resume after the reader leaves");
+    common::cleanup(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// A pre-commit SQLITE_FULL in the progress transaction is a capacity refusal
+// (verified rollback), not a partition fault; retirement still frees space.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn checkpoint_full_stays_live_and_retire_frees_space() {
+    let dir = common::temp_dir("ckptfull");
+    let opts = OpenOptions {
+        max_pages: Some(40),
+        wal_checkpoint_bytes: 0, // enforce the page cap every commit
+        ..OpenOptions::default()
+    };
+    let log = common::open_with(&dir, "c", &opts);
+
+    let payload = vec![0xABu8; 512];
+    let mut committed = 0i64;
+    for _ in 0..1000 {
+        match log.append(common::batch(1, payload.clone())) {
+            Ok(a) => committed = a.position,
+            Err(_) => break,
+        }
+    }
+    assert!(committed > 0, "must have committed before filling");
+
+    // New consumer names grow the checkpoints table until the page cap makes
+    // one fail with Full. The partition must stay live.
+    let mut consumers = 0u64;
+    loop {
+        match log.checkpoint(&format!("consumer{consumers}"), 1) {
+            Ok(()) => consumers += 1,
+            Err(e) => {
+                assert_eq!(
+                    e.kind,
+                    ErrorKind::Full,
+                    "checkpoint must be a capacity refusal"
+                );
+                break;
+            }
+        }
+    }
+    assert!(consumers > 0);
+    assert!(
+        !log.stats().faulted,
+        "a checkpoint SQLITE_FULL must not fault the partition"
+    );
+
+    // Retirement frees space; a subsequent checkpoint succeeds (no reopen).
+    let retired = log.retire(committed).unwrap();
+    assert!(retired > 0, "retire must free space at the page cap");
+    log.checkpoint(&format!("consumer{consumers}"), 1).unwrap();
+    common::cleanup(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// Page-cap SQLITE_FULL rolls back only the offending append group and the
+// partition resumes after retirement without reopen.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn page_cap_resumes_after_retire_without_reopen() {
+    let dir = common::temp_dir("pageresume");
+    let opts = OpenOptions {
+        max_pages: Some(40),
+        wal_checkpoint_bytes: 0,
+        ..OpenOptions::default()
+    };
+    let log = common::open_with(&dir, "p", &opts);
+
+    let payload = vec![0xEFu8; 512];
+    let mut committed = 0i64;
+    for _ in 0..1000 {
+        match log.append(common::batch(1, payload.clone())) {
+            Ok(a) => committed = a.position,
+            Err(e) => {
+                assert_eq!(e.kind, ErrorKind::Full);
+                break;
+            }
+        }
+    }
+    assert!(committed > 0);
+    assert!(
+        !log.stats().faulted,
+        "page cap must not fault the partition"
+    );
+
+    assert!(log.retire(committed).unwrap() > 0);
+    let a = log.append(common::batch(1, vec![0x01u8; 512])).unwrap();
+    assert!(
+        a.position > committed,
+        "appends resume after retire without reopen"
+    );
+    common::cleanup(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// A grouped retirement still commits when a grouped checkpoint hits Full.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn grouped_retire_survives_checkpoint_full() {
+    let dir = common::temp_dir("grpretire");
+    let opts = OpenOptions {
+        max_pages: Some(40),
+        wal_checkpoint_bytes: 0,
+        group_linger: Duration::from_millis(20),
+        ..OpenOptions::default()
+    };
+    let log = Arc::new(common::open_with(&dir, "g", &opts));
+
+    let payload = vec![0xCDu8; 512];
+    let mut committed = 0i64;
+    for _ in 0..1000 {
+        match log.append(common::batch(1, payload.clone())) {
+            Ok(a) => committed = a.position,
+            Err(_) => break,
+        }
+    }
+    // Grow checkpoints to the page cap so a new consumer needs a new page.
+    let mut consumers = 0u64;
+    while log.checkpoint(&format!("fill{consumers}"), 1).is_ok() {
+        consumers += 1;
+    }
+
+    // A retire and a new-consumer checkpoint coalesce into one group; the
+    // checkpoint may be refused (Full) but the retire must still free space,
+    // and the partition must not fault.
+    let l2 = log.clone();
+    let h = thread::spawn(move || l2.retire(committed));
+    let ck = log.checkpoint(&format!("grouped{consumers}"), 1);
+    let retired = h.join().unwrap();
+    assert!(retired.unwrap() > 0, "grouped retire must still free space");
+    assert!(
+        !log.stats().faulted,
+        "a grouped checkpoint Full must not fault"
+    );
+    match ck {
+        Ok(()) => {}
+        Err(e) => assert_eq!(e.kind, ErrorKind::Full),
+    }
+    common::cleanup(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// Metadata integrity: a tampered tenant attribution and a reset sequence.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn changed_tenant_is_rejected() {
+    let dir = common::temp_dir("changetenant");
+    let path = common::db_path(&dir, "c");
+    {
+        let log = SqliteLog::open(&path, &OpenOptions::default()).unwrap();
+        log.append(common::batch(1, vec![1u8; 64])).unwrap();
+        log.append(common::batch(1, vec![2u8; 64])).unwrap();
+        log.append(common::batch(1, vec![3u8; 64])).unwrap();
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let _: (i64, i64, i64) = conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        drop(conn);
+    }
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute("UPDATE batches SET tenant = 2 WHERE pos = 2", [])
+            .unwrap();
+        drop(conn);
+    }
+    let err = SqliteLog::open(&path, &OpenOptions::default()).unwrap_err();
+    assert_eq!(
+        err.kind,
+        ErrorKind::Corrupt,
+        "changed tenant must be rejected on open"
+    );
+    common::cleanup(&dir);
+}
+
+#[test]
+fn sqlite_sequence_reset_is_reconciled() {
+    let dir = common::temp_dir("seqreset");
+    let path = common::db_path(&dir, "s");
+    {
+        let log = SqliteLog::open(&path, &OpenOptions::default()).unwrap();
+        for i in 0..5u64 {
+            log.append(common::batch(1, test_payload(9, i))).unwrap();
+        }
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let _: (i64, i64, i64) = conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        drop(conn);
+    }
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute("DELETE FROM sqlite_sequence WHERE name='batches'", [])
+            .unwrap();
+        drop(conn);
+    }
+    let log = SqliteLog::open(&path, &OpenOptions::default()).unwrap();
+    assert_eq!(
+        log.stats().committed,
+        5,
+        "committed must reconcile from MAX(pos)"
+    );
+    let a = log.append(common::batch(1, test_payload(9, 100))).unwrap();
+    assert!(
+        a.position > 5,
+        "positions must not be reused after a sequence reset"
+    );
+    common::cleanup(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// syncs accounting: progress commits count, all-refused groups do not.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn progress_commits_count_as_syncs() {
+    let dir = common::temp_dir("syncs");
+    let log = common::open(&dir, "s");
+    log.append(common::batch(1, test_payload(10, 0))).unwrap();
+    let before = log.stats().syncs;
+    for i in 0..10u64 {
+        log.checkpoint(&format!("c{i}"), 1).unwrap();
+    }
+    let after = log.stats().syncs;
+    assert!(
+        after >= before + 10,
+        "10 progress commits must each count as a sync (before={before}, after={after})"
+    );
+    common::cleanup(&dir);
+}
+
+#[test]
+fn all_refused_group_does_not_count_as_sync() {
+    let dir = common::temp_dir("nosync");
+    let opts = OpenOptions {
+        tenant_byte_quota: Some(10),
+        ..OpenOptions::default()
+    };
+    let log = common::open_with(&dir, "n", &opts);
+    let before = log.stats().syncs;
+    let err = log.append(common::batch(1, vec![0u8; 100])).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::QuotaExceeded);
+    assert_eq!(
+        log.stats().syncs,
+        before,
+        "an all-refused group must not count as a sync"
+    );
+    common::cleanup(&dir);
+}
+
+#[test]
+fn max_wal_below_checkpoint_threshold_rejected() {
+    let dir = common::temp_dir("walcfg");
+    let opts = OpenOptions {
+        max_wal_bytes: 1024,
+        wal_checkpoint_bytes: 8 * 1024 * 1024,
+        ..OpenOptions::default()
+    };
+    let err = SqliteLog::open(&common::db_path(&dir, "w"), &opts).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::InvalidStartup);
     common::cleanup(&dir);
 }
 
