@@ -66,6 +66,11 @@ pub struct App {
     logs: Arc<SqliteLog>,
     spans: Arc<SqliteLog>,
     admission: Arc<Lane>,
+    /// Per-signal commit capacity: bounds in-flight blocking appends so one
+    /// signal's stalled writer cannot exhaust the other signal or the blocking
+    /// pool.
+    logs_commit: Arc<Semaphore>,
+    spans_commit: Arc<Semaphore>,
     decoders: Arc<Semaphore>,
     cfg: Config,
 }
@@ -94,14 +99,21 @@ impl App {
             cfg.admission_tenant_requests,
             cfg.admission_tenant_bytes,
         );
-        Ok(Self {
+        let app = Self {
             authority,
             logs,
             spans,
             admission,
+            logs_commit: Arc::new(Semaphore::new(cfg.commit_concurrency.max(1))),
+            spans_commit: Arc::new(Semaphore::new(cfg.commit_concurrency.max(1))),
             decoders: Arc::new(Semaphore::new(cfg.max_decoders.max(1))),
             cfg,
-        })
+        };
+        // A crash between revoke and hold leaves already-committed batches
+        // Pending; reconcile them so a revoke that committed before the crash
+        // still ends up held.
+        app.reconcile_holds()?;
+        Ok(app)
     }
 
     /// Public accessors used by tests and revocation.
@@ -115,6 +127,24 @@ impl App {
 
     pub fn authority(&self) -> &Arc<crate::authority::Authority> {
         &self.authority
+    }
+
+    /// Hold every committed batch of a revoked credential on both signals. The
+    /// hold is scoped to `(tenant, credential)` and idempotent, so this both
+    /// finishes an interrupted revoke and is a no-op on a clean reopen.
+    fn reconcile_holds(&self) -> Result<()> {
+        let revoked = self.authority.revoked_credentials()?;
+        for (tenant, credential) in revoked {
+            let logs_pos = self.logs.stats().committed;
+            let spans_pos = self.spans.stats().committed;
+            self.logs
+                .hold(tenant, credential, logs_pos)
+                .map_err(|_| Error::Internal)?;
+            self.spans
+                .hold(tenant, credential, spans_pos)
+                .map_err(|_| Error::Internal)?;
+        }
+        Ok(())
     }
 
     /// Revoke a credential across both signals: durably mark it revoked, take
@@ -282,7 +312,12 @@ async fn ingest(
         Signal::Logs => Action::IngestLogs,
         Signal::Spans => Action::IngestSpans,
     };
-    let grant = app.authority.authorize(&key, action)?;
+    // Authorization is synchronous (SQLite + mutex): run it off the async
+    // workers so a contended authority cannot stall the runtime.
+    let authority = app.authority.clone();
+    let grant = tokio::task::spawn_blocking(move || authority.authorize(&key, action))
+        .await
+        .map_err(|_| Error::Internal)??;
     let gzip = encoding(&req)?;
     let raw = body(req, app.cfg.limits.compressed_bytes, app.cfg.body_timeout).await?;
     let decoder = app
@@ -299,8 +334,21 @@ async fn ingest(
     .await
     .map_err(|_| Error::Internal)??;
 
-    // Reserve tenant + global in-flight bytes, then commit. Nothing is
-    // acknowledged unless the log append returned Ok (the durable ACK).
+    // An empty or all-rejected request commits nothing: never write a durable
+    // empty batch.
+    if prepared.accepted == 0 {
+        return Ok(ok_response(signal, prepared.rejected, is_json));
+    }
+
+    // Bound per-signal commit concurrency (503 on exhaustion), then reserve
+    // tenant/global in-flight bytes (429/503). Both permits are moved into the
+    // blocking closure so they are held until the durable append actually
+    // finishes — even if this future is cancelled by the connection timeout.
+    let commit_permit = match signal {
+        Signal::Logs => app.logs_commit.clone().try_acquire_owned(),
+        Signal::Spans => app.spans_commit.clone().try_acquire_owned(),
+    }
+    .map_err(|_| Error::Unavailable)?;
     let reservation = app
         .admission
         .enter(grant.tenant_id, prepared.payload.len())?;
@@ -311,12 +359,28 @@ async fn ingest(
         n: prepared.accepted as u64,
         payload: prepared.payload,
     };
-    let appended = match signal {
-        Signal::Logs => app.logs.append(batch),
-        Signal::Spans => app.spans.append(batch),
-    };
-    drop(reservation);
-    appended.map_err(map_log_error)?;
+    match signal {
+        Signal::Logs => {
+            let log = app.logs.clone();
+            tokio::task::spawn_blocking(move || {
+                let _permit = commit_permit;
+                let _reservation = reservation;
+                log.append(batch)
+            })
+            .await
+        }
+        Signal::Spans => {
+            let log = app.spans.clone();
+            tokio::task::spawn_blocking(move || {
+                let _permit = commit_permit;
+                let _reservation = reservation;
+                log.append(batch)
+            })
+            .await
+        }
+    }
+    .map_err(|_| Error::Internal)?
+    .map_err(map_log_error)?;
 
     let mut resp = ok_response(signal, prepared.rejected, is_json);
     for (name, value) in [
@@ -403,28 +467,33 @@ fn prepare_logs(
     let mut out = ExportLogsServiceRequest::default();
 
     for mut rl in request.resource_logs {
-        let resource_redacted = capture::redact_resource(&mut rl.resource, redaction);
+        // Redaction runs in every capture mode, on every supported typed field,
+        // before any persistence. Group-level hits (resource + schema URLs)
+        // mark every record in that group.
+        let mut group_redacted = capture::redact_resource(&mut rl.resource, redaction);
+        group_redacted |= capture::redact_str(&mut rl.schema_url, redaction);
         let mut out_scopes = Vec::new();
         for mut sl in rl.scope_logs {
-            let scope_redacted = capture::redact_scope(&mut sl.scope, redaction);
+            let mut scope_redacted = group_redacted;
+            scope_redacted |= capture::redact_scope(&mut sl.scope, redaction);
+            scope_redacted |= capture::redact_str(&mut sl.schema_url, redaction);
             let mut out_records = Vec::new();
             for mut rec in sl.log_records {
                 if !valid_log(&rec) {
                     rejected += 1;
                     continue;
                 }
-                let mut status = CaptureStatus::Captured;
-                if full {
-                    if capture::redact_log(&mut rec, redaction)
-                        || resource_redacted
-                        || scope_redacted
-                    {
-                        status = CaptureStatus::Redacted;
+                let rec_redacted = scope_redacted | capture::redact_log(&mut rec, redaction);
+                let status = if full {
+                    if rec_redacted {
+                        CaptureStatus::Redacted
+                    } else {
+                        CaptureStatus::Captured
                     }
                 } else {
                     capture::withhold_log(&mut rec);
-                    status = CaptureStatus::Withheld;
-                }
+                    CaptureStatus::Withheld
+                };
                 accepted += 1;
                 statuses.push(status);
                 out_records.push(rec);
@@ -476,28 +545,30 @@ fn prepare_spans(
     let mut out = ExportTraceServiceRequest::default();
 
     for mut rs in request.resource_spans {
-        let resource_redacted = capture::redact_resource(&mut rs.resource, redaction);
+        let mut group_redacted = capture::redact_resource(&mut rs.resource, redaction);
+        group_redacted |= capture::redact_str(&mut rs.schema_url, redaction);
         let mut out_scopes = Vec::new();
         for mut ss in rs.scope_spans {
-            let scope_redacted = capture::redact_scope(&mut ss.scope, redaction);
+            let mut scope_redacted = group_redacted;
+            scope_redacted |= capture::redact_scope(&mut ss.scope, redaction);
+            scope_redacted |= capture::redact_str(&mut ss.schema_url, redaction);
             let mut out_spans = Vec::new();
             for mut span in ss.spans {
                 if !valid_span(&span) || !window.contains(&span.start_time_unix_nano) {
                     rejected += 1;
                     continue;
                 }
-                let mut status = CaptureStatus::Captured;
-                if full {
-                    if capture::redact_span(&mut span, redaction)
-                        || resource_redacted
-                        || scope_redacted
-                    {
-                        status = CaptureStatus::Redacted;
+                let rec_redacted = scope_redacted | capture::redact_span(&mut span, redaction);
+                let status = if full {
+                    if rec_redacted {
+                        CaptureStatus::Redacted
+                    } else {
+                        CaptureStatus::Captured
                     }
                 } else {
                     capture::withhold_span(&mut span);
-                    status = CaptureStatus::Withheld;
-                }
+                    CaptureStatus::Withheld
+                };
                 accepted += 1;
                 statuses.push(status);
                 out_spans.push(span);

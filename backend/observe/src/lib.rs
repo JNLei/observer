@@ -137,6 +137,9 @@ pub struct Config {
     pub max_connections: usize,
     /// Maximum concurrent decoders (bounded decode work).
     pub max_decoders: usize,
+    /// Maximum concurrent durable commits **per signal**. The two signals get
+    /// independent capacity so a stalled writer on one never blocks the other.
+    pub commit_concurrency: usize,
     /// Global admission: concurrent requests and in-flight bytes.
     pub admission_global_requests: usize,
     pub admission_global_bytes: usize,
@@ -156,6 +159,7 @@ impl Default for Config {
             global_byte_quota: Some(256 * 1024 * 1024),
             max_connections: 32,
             max_decoders: 4,
+            commit_concurrency: 8,
             admission_global_requests: 64,
             admission_global_bytes: 128 * 1024 * 1024,
             admission_tenant_requests: 16,

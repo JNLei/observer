@@ -27,30 +27,43 @@ carry a blocked value).
 ## Admission order (spec §27.2)
 
 ```
-connection bound → content-type/encoding check → compressed-body bound →
-authenticate → reserve decode budget → bounded decode → redact + capture →
-validate → reserve tenant/global in-flight bytes → durable commit → reply
+connection bound → content-type/encoding check → authenticate (off async worker)
+→ compressed-body bound → reserve decode budget → bounded decode (off async worker)
+→ redact + capture → validate → per-signal commit capacity + tenant/global
+in-flight bytes → durable append (off async worker) → reply
 ```
 
 Fail-closed everywhere: undecodable bodies, deep nests, oversized field/record
 counts and unhandled shapes are refused before allocation (`protobuf_budget` /
-`json_budget` walk the wire first). A gzip bomb, slow body, oversized body or
-deep nest is bounded while another tenant progresses.
+`json_budget` walk the wire first). Authorization and the durable append run on
+the blocking pool, not the async runtime, so a slow fsync or a stalled writer
+on one signal cannot occupy async workers and block the other signal (tested
+in `isolation.rs`).
+
+Fairness is bounded to what is verified: decode concurrency is a **shared**
+global bound (a gzip bomb or slow body occupies one bounded decode slot), while
+request and in-flight-byte admission is per-tenant and reserved after decode.
+Cross-tenant fairness *during* decode is not claimed.
 
 ## Capture and redaction (metadata-only default)
 
 Two transforms run before any persistence:
 
-1. **Redaction** (always): every string value — log bodies, attribute values
-   (nested `ArrayValue`/`KvlistValue` included), span names, status messages,
-   event/link details, exception messages — is replaced with a constant marker
-   when it contains a configured blocked substring (default `p1-secret-`). This
-   closes the nested map/array gap the A3 exercise demonstrated.
+1. **Redaction** (always, every capture mode, before any persistence): every
+   string value — log bodies and `severity_text`/`event_name`, attribute values
+   (nested `ArrayValue`/`KvlistValue` included), scope `name`/`version`,
+   resource/scope `schema_url`, span names, `trace_state`, status messages,
+   event/link names, states and attributes, exception messages — is replaced
+   with a constant marker when it contains a configured blocked substring
+   (default `p1-secret-`). This closes the nested map/array gap the A3 exercise
+   demonstrated and covers the full typed field set.
 2. **Capture** (metadata-only default): content is withheld — resource/scope
-   entities and schema URLs are dropped, bodies/attributes/names/events/links/
-   status messages are cleared — and the record is marked `Withheld`. Full
-   capture is the explicit opt-in that retains typed content (still redacted),
-   marking a record `Redacted` if anything was replaced. `Captured` otherwise.
+   entities and schema URLs are dropped, bodies/attributes/event names/span
+   names/events/links/status messages are cleared — and the record is marked
+   `Withheld`. `severity_text` is standardized metadata and is kept but still
+   redacted. Full capture is the explicit opt-in that retains typed content
+   (still redacted), marking a record `Redacted` if anything was replaced.
+   `Captured` otherwise.
 
 Per-record capture status and the rejected count ride in a versioned
 `stored::StoredBatch` envelope committed as the ingest-log payload. Record IDs
@@ -64,6 +77,7 @@ zero. No secret reaches the database, WAL, or any diagnostic output.
 | --- | --- |
 | All records committed | 200, no partial block |
 | Some records invalid | 200 with per-signal rejected count |
+| Empty or all-records-invalid request | 200 (with rejected count), no durable batch written |
 | Malformed / bad encoding / bad media | 400 / 415, nothing committed |
 | Unknown, malformed or revoked bearer; wrong action | 401 / 403, nothing committed |
 | Compressed or decoded over limit; too many records | 413 |
@@ -76,18 +90,25 @@ claimed as exactly-once.
 
 ## Revocation
 
-`revoke` sets `revoked_at` (never deletes), so already-committed batches stay
+`revoke` sets `revoked_at` (never deletes, idempotent: a retried revoke never
+overwrites the original revocation time), so already-committed batches stay
 attributable. It then takes both signal logs' revoke barriers (the I2
 shared/exclusive lock), so once it returns no new batch from that credential
 can commit (the `CommitGuard` recheck is the commit-time second gate), and the
-committed batches are `hold`-marked and preserved across restart.
+committed batches are `hold`-marked and preserved across restart. On reopen the
+intake reconciles every revoked credential's committed batches to `held`, so a
+crash between revoke and hold self-heals.
 
 ## Defaults (PROPOSED, reversible)
 
 Compressed 4 MiB, decoded 16 MiB, 4 decoders, 32 connections, 256 records /
 4096 fields / depth 32 per request; per-tenant retained quota 64 MiB, global
 256 MiB; per-tenant admission 16 requests / 32 MiB, global 64 requests /
-128 MiB. All configurable via `Config`.
+128 MiB; 8 concurrent durable commits per signal. All configurable via
+`Config`. The 256-record / 4096-field per-request bounds are non-retryable
+413s, so a large Collector batch over these defaults is refused (not
+truncated); raise them for higher-volume deployments. Content type is matched
+exactly (`application/json`), so `application/json; charset=utf-8` is a 415.
 
 ## Backlog
 
@@ -103,14 +124,22 @@ loopback sockets, disposable 0o700 temp dirs and owned child processes; no
 host fault injection, disk fill, real data or untrusted network exposure.
 
 - `intake.rs` — TEST-030 response meanings, unauthorized never stored,
-  TEST-043 tenant-from-authority (not client attributes), partial success.
-- `redaction.rs` — nested canary never in DB/WAL, capture status, metadata-only
-  withholding (logs and spans).
+  TEST-043 tenant-from-authority (not client attributes), partial success, JSON
+  path.
+- `identity.rs` — interleaved, asymmetric tenant/credential ids mapped
+  correctly through both signals; durable identity, policy version, per-tenant
+  quota, and scoped hold after revoke and restart.
+- `redaction.rs` — canaries in every typed string field (both encodings) never
+  reach DB/WAL/diagnostics; metadata-only minimization and full redaction.
 - `durability.rs` — TEST-056 receiver-side: HTTP → log → SIGKILL after ACK →
-  reopen byte-exact; error replies carry no payload.
-- `revocation.rs` — revoke holds committed and blocks new; survives restart.
+  reopen byte-exact; empty/all-rejected writes no durable batch; error replies
+  carry no payload.
+- `revocation.rs` — revoke holds committed and blocks new; survives restart;
+  synchronized commit-guard race; idempotent revoke.
+- `isolation.rs` — a stalled span writer does not block logs (bounded
+  per-signal commit concurrency, blocking work off the async workers).
 - `limits.rs` — TEST-051 gzip bomb / oversized / record limit; tenant quota 429
-  vs global pressure 503; noisy tenant does not exhaust another's budget.
+  vs global pressure 503.
 
 **Outstanding (I3b/I4):** sink-specific TEST-056 delivery-side cases, TEST-058
 (store outage/backlog drain), TEST-060/061 (positions/duplicates), TEST-057

@@ -42,6 +42,14 @@ pub fn any_string(s: &str) -> AnyValue {
     }
 }
 
+/// Extract the string value of an `AnyValue` (panics if it is not a string).
+pub fn any_string_of(v: &AnyValue) -> &str {
+    match v.value.as_ref() {
+        Some(any_value::Value::StringValue(s)) => s,
+        other => panic!("expected string value, got {other:?}"),
+    }
+}
+
 pub fn kv(key: &str, v: AnyValue) -> KeyValue {
     KeyValue {
         key: key.to_string(),
@@ -131,6 +139,59 @@ pub fn logs_request(records: Vec<LogRecord>, resource_attrs: Vec<KeyValue>) -> V
                 schema_url: String::new(),
             }],
             schema_url: String::new(),
+        }],
+    }
+    .encode_to_vec()
+}
+
+pub fn scope(name: &str, version: &str) -> InstrumentationScope {
+    InstrumentationScope {
+        name: name.into(),
+        version: version.into(),
+        ..Default::default()
+    }
+}
+
+/// Full-control log request: caller supplies resource/scope schema URLs and the
+/// instrumentation scope (for scope name/version redaction tests).
+pub fn logs_request_ex(
+    records: Vec<LogRecord>,
+    resource_attrs: Vec<KeyValue>,
+    schema_url: &str,
+    scope: InstrumentationScope,
+    scope_schema_url: &str,
+) -> Vec<u8> {
+    ExportLogsServiceRequest {
+        resource_logs: vec![ResourceLogs {
+            resource: Some(resource(resource_attrs)),
+            scope_logs: vec![ScopeLogs {
+                scope: Some(scope),
+                log_records: records,
+                schema_url: scope_schema_url.to_string(),
+            }],
+            schema_url: schema_url.to_string(),
+        }],
+    }
+    .encode_to_vec()
+}
+
+/// Full-control trace request (mirror of [`logs_request_ex`]).
+pub fn traces_request_ex(
+    spans: Vec<Span>,
+    resource_attrs: Vec<KeyValue>,
+    schema_url: &str,
+    scope: InstrumentationScope,
+    scope_schema_url: &str,
+) -> Vec<u8> {
+    ExportTraceServiceRequest {
+        resource_spans: vec![ResourceSpans {
+            resource: Some(resource(resource_attrs)),
+            scope_spans: vec![ScopeSpans {
+                scope: Some(scope),
+                spans,
+                schema_url: scope_schema_url.to_string(),
+            }],
+            schema_url: schema_url.to_string(),
         }],
     }
     .encode_to_vec()

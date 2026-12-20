@@ -4,7 +4,7 @@
 mod common;
 
 use common::*;
-use observer_ingest_log::{BatchState, SqliteLog};
+use observer_ingest_log::{BatchState, IngestLog, SqliteLog};
 use observer_observe::authority::{Action, Capture, Key};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

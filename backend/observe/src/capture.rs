@@ -117,7 +117,12 @@ pub fn redact_resource(res: &mut Option<Resource>, cfg: &RedactionConfig) -> boo
 pub fn redact_scope(scope: &mut Option<InstrumentationScope>, cfg: &RedactionConfig) -> bool {
     scope
         .as_mut()
-        .map(|s| redact_kvlist(&mut s.attributes, cfg))
+        .map(|s| {
+            let mut hit = cfg.redact_string(&mut s.name);
+            hit |= cfg.redact_string(&mut s.version);
+            hit |= redact_kvlist(&mut s.attributes, cfg);
+            hit
+        })
         .unwrap_or(false)
 }
 
@@ -125,6 +130,7 @@ pub fn redact_scope(scope: &mut Option<InstrumentationScope>, cfg: &RedactionCon
 /// value was replaced.
 pub fn redact_log(record: &mut LogRecord, cfg: &RedactionConfig) -> bool {
     let mut hit = cfg.redact_string(&mut record.severity_text);
+    hit |= cfg.redact_string(&mut record.event_name);
     hit |= redact_kvlist(&mut record.attributes, cfg);
     if let Some(body) = record.body.as_mut() {
         hit |= redact_anyvalue(body, cfg);
@@ -158,11 +164,13 @@ pub fn redact_span(span: &mut Span, cfg: &RedactionConfig) -> bool {
 // flags, dropped counts) is preserved.
 // ---------------------------------------------------------------------------
 
-/// Withhold a log record's content (body and attributes). Severity text is
-/// standardized metadata and is kept, but still passes through redaction.
+/// Withhold a log record's content (body, attributes, event name). Severity
+/// text is standardized metadata and is kept (it is redacted upstream by
+/// [`redact_log`], which always runs before withholding).
 pub fn withhold_log(record: &mut LogRecord) {
     record.body = None;
     record.attributes.clear();
+    record.event_name.clear();
 }
 
 /// Withhold a span's content (name, trace/span state, attributes, status
@@ -184,32 +192,9 @@ pub fn withhold_span(span: &mut Span) {
     }
 }
 
-/// Withhold shared log group metadata (resource, scope, schema URLs) for
-/// metadata-only capture.
-pub fn withhold_log_group(
-    resource: &mut Option<Resource>,
-    scope: &mut Option<InstrumentationScope>,
-    schema_url: &mut String,
-    scope_schema_url: &mut String,
-) {
-    *resource = None;
-    *scope = None;
-    schema_url.clear();
-    scope_schema_url.clear();
-}
-
-/// Withhold shared span group metadata (resource, scope, schema URLs) for
-/// metadata-only capture.
-pub fn withhold_span_group(
-    resource: &mut Option<Resource>,
-    scope: &mut Option<InstrumentationScope>,
-    schema_url: &mut String,
-    scope_schema_url: &mut String,
-) {
-    *resource = None;
-    *scope = None;
-    schema_url.clear();
-    scope_schema_url.clear();
+/// Redact one free string field (e.g. a resource/scope `schema_url`).
+pub fn redact_str(value: &mut String, cfg: &RedactionConfig) -> bool {
+    cfg.redact_string(value)
 }
 
 /// True when capture mode withholds content.

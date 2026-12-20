@@ -7,8 +7,7 @@ mod common;
 use common::*;
 use observer_ingest_log::SqliteLog;
 use observer_observe::stored::{SIGNAL_LOGS, SIGNAL_SPANS};
-use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
-use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
+use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceResponse;
 use prost::Message;
 
 #[test]
@@ -50,25 +49,16 @@ fn http_to_log_reopen_after_sigkill_recovers_accepted() {
         vec![observer_observe::stored::CaptureStatus::Captured]
     );
     assert_eq!(stored.n, 1);
-    let req = ExportLogsServiceRequest::decode(&*env.request).unwrap();
-    let rec = &req.resource_logs[0].scope_logs[0].log_records[0];
-    assert_eq!(
-        rec.body.as_ref().unwrap().value,
-        make_log(1).body.unwrap().value
-    );
-    assert_eq!(rec.flags, 0x0001_00ff);
-    assert_eq!(rec.trace_id, vec![1u8; 16]);
+    // Byte-exact: full capture with no redaction re-encodes the sanitized
+    // request identically, so the durable payload equals the committed bytes.
+    assert_eq!(env.request, log_body);
 
     let span_batches = read_batches(&spans);
     assert_eq!(span_batches.len(), 1);
     let (stored, env) = &span_batches[0];
     assert_eq!(env.signal, SIGNAL_SPANS);
-    let req = ExportTraceServiceRequest::decode(&*env.request).unwrap();
-    let span = &req.resource_spans[0].scope_spans[0].spans[0];
-    assert_eq!(span.name, "op-1");
-    assert_eq!(span.status.as_ref().unwrap().message, "error");
-    assert_eq!(span.events[0].name, "exception");
     assert_eq!(stored.n, 1);
+    assert_eq!(env.request, span_body);
 
     // Diagnostics never carry the canary (stderr was captured).
     let stderr_bytes = std::fs::read(&stderr).unwrap_or_default();
@@ -78,6 +68,35 @@ fn http_to_log_reopen_after_sigkill_recovers_accepted() {
             .any(|w| w == CANARY.as_bytes()),
         "stderr leaked the canary"
     );
+}
+
+#[test]
+fn empty_and_all_rejected_requests_commit_no_batch() {
+    let dir = TempDir::new();
+    let (port, mut child, _owner, cred_token, _cred_id) = start_full(&dir.0, "full");
+
+    // Empty request: 200 with an empty body, nothing committed.
+    let r = post_logs(port, &cred_token, logs_request(vec![], vec![]));
+    assert_eq!(r.status, 200);
+
+    // All-rejected request: 200 with partial success, nothing committed.
+    let mut bad = make_log(2);
+    bad.severity_number = 99; // invalid severity
+    let r = post_logs(port, &cred_token, logs_request(vec![bad], vec![]));
+    assert_eq!(r.status, 200);
+    let resp = ExportLogsServiceResponse::decode(&*r.body).unwrap();
+    assert_eq!(resp.partial_success.unwrap().rejected_log_records, 1);
+
+    // Stop the server, then reopen the log directly: zero durable batches.
+    child.kill();
+    child.wait();
+    let logs = SqliteLog::open(
+        &dir.0.join("logs.sqlite"),
+        &observer_ingest_log::OpenOptions::default(),
+    )
+    .unwrap();
+    let batches = read_batches(&logs);
+    assert_eq!(batches.len(), 0, "empty/all-rejected wrote a durable batch");
 }
 
 #[test]

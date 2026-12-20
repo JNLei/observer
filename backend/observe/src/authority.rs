@@ -364,10 +364,16 @@ impl Authority {
     pub fn resolve(&self, tenant: &str, public_id: &str) -> Result<(u64, u64)> {
         let db = self.db()?;
         db.query_row(
-            "SELECT t.id, c.id FROM credentials c JOIN tenants t ON t.id = c.tenant_id
+            "SELECT t.id AS tenant_id, c.id AS credential_id
+             FROM credentials c JOIN tenants t ON t.id = c.tenant_id
              WHERE t.name = ?1 AND c.public_id = ?2",
             params![tenant, public_id],
-            |row| Ok((row.get::<_, i64>(0)? as u64, row.get::<_, i64>(1)? as u64)),
+            |row| {
+                Ok((
+                    row.get::<_, i64>("tenant_id")? as u64,
+                    row.get::<_, i64>("credential_id")? as u64,
+                ))
+            },
         )
         .optional()
         .map_err(|_| Error::Internal)?
@@ -383,18 +389,45 @@ impl Authority {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| Error::Internal)?;
         Self::require_owner(&tx, key)?;
-        let changed = tx
-            .execute(
-                "UPDATE credentials SET revoked_at=?3 WHERE public_id=?2 AND tenant_id=
-                    (SELECT id FROM tenants WHERE name=?1)",
-                params![tenant, id, now_ns()],
+        // Idempotent: only set `revoked_at` once, so a retried revoke (e.g. a
+        // crash between revoke and hold) never overwrites the original
+        // revocation time and a missing credential still errors.
+        let exists: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM credentials
+                    WHERE public_id=?2 AND tenant_id=(SELECT id FROM tenants WHERE name=?1))",
+                params![tenant, id],
+                |r| r.get(0),
             )
             .map_err(|_| Error::Internal)?;
-        if changed == 0 {
+        if !exists {
             return Err(Error::Missing);
         }
+        tx.execute(
+            "UPDATE credentials SET revoked_at=?3 WHERE public_id=?2
+                AND tenant_id=(SELECT id FROM tenants WHERE name=?1)
+                AND revoked_at IS NULL",
+            params![tenant, id, now_ns()],
+        )
+        .map_err(|_| Error::Internal)?;
         tx.commit().map_err(|_| Error::Internal)?;
         Ok(())
+    }
+
+    /// All revoked credentials as `(tenant_id, credential_id)` pairs, for
+    /// hold reconciliation on reopen.
+    pub fn revoked_credentials(&self) -> Result<Vec<(u64, u64)>> {
+        let db = self.db()?;
+        let mut stmt = db
+            .prepare("SELECT tenant_id, id FROM credentials WHERE revoked_at IS NOT NULL")
+            .map_err(|_| Error::Internal)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64))
+            })
+            .map_err(|_| Error::Internal)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|_| Error::Internal)
     }
 
     /// Authorize an ingest action and produce the trusted grant. Default-deny:
@@ -404,27 +437,27 @@ impl Authority {
         let db = self.db()?;
         let (grant, ingest_logs, ingest_spans) = db
             .query_row(
-                "SELECT c.id, c.public_id, c.tenant_id, c.service, t.capture, t.policy_version,
-                        c.ingest_logs, c.ingest_spans
+                "SELECT c.id AS credential_id, c.public_id, c.tenant_id AS tenant_id,
+                        c.service, t.capture, t.policy_version, c.ingest_logs, c.ingest_spans
                  FROM credentials c JOIN tenants t ON t.id = c.tenant_id
                  WHERE c.digest = ?1 AND c.revoked_at IS NULL",
                 [key.0.as_slice()],
                 |row| {
                     Ok((
                         Grant {
-                            tenant_id: row.get::<_, i64>(0)? as u64,
-                            credential_id: row.get::<_, i64>(2)? as u64,
-                            public_id: row.get(1)?,
-                            service: row.get(3)?,
-                            capture: if row.get::<_, bool>(4)? {
+                            credential_id: row.get::<_, i64>("credential_id")? as u64,
+                            tenant_id: row.get::<_, i64>("tenant_id")? as u64,
+                            public_id: row.get("public_id")?,
+                            service: row.get("service")?,
+                            capture: if row.get::<_, bool>("capture")? {
                                 Capture::Full
                             } else {
                                 Capture::MetadataOnly
                             },
-                            policy_version: row.get::<_, i64>(5)? as u64,
+                            policy_version: row.get::<_, i64>("policy_version")? as u64,
                         },
-                        row.get::<_, bool>(6)?,
-                        row.get::<_, bool>(7)?,
+                        row.get::<_, bool>("ingest_logs")?,
+                        row.get::<_, bool>("ingest_spans")?,
                     ))
                 },
             )
