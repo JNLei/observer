@@ -81,7 +81,7 @@ fn key(t: &str, s: &str, seq: u64) -> String {
 
 fn expected_content(seed: u64, run: &str, tenant: &str, signal: &str, seq: u64) -> Json {
     let resource = record::resource_attributes();
-    let scope = ScopeInfo::default();
+    let scope = ScopeInfo::canonical();
     if signal == "logs" {
         record::canonical_log_content(
             &resource,

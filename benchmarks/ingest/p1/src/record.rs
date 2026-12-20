@@ -44,15 +44,25 @@ pub const BODY_SIZES: [usize; 4] = [32, 256, 1024, 8192];
 pub const TREE_SIZE: u64 = 8;
 
 /// Instrumentation scope decoded from a request.
-#[derive(Clone, Debug, PartialEq)]
+///
+/// `Default` is the *absent* scope (no `InstrumentationScope` on the wire):
+/// empty name and version. The corpus's expected populated scope is
+/// [`ScopeInfo::canonical`], so a request that omits its scope decodes to
+/// something visibly different from what the reconciler expects — a missing
+/// scope is never silently upgraded to the populated scope.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ScopeInfo {
     pub name: String,
     pub version: String,
     pub attributes: Vec<KeyValue>,
 }
 
-impl Default for ScopeInfo {
-    fn default() -> Self {
+impl ScopeInfo {
+    /// The corpus's expected populated scope identity (`SCOPE_NAME` /
+    /// `SCOPE_VERSION`). The generator emits this and the reconciler
+    /// reconstructs it. A request whose scope is absent decodes to
+    /// [`ScopeInfo::default`] (empty) instead, so the two stay distinct.
+    pub fn canonical() -> Self {
         ScopeInfo {
             name: SCOPE_NAME.to_string(),
             version: SCOPE_VERSION.to_string(),

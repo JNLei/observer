@@ -10,11 +10,33 @@ in `backend/observe`. Reviewed base: `91bd38bf9d909143e8e4a8a3fbc6e971df315d57`.
 capture/redaction, durable commit to per-signal logs, and OTLP
 success/partial/4xx/429/503 replies.
 
-**Explicitly not here (I3b/I4):** no consumer, no sink, no real adapter, no
-delivery loop, no positions/watermarks status API, no replay or checkpoint
-driving. A `200` means *durably committed to the local ingest log*, **never**
-indexed, queryable or delivered. There is no searchability and no delivery in
-this increment, so "committed" and "searchable" are never conflated.
+**Explicitly not here (I4):** no positions/watermarks status API, no
+`indexed`/`queryable` positions, no recorded per-record dispositions, no
+orphan budget and no per-tenant fairness scheduling. A `200` means *durably
+committed to the local ingest log*; delivery to a configured sink is the
+asynchronous I3b consumer's job, never the ACK's.
+
+## Sink consumer (P1 I3b)
+
+An opt-in per-signal sink consumer (`consumer::run`) drains each durable ingest
+log into a configured OTLP/HTTP sink, one batch in flight per signal. It is
+enabled only when `OBSERVE_SINK_LOGS` / `OBSERVE_SINK_SPANS` name a loopback
+`http://` URL; otherwise the binary stays an intake-only I3a server. The
+consumer:
+
+* never gates the client ACK (the ACK is the intake's `append`);
+* rechecks the batch credential against the authority before dispatch and
+  holds (never sends) a revoked credential, preserving holds across reopen;
+* retires a batch only after the sink confirms a terminal outcome — `200` with
+  zero rejected, a partial-success `200`, or a permanent 4xx; partial and
+  permanent rejections are never retried and are surfaced;
+* never retires retryable (429/503/5xx, honouring `Retry-After`) or ambiguous
+  (timeout/reset/lost reply) outcomes, back off and retry, and may duplicate
+  an ambiguous replay;
+* skips held batches without losing them (retirement excludes held rows).
+
+The I2 schema (dispositions, checkpoints, per-tenant positions) is left intact
+for I4.
 
 ## Trust boundary
 
@@ -126,9 +148,9 @@ exactly (`application/json`), so `application/json; charset=utf-8` is a 415.
 
 ## Backlog
 
-- I3b: sink consumer (adapter write path, adapter error classes).
-- I4: async consumer, checkpoint/replay, holds, quarantine, positions
-  (`committed`/`indexed`/`queryable`), orphan budget, fairness.
+- I4: async consumer, checkpoint/replay, positions
+  (`committed`/`indexed`/`queryable`), per-record dispositions, orphan budget,
+  fairness.
 - Detached payloads (large values), per TEST-063, are not implemented.
 
 ## Tests (local-only, synthetic fixtures)
@@ -163,11 +185,14 @@ host fault injection, disk fill, real data or untrusted network exposure.
   overflow.
 - `limits.rs` — TEST-051 gzip bomb / oversized / record limit; tenant quota 429
   vs global pressure 503.
+- `consumer.rs` — I3b sink consumer: drain/dispatch/retire on success; revoked
+  credential held and never dispatched; ambiguous drop-reply not retired;
+  partial and permanent rejections terminal and never retried; 503 backs off
+  and is not retired; independent logs+spans consumers drain concurrently.
 
-**Outstanding (I3b/I4):** sink-specific TEST-056 delivery-side cases, TEST-058
-(store outage/backlog drain), TEST-060/061 (positions/duplicates), TEST-057
-throughput. `TEST-057` must additionally account for I2's separate maintenance
-syncs later.
+**Outstanding (I4):** TEST-058 (store outage/backlog drain), TEST-060/061
+(positions/duplicates), TEST-057 throughput. `TEST-057` must additionally
+account for I2's separate maintenance syncs later.
 
 ## No claims
 
