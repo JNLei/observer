@@ -348,6 +348,15 @@ async fn bind_tenant(
     expected_tenant: Option<&String>,
     sink: &Sink,
 ) -> Result<String, ()> {
+    if sink.trust_stamps && expected_tenant.is_none() {
+        let violation =
+            id.observer_tenant.as_deref().is_none_or(str::is_empty) || id.record_id.is_none();
+        if violation {
+            sink.counts.lock().await.auth_violations += 1;
+            return Err(());
+        }
+        return Ok(id.observer_tenant.clone().unwrap());
+    }
     match expected_tenant {
         None => Ok(id.claimed_tenant.clone()),
         Some(expected) => {

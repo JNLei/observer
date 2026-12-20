@@ -28,6 +28,13 @@ use http_body_util::Full;
 use hyper::{body::Incoming, client::conn::http1, header, Method, Request, Response, Uri};
 use hyper_util::rt::TokioIo;
 use observer_ingest_log::{BatchState, IngestLog, Position, SqliteLog, StoredBatch};
+use opentelemetry_proto::tonic::collector::{
+    logs::v1::ExportLogsServiceRequest, trace::v1::ExportTraceServiceRequest,
+};
+use opentelemetry_proto::tonic::common::v1::{
+    any_value::Value as AnyValueKind, AnyValue, KeyValue,
+};
+use prost::Message;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
@@ -319,7 +326,36 @@ async fn process(
         }
     };
 
-    match dispatch_once(sink_url, &stored.request, cfg.request_timeout).await {
+    // Benchmark opt-in: stamp authority-derived identity before dispatch so
+    // the sink and reconciler never trust client-controlled claims.
+    let request = if cfg.stamp_identity {
+        match authority
+            .tenant_name(batch.tenant)
+            .and_then(|name| stamp_identity(stored.signal, &stored.request, &name, &batch.batch_id))
+        {
+            Ok(r) => r,
+            Err(e) => {
+                stats.log_errors += 1;
+                eprintln!(
+                    "observe consumer {}: identity stamp failed for batch {}: {e:?}",
+                    signal.name(),
+                    batch.position
+                );
+                return Step::Block(None);
+            }
+        }
+    } else {
+        stored.request
+    };
+
+    match dispatch_once(
+        sink_url,
+        &request,
+        cfg.request_timeout,
+        cfg.max_response_bytes,
+    )
+    .await
+    {
         Outcome::Success => {
             stats.dispatched += 1;
             match retire(log, batch.position).await {
@@ -691,5 +727,94 @@ mod tests {
         };
         assert_eq!(rejected_count(&traces.encode_to_vec()), Some(5));
         assert_eq!(rejected_count(&[]), None);
+    }
+
+    #[test]
+    fn retry_delay_clamps_zero_retry_after_to_floor() {
+        let floor = Duration::from_millis(50);
+        // Retry-After: 0 must not hot-loop: it is clamped to the floor.
+        assert_eq!(
+            retry_delay(Some(Duration::ZERO), Duration::from_millis(50), floor),
+            floor
+        );
+        // An explicit, larger Retry-After is honoured.
+        assert_eq!(
+            retry_delay(
+                Some(Duration::from_secs(2)),
+                Duration::from_millis(50),
+                floor
+            ),
+            Duration::from_secs(2)
+        );
+        // Absent Retry-After uses the current exponential backoff.
+        assert_eq!(
+            retry_delay(None, Duration::from_millis(100), floor),
+            Duration::from_millis(100)
+        );
+    }
+
+    #[test]
+    fn stamps_identity_and_overrides_reserved_keys() {
+        use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
+        use opentelemetry_proto::tonic::common::v1::any_value::Value as V;
+        use opentelemetry_proto::tonic::logs::v1::LogRecord;
+        // A client tries to claim the reserved keys; the stamp must override.
+        let client_claim = KeyValue {
+            key: TRUSTED_TENANT_KEY.to_string(),
+            key_strindex: 0,
+            value: Some(AnyValue {
+                value: Some(V::StringValue("b".to_string())),
+            }),
+        };
+        let mut rec = LogRecord {
+            attributes: vec![client_claim],
+            ..Default::default()
+        };
+        rec.attributes.push(KeyValue {
+            key: "typed.attr".to_string(),
+            key_strindex: 0,
+            value: Some(AnyValue {
+                value: Some(V::IntValue(7)),
+            }),
+        });
+        let req = ExportLogsServiceRequest {
+            resource_logs: vec![opentelemetry_proto::tonic::logs::v1::ResourceLogs {
+                scope_logs: vec![opentelemetry_proto::tonic::logs::v1::ScopeLogs {
+                    log_records: vec![rec],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        };
+        let batch_id: [u8; 16] = [0xAA; 16];
+        let out =
+            stamp_identity(stored::SIGNAL_LOGS, &req.encode_to_vec(), "a", &batch_id).unwrap();
+        let stamped = ExportLogsServiceRequest::decode(out.as_slice()).unwrap();
+        let attrs = &stamped.resource_logs[0].scope_logs[0].log_records[0].attributes;
+        let get = |k: &str| -> Option<String> {
+            attrs.iter().find(|kv| kv.key == k).and_then(|kv| {
+                kv.value.as_ref()?.value.as_ref().and_then(|v| match v {
+                    V::StringValue(s) => Some(s.clone()),
+                    _ => None,
+                })
+            })
+        };
+        // The reserved tenant stamp overrode the client's claim ("b" -> "a").
+        assert_eq!(get(TRUSTED_TENANT_KEY).as_deref(), Some("a"));
+        // The record ID is batch_id + ordinal 0, and never came from the client.
+        assert_eq!(
+            get(RECORD_ID_KEY).as_deref(),
+            Some(stored::record_id(&batch_id, 0).as_str())
+        );
+        // Typed payload fidelity is preserved.
+        assert!(attrs.iter().any(|kv| kv.key == "typed.attr"));
+        assert_eq!(
+            attrs
+                .iter()
+                .filter(|kv| kv.key == TRUSTED_TENANT_KEY)
+                .count(),
+            1
+        );
+        assert_eq!(attrs.iter().filter(|kv| kv.key == RECORD_ID_KEY).count(), 1);
     }
 }

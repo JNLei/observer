@@ -462,3 +462,168 @@ async fn independent_logs_and_spans_consumers_drain_concurrently() {
     assert!(drained(app.logs().as_ref()));
     assert!(drained(app.spans().as_ref()));
 }
+
+/// Create a second tenant and a logs+spans credential, returning (token, id).
+async fn provision_second_tenant(
+    app: &Arc<App>,
+    owner_token: &str,
+    name: &str,
+) -> (String, String) {
+    let owner = Key::from_token(owner_token).unwrap();
+    app.authority()
+        .create_tenant(
+            &owner,
+            TenantConfig {
+                tenant: name.to_string(),
+                capture: Capture::Full,
+            },
+        )
+        .unwrap();
+    let cred = app
+        .authority()
+        .issue(
+            &owner,
+            name,
+            CredentialConfig {
+                service: "svc".into(),
+                permissions: vec![Action::IngestLogs, Action::IngestSpans],
+            },
+        )
+        .unwrap();
+    (cred.token, cred.id)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn held_tail_is_skipped_once_and_does_not_spin() {
+    let dir = TempDir::new();
+    let p = provision(&dir.0, Capture::Full);
+    let (port, app) = spawn(&dir.0, Config::default()).await;
+    let sink = spawn_sink().await;
+    ingest_logs(port, &p.token, 1);
+    // Hold the batch durably (intake revoke-and-hold), leaving a held tail.
+    let owner = Key::from_token(&p.owner_token).unwrap();
+    app.revoke_and_hold(&owner, &p.tenant, &p.credential_id)
+        .unwrap();
+
+    // Tiny read page so the held batch alone fills a page (the B1 wedge shape).
+    let mut cfg = fast_cfg();
+    cfg.read_page_bytes = 64;
+    let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
+    let (tx, rx) = watch::channel(false);
+    let handle = tokio::spawn(consumer::run(
+        Signal::Logs,
+        app.logs().clone(),
+        app.authority().clone(),
+        url,
+        cfg,
+        rx,
+    ));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let _ = tx.send(true);
+    let stats = handle.await.unwrap();
+
+    // With the inclusive-cursor bug this would be hundreds in 300 ms; the fix
+    // skips the held batch once and then polls an empty cursor.
+    assert!(stats.held_skipped <= 2, "held tail spun: {stats:?}");
+    assert_eq!(sink.requests.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn held_head_batch_does_not_wedge_another_tenant() {
+    let dir = TempDir::new();
+    let p = provision(&dir.0, Capture::Full);
+    let (port, app) = spawn(&dir.0, Config::default()).await;
+    let sink = spawn_sink().await;
+    let (beta_token, _) = provision_second_tenant(&app, &p.owner_token, "beta").await;
+
+    // Position 1: alpha (to be held). Position 2: beta (must still deliver).
+    assert_eq!(
+        post_logs(port, &p.token, logs_request(vec![make_log(1)], vec![])).status,
+        200
+    );
+    assert_eq!(
+        post_logs(port, &beta_token, logs_request(vec![make_log(2)], vec![])).status,
+        200
+    );
+    let owner = Key::from_token(&p.owner_token).unwrap();
+    app.revoke_and_hold(&owner, &p.tenant, &p.credential_id)
+        .unwrap();
+
+    let mut cfg = fast_cfg();
+    cfg.read_page_bytes = 64;
+    let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
+    let (tx, rx) = watch::channel(false);
+    let handle = tokio::spawn(consumer::run(
+        Signal::Logs,
+        app.logs().clone(),
+        app.authority().clone(),
+        url,
+        cfg,
+        rx,
+    ));
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while sink.requests.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let _ = tx.send(true);
+    let stats = handle.await.unwrap();
+
+    // Beta delivered (progress made past the held head), alpha held retained.
+    assert_eq!(
+        sink.requests.load(Ordering::SeqCst),
+        1,
+        "beta batch not delivered: {stats:?}"
+    );
+    assert!(stats.retired >= 1, "beta batch not retired: {stats:?}");
+    let batches = app.logs().read(0, usize::MAX).unwrap();
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].state, BatchState::Held);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sigterm_exits_promptly_with_blocked_consumers() {
+    use std::process::{Command, Stdio};
+    let dir = TempDir::new();
+    run_init(&dir.0);
+    let port = free_port();
+    // No listener: both consumers block in ambiguous-connect backoff.
+    let dead = free_port();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_observer-observe"));
+    cmd.arg("serve").arg(&dir.0);
+    cmd.env("OBSERVE_LISTEN", format!("127.0.0.1:{port}"));
+    cmd.env(
+        "OBSERVE_SINK_LOGS",
+        format!("http://127.0.0.1:{dead}/v1/logs"),
+    );
+    cmd.env(
+        "OBSERVE_SINK_SPANS",
+        format!("http://127.0.0.1:{dead}/v1/traces"),
+    );
+    cmd.stdout(Stdio::null()).stderr(Stdio::null());
+    let mut child = cmd.spawn().unwrap();
+    wait_connect(port);
+
+    let status = Command::new("kill")
+        .arg("-TERM")
+        .arg(child.id().to_string())
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    let code = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break s;
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("observe did not exit within request_timeout + margin after SIGTERM");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(
+        code.success(),
+        "observe exited with non-zero status after SIGTERM: {code:?}"
+    );
+}
