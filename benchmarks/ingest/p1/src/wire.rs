@@ -192,3 +192,84 @@ pub fn encode_traces_response(rejected: usize) -> Vec<u8> {
     }
     .encode_to_vec()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opentelemetry_proto::tonic::common::v1::any_value::Value as AV;
+    use opentelemetry_proto::tonic::common::v1::{AnyValue, InstrumentationScope, KeyValue};
+    use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
+    use opentelemetry_proto::tonic::resource::v1::Resource;
+    use prost::Message;
+
+    fn kv(key: &str, value: &str) -> KeyValue {
+        KeyValue {
+            key: key.to_string(),
+            value: Some(AnyValue {
+                value: Some(AV::StringValue(value.to_string())),
+            }),
+            key_strindex: 0,
+        }
+    }
+
+    fn str_attr(resource: &[KeyValue], key: &str) -> Option<String> {
+        resource.iter().find(|k| k.key == key).and_then(|k| {
+            k.value.as_ref().and_then(|v| match v.value.as_ref() {
+                Some(AV::StringValue(s)) => Some(s.clone()),
+                _ => None,
+            })
+        })
+    }
+
+    fn group(resource: Vec<KeyValue>, schema_url: &str, records: Vec<LogRecord>) -> ResourceLogs {
+        ResourceLogs {
+            resource: Some(Resource {
+                attributes: resource,
+                ..Default::default()
+            }),
+            scope_logs: vec![ScopeLogs {
+                scope: Some(InstrumentationScope {
+                    name: "s".into(),
+                    version: "1".into(),
+                    ..Default::default()
+                }),
+                log_records: records,
+                schema_url: "scope-schema".into(),
+            }],
+            schema_url: schema_url.into(),
+        }
+    }
+
+    /// A merged request must keep each record's own resource, scope and schema
+    /// URLs: the second group's (here corrupted) context must not be dropped or
+    /// overwritten by the first group's.
+    #[test]
+    fn multi_group_decode_keeps_per_record_context() {
+        let req = ExportLogsServiceRequest {
+            resource_logs: vec![
+                group(
+                    vec![kv("service.name", "g0")],
+                    "schema/0",
+                    vec![record::gen_log(1, "a", 1, "run")],
+                ),
+                group(
+                    vec![kv("service.name", "g1")],
+                    "schema/1",
+                    vec![record::gen_log(1, "a", 2, "run")],
+                ),
+            ],
+        };
+        let batch = decode_logs_request(&req.encode_to_vec()).unwrap();
+        assert_eq!(batch.entries.len(), 2);
+        assert_eq!(batch.entries[0].schema_url, "schema/0");
+        assert_eq!(
+            str_attr(&batch.entries[0].resource, "service.name").as_deref(),
+            Some("g0")
+        );
+        assert_eq!(batch.entries[1].schema_url, "schema/1");
+        assert_eq!(
+            str_attr(&batch.entries[1].resource, "service.name").as_deref(),
+            Some("g1")
+        );
+    }
+}
