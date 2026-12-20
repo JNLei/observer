@@ -14,6 +14,12 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
 cargo build --locked --workspace
 
+# Feature-gated crash/fault suites (off by default; must run here so CI and the
+# developer gate actually exercise the SIGKILL crash evidence and injected
+# commit/sync faults).
+cargo clippy --locked -p observer-ingest-log --all-targets --features failpoints -- -D warnings
+cargo test --locked -p observer-ingest-log --features failpoints
+
 # Go 1.27.4, exactly. PATH first (the standard/CI install), then the isolated
 # workspace-local toolchain; otherwise fail closed (Go checks are not optional).
 pick_go() {
