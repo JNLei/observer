@@ -21,6 +21,7 @@ import contextlib
 import hashlib
 import json
 import os
+import sqlite3
 from http import client as http_client
 from pathlib import Path
 import secrets
@@ -108,6 +109,30 @@ def digest(path):
     return sha.hexdigest()
 
 
+def observe_held(state_dir, signal="logs"):
+    """Number of durably held batches (state=1) in the observe ingest log."""
+    db = Path(state_dir) / f"{signal}.sqlite"
+    if not db.exists():
+        return 0
+    conn = sqlite3.connect(str(db))
+    try:
+        return conn.execute("SELECT COUNT(*) FROM batches WHERE state = 1").fetchone()[0]
+    finally:
+        conn.close()
+
+
+def observe_pending(state_dir, signal="logs"):
+    """Number of pending batches (state=0) in the observe ingest log."""
+    db = Path(state_dir) / f"{signal}.sqlite"
+    if not db.exists():
+        return 0
+    conn = sqlite3.connect(str(db))
+    try:
+        return conn.execute("SELECT COUNT(*) FROM batches WHERE state = 0").fetchone()[0]
+    finally:
+        conn.close()
+
+
 class Child:
     def __init__(self, name, argv, env, log_dir, out_log):
         self.name = name
@@ -148,7 +173,8 @@ class ArmB:
         subprocess.run([self.observe, "init", str(state_dir)], check=True,
                        stdout=subprocess.DEVNULL)
 
-    def start_serve(self, state_dir, port, sink_port, log_dir, out_log, synth=True, no_redact=True):
+    def start_serve(self, state_dir, port, sink_port, log_dir, out_log, synth=True, no_redact=True,
+                    stamp=True):
         env = dict(os.environ)
         env["OBSERVE_LISTEN"] = f"127.0.0.1:{port}"
         env["OBSERVE_SINK_LOGS"] = f"http://127.0.0.1:{sink_port}/v1/logs"
@@ -157,6 +183,9 @@ class ArmB:
             env["OBSERVE_SYNTHETIC_SPANS"] = "1"
         if no_redact:
             env["OBSERVE_NO_REDACT"] = "1"
+        if stamp:
+            # Arm-B identity: stamp authority-derived tenant + batch/ordinal IDs.
+            env["OBSERVE_STAMP_IDENTITY"] = "1"
         return Child("observe", [self.observe, "serve", str(state_dir)], env, log_dir, out_log)
 
     def provision(self, port, state_dir, tenants):
@@ -178,7 +207,8 @@ class ArmB:
 
     def start_sink(self, sink_db, sink_port, ctrl_port, mode, run_id, log_dir, out_log):
         argv = [self.p1, "sink", "--db", str(sink_db), "--listen", f"127.0.0.1:{sink_port}",
-                "--control", f"127.0.0.1:{ctrl_port}", "--mode", mode, "--run", run_id]
+                "--control", f"127.0.0.1:{ctrl_port}", "--mode", mode, "--run", run_id,
+                "--trust-stamps"]
         return Child("sink", argv, dict(os.environ), log_dir, out_log)
 
     # -- generator + reconcile ----------------------------------------------
@@ -192,8 +222,8 @@ class ArmB:
         subprocess.run(argv, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                        timeout=300)
 
-    def reconcile(self, seed, run_id, ledgers, sink_db, out):
-        argv = [self.p1, "reconcile", "--seed", str(seed), "--arm", "b", "--run", run_id,
+    def reconcile(self, seed, run_id, ledgers, sink_db, out, arm="b-stamped"):
+        argv = [self.p1, "reconcile", "--seed", str(seed), "--arm", arm, "--run", run_id,
                 "--db", str(sink_db), "--output", str(out)]
         for l in ledgers:
             argv += ["--ledger", str(l)]
@@ -219,16 +249,26 @@ def run(args):
     ab = ArmB(args.observe, args.bin)
     out_dir = args.out
     out_dir.mkdir(parents=True, exist_ok=True)
+    # Metadata only: a disposable (git-less) copy must still run the trials.
+    def git_meta():
+        try:
+            head = subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "HEAD"],
+                                           text=True).strip()
+            status = subprocess.check_output(["git", "-C", str(ROOT), "status", "--short"],
+                                             text=True)
+            return head, status
+        except (subprocess.CalledProcessError, FileNotFoundError, OSError):
+            return "unknown", "unknown"
+    git_head, git_status = git_meta()
     result = {"mode": "arm-b", "seed": args.seed, "records": args.records, "batch": args.batch,
               "metadata": {
-                  "git_head": subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "HEAD"],
-                                                      text=True).strip(),
-                  "git_status": subprocess.check_output(["git", "-C", str(ROOT), "status", "--short"],
-                                                        text=True),
+                  "git_head": git_head,
+                  "git_status": git_status,
                   "observe_sha256": digest(Path(args.observe)),
                   "p1_bench_sha256": digest(Path(args.bin)),
                   "config": {"capture": "full", "redaction": "none (OBSERVE_NO_REDACT)",
                              "span_window": "synthetic (OBSERVE_SYNTHETIC_SPANS)",
+                             "identity": "stamped (OBSERVE_STAMP_IDENTITY, sink --trust-stamps, reconcile b-stamped)",
                              "sink": "p1-bench durable SQLite sink, mode per trial"},
               },
               "trials": []}
@@ -343,7 +383,8 @@ def run(args):
             sink.stop()
     add("fault/blocked-sink", run)
 
-    # --- 3. revoke while blocked -------------------------------------------
+    # --- 3. revoke while blocked (B3): durable held identity, restart, and a
+    # positive unrelated-tenant control.
     trial_dir = Path(tempfile.mkdtemp(prefix="p1b-revoke-", dir=out_dir))
     run_id = f"b-{args.seed}-{secrets.token_hex(4)}"
     state_dir = trial_dir / "state"
@@ -353,6 +394,7 @@ def run(args):
     run = {"trial": "revoke-while-blocked", "run_id": run_id, "dir": str(trial_dir)}
     sink = observe = None
     ledgers = []
+    batches = -(-args.records // args.batch)
     try:
         ab.init_state(state_dir)
         sink = ab.start_sink(sink_db, sink_port, ctrl_port, "ok", run_id, trial_dir,
@@ -360,27 +402,70 @@ def run(args):
         wait_for(lambda: sink.alive() and control(ctrl_port, "version") != "", "sink ready")
         observe = ab.start_serve(state_dir, obs_port, sink_port, trial_dir, trial_dir / "observe.log")
         wait_for(lambda: observe.alive() and port_open(obs_port), "observe ready")
-        owner, creds = ab.provision(obs_port, state_dir, ("a",))
+        owner, creds = ab.provision(obs_port, state_dir, ("a", "b"))
         assert control(ctrl_port, "mode block").startswith("mode=block")
         ledger = trial_dir / "ledger-a-logs.jsonl"
         ab.run_gen(run_id, args.seed, "a", "logs", args.records, args.batch, obs_port, ledger,
                    creds["a"][0])
         ledgers.append(ledger)
-        # Revoke while the sink is blocked: the committed batches are held.
+        outcomes = {}
+        for line in ledger.read_text().splitlines():
+            d = json.loads(line)
+            if d.get("kind") == "result":
+                outcomes[d["outcome"]] = outcomes.get(d["outcome"], 0) + 1
+        assert outcomes.get("success", 0) == batches, f"local ACK while blocked: {outcomes}"
+        # Revoke while the sink is blocked: the committed batches must be held.
         status, _ = http_json(obs_port, "DELETE",
                               f"/api/v1/tenants/a/credentials/{creds['a'][1]}", owner)
         assert status == 204, f"revoke status {status}"
-        assert control(ctrl_port, "mode ok").startswith("mode=ok")
-        time.sleep(2.0)  # settle: consumer must not deliver the held batch
+        # Wait past the retry opportunity (request timeout + backoff): poll the
+        # durable ingest log until every a batch is Held.
+        wait_for(lambda: observe_held(state_dir, "logs") == batches,
+                 "a batches durably held", seconds=60)
+        held_before = observe_held(state_dir, "logs")
+        assert held_before == batches, f"held before restart: {held_before}/{batches}"
+        assert observe_pending(state_dir, "logs") == 0
         counts = json.loads(control(ctrl_port, "counts"))
+        assert counts.get("committed", 0) == 0, "revoked data leaked before restart"
+
+        # Kill, restart, and re-assert the held identity survives the reopen.
+        observe.stop(signal.SIGKILL)
+        observe = ab.start_serve(state_dir, obs_port, sink_port, trial_dir, trial_dir / "observe2.log")
+        wait_for(lambda: observe.alive() and port_open(obs_port), "observe restart")
+        wait_for(lambda: observe_held(state_dir, "logs") == batches,
+                 "held identity survives restart", seconds=20)
+        held_after = observe_held(state_dir, "logs")
+        counts = json.loads(control(ctrl_port, "counts"))
+        assert counts.get("committed", 0) == 0, "revoked data leaked after restart"
+
+        # Positive control: unblock and ingest an unrelated tenant b; it must
+        # deliver fully while a's held data is never sent.
+        assert control(ctrl_port, "mode ok").startswith("mode=ok")
+        ledger_b = trial_dir / "ledger-b-logs.jsonl"
+        ab.run_gen(run_id, args.seed, "b", "logs", args.records, args.batch, obs_port, ledger_b,
+                   creds["b"][0])
+        ledgers.append(ledger_b)
+        counts = ab.drain(ctrl_port, args.records)
+        tenants = json.loads(control(ctrl_port, "tenants"))
+        delivered_tenants = {t for t, _ in tenants}
+        assert "a" not in delivered_tenants, f"revoked tenant a leaked: {tenants}"
+        assert observe_held(state_dir, "logs") == batches, "a held identity changed"
         verdict = ab.reconcile(args.seed, run_id, ledgers, sink_db, trial_dir / "verdict.json")
-        # Safe refusal: revoked data is accepted locally but never delivered.
-        committed = counts.get("committed", 0)
-        run.update(ok=(committed == 0), sink_committed=committed,
-                   acked_missing=len(verdict["acked_missing"]),
-                   intent=verdict["intent_record_count"], clean=ab.clean(verdict),
-                   verdict=verdict)
-        if committed != 0:
+        a_missing = len([k for k in verdict["acked_missing"] if k.startswith("a/")])
+        b_missing = len([k for k in verdict["acked_missing"] if k.startswith("b/")])
+        b_clean = (not any(k.startswith("b/") for k in verdict["corrupt"])
+                   and not any(k.startswith("b/") for k in verdict["duplicate_deliveries"])
+                   and not any(k.startswith("b/") for k in verdict["a3_transform_mismatch"]))
+        ok = (counts.get("committed", 0) == args.records
+              and a_missing == args.records
+              and b_missing == 0
+              and b_clean
+              and "a" not in delivered_tenants)
+        run.update(ok=ok, held_before=held_before, held_after=held_after,
+                   sink_committed=counts.get("committed", 0),
+                   a_acked_missing=a_missing, intent=verdict["intent_record_count"],
+                   delivered_tenants=tenants, clean=ab.clean(verdict), verdict=verdict)
+        if not ok:
             failed = True
     except Exception as exc:  # noqa: BLE001
         failed = True

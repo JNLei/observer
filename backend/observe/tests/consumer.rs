@@ -7,7 +7,7 @@ mod common;
 use common::*;
 use observer_ingest_log::{BatchState, IngestLog, StoredBatch};
 use observer_observe::{
-    authority::{Capture, Key},
+    authority::{Action, Capture, CredentialConfig, Key, TenantConfig},
     consumer::{self, ConsumerConfig, ConsumerStats, Signal},
     ingest::App,
     Config,
@@ -205,6 +205,26 @@ async fn run_to_drain(app: &Arc<App>, url: String) -> ConsumerStats {
     handle.await.unwrap()
 }
 
+/// Run the logs consumer until it stops (fail-closed terminal outcome) or a
+/// deadline passes, then shut it down and return its stats.
+async fn run_until_stopped(app: &Arc<App>, url: String) -> ConsumerStats {
+    let (tx, rx) = watch::channel(false);
+    let handle = tokio::spawn(consumer::run(
+        Signal::Logs,
+        app.logs().clone(),
+        app.authority().clone(),
+        url,
+        fast_cfg(),
+        rx,
+    ));
+    let stats = tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("consumer did not stop within deadline")
+        .unwrap();
+    let _ = tx.send(true);
+    stats
+}
+
 /// Run the logs consumer for a bounded wall-clock, then shut it down and
 /// return its stats (for non-draining, backoff scenarios).
 async fn run_briefly(app: &Arc<App>, url: String, wait: Duration) -> ConsumerStats {
@@ -324,7 +344,7 @@ async fn ambiguous_drop_reply_is_not_retired() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn partial_success_is_terminal_and_not_retried() {
+async fn partial_success_is_preserved_and_fails_closed() {
     let dir = TempDir::new();
     let p = provision(&dir.0, Capture::Full);
     let (port, app) = spawn(&dir.0, Config::default()).await;
@@ -333,18 +353,23 @@ async fn partial_success_is_terminal_and_not_retried() {
     *sink.mode.lock().await = SinkMode::Partial(1);
 
     let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
-    let stats = run_to_drain(&app, url).await;
+    let stats = run_until_stopped(&app, url).await;
 
-    assert_eq!(stats.partial, 2);
-    assert_eq!(stats.dispatched, 2);
-    assert_eq!(stats.retired, 2);
-    // Never retried: exactly one request per batch.
-    assert_eq!(sink.requests.load(Ordering::SeqCst), 2);
-    assert!(drained(app.logs().as_ref()));
+    // The first batch is dispatched once, preserved (held) and the consumer
+    // fails closed: the second batch is never dispatched.
+    assert_eq!(stats.dispatched, 1);
+    assert_eq!(stats.partial, 1);
+    assert_eq!(stats.terminal_held, 1);
+    assert_eq!(stats.retired, 0);
+    // Never retried: exactly one request.
+    assert_eq!(sink.requests.load(Ordering::SeqCst), 1);
+    let batches = app.logs().read(0, usize::MAX).unwrap();
+    assert_eq!(batches[0].state, BatchState::Held);
+    assert_eq!(batches[1].state, BatchState::Pending);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn permanent_rejection_is_terminal_and_not_retried() {
+async fn permanent_rejection_is_preserved_and_fails_closed() {
     let dir = TempDir::new();
     let p = provision(&dir.0, Capture::Full);
     let (port, app) = spawn(&dir.0, Config::default()).await;
@@ -353,12 +378,15 @@ async fn permanent_rejection_is_terminal_and_not_retried() {
     *sink.mode.lock().await = SinkMode::Serve400;
 
     let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
-    let stats = run_to_drain(&app, url).await;
+    let stats = run_until_stopped(&app, url).await;
 
     assert_eq!(stats.permanent, 1);
+    assert_eq!(stats.terminal_held, 1);
     assert_eq!(stats.dispatched, 0);
+    assert_eq!(stats.retired, 0);
     assert_eq!(sink.requests.load(Ordering::SeqCst), 1);
-    assert!(drained(app.logs().as_ref()));
+    let batches = app.logs().read(0, usize::MAX).unwrap();
+    assert_eq!(batches[0].state, BatchState::Held);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

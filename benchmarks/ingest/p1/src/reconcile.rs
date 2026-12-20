@@ -286,6 +286,11 @@ pub fn reconcile(
     }
 
     let is_a3 = arm == "a3";
+    // Arm B with the consumer's identity stamps: typed fidelity is checked in
+    // full (no redaction masking) but the trusted tenant and record-ID checks
+    // still apply, so a client-claimed tenant or an unstable/missing record ID
+    // is flagged instead of silently passing.
+    let is_stamped = arm == "b-stamped";
     // Per-delivery checks: duplicates, corruption, redaction, transform, parents.
     let mut dup_seen: HashSet<(String, String, u64)> = HashSet::new();
     let mut corrupt_seen: HashSet<(String, String, u64)> = HashSet::new();
@@ -317,6 +322,11 @@ pub fn reconcile(
                     .map(|s| strip_a3(&mask_a3(s, &raw_secret, canary))),
                 Some(strip_a3(&mask_a3(&expected, &raw_secret, canary))),
             )
+        } else if is_stamped {
+            // Full typed fidelity; only the stamp keys (and any redaction.*
+            // markers) are stripped so the stamps themselves are not compared.
+            // `bench.tenant` stays, so a wrong client claim diverges here.
+            (stored.as_ref().map(strip_a3), Some(strip_a3(&expected)))
         } else {
             (stored.clone(), Some(expected.clone()))
         };
@@ -331,6 +341,9 @@ pub fn reconcile(
             if raw.contains(&raw_secret) || raw.contains(record::RESOURCE_CANARY) {
                 v.redaction_breach.push(key(&d.tenant, &d.signal, d.seq));
             }
+        }
+
+        if is_a3 || is_stamped {
             // The trusted tenant stamp must agree with the stored tenant and a
             // stable record ID must be present (read from the dedicated column).
             let observer = stored
@@ -351,7 +364,8 @@ pub fn reconcile(
                 }
             }
         } else if !d.content.contains(&raw_secret) || !d.content.contains(record::RESOURCE_CANARY) {
-            // Secret or resource canary altered/dropped outside the A3 arm.
+            // Secret or resource canary altered/dropped outside the A3/arm-B
+            // stamped arms.
             v.corrupt.push(key(&d.tenant, &d.signal, d.seq));
             corrupt_seen.insert(id.clone());
         }

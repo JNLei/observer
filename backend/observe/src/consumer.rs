@@ -32,6 +32,13 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
 
+/// Reserved record-attribute keys stamped by the I3b consumer (benchmark
+/// opt-in). The client can claim these, so the consumer always overwrites
+/// them; the sink and reconciler treat them as authority-derived, never as
+/// client-controlled claims. Strings match the p1-bench rig contract.
+pub const TRUSTED_TENANT_KEY: &str = "observer.tenant";
+pub const RECORD_ID_KEY: &str = "bench.record_id";
+
 /// Which signal a consumer drains. Drives only the sink path and labels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Signal {
@@ -67,6 +74,12 @@ pub struct ConsumerConfig {
     pub backoff_max: Duration,
     /// Whole-request deadline (connect + send + response).
     pub request_timeout: Duration,
+    /// Stamp every replayed record with the authority-derived tenant name and
+    /// a stable `batch_id + ordinal` record ID, overwriting any client-supplied
+    /// claim. Benchmark opt-in (arm B fidelity/identity runs); off by default.
+    pub stamp_identity: bool,
+    /// Maximum sink response body bytes collected for classification.
+    pub max_response_bytes: usize,
 }
 
 impl Default for ConsumerConfig {
@@ -77,6 +90,8 @@ impl Default for ConsumerConfig {
             backoff_min: Duration::from_millis(50),
             backoff_max: Duration::from_secs(30),
             request_timeout: Duration::from_secs(5),
+            stamp_identity: false,
+            max_response_bytes: 64 * 1024,
         }
     }
 }
@@ -123,6 +138,9 @@ pub struct ConsumerStats {
     pub ambiguous: u64,
     pub held_skipped: u64,
     pub revoked_held: u64,
+    /// A partial/permanent/corrupt batch was preserved (held) and the consumer
+    /// failed closed, rather than being retired or blindly replayed.
+    pub terminal_held: u64,
     pub corrupt: u64,
     pub authority_errors: u64,
     pub log_errors: u64,
@@ -161,6 +179,7 @@ pub async fn run(
             continue;
         }
         let mut blocked_retry: Option<Option<Duration>> = None;
+        let attempts_before = attempts(&stats);
         for batch in page {
             if *shutdown.borrow() {
                 break;
@@ -178,27 +197,50 @@ pub async fn run(
                     blocked_retry = Some(retry_after);
                     break;
                 }
+                Step::Stop => return stats,
             }
         }
         if let Some(retry_after) = blocked_retry {
-            // Honour an explicit Retry-After (429/503) when the sink sends one;
+            // Honour an explicit Retry-After (429/503) when the sink sends one,
+            // clamped to the backoff floor so `Retry-After: 0` cannot hot-loop;
             // otherwise fall back to the exponential schedule.
-            sleep(retry_after.unwrap_or(backoff), &mut shutdown).await;
+            let wait = retry_delay(retry_after, backoff, cfg.backoff_min);
+            sleep(wait, &mut shutdown).await;
             backoff =
                 retry_after.map_or_else(|| (backoff * 2).min(cfg.backoff_max), |_| cfg.backoff_min);
+        } else if attempts(&stats) == attempts_before {
+            // The page dispatched nothing and did not block (a page of held
+            // skips): pause before re-reading so a held tail cannot spin a core.
+            sleep(cfg.poll_interval, &mut shutdown).await;
         }
     }
     stats
 }
 
+/// Total sink dispatch attempts made so far (every network attempt counts).
+fn attempts(s: &ConsumerStats) -> u64 {
+    s.dispatched + s.partial + s.permanent + s.retryable + s.ambiguous
+}
+
+/// The delay before the next attempt: an explicit `Retry-After` is honoured but
+/// clamped to the backoff floor, so `Retry-After: 0` cannot cause a hot retry
+/// loop.
+fn retry_delay(retry_after: Option<Duration>, backoff: Duration, floor: Duration) -> Duration {
+    retry_after.unwrap_or(backoff).max(floor)
+}
+
 /// One batch's handling result.
 enum Step {
-    /// The batch reached a terminal outcome (delivered/held/rejected) or was
-    /// skipped; advance the read cursor past it.
+    /// The batch reached a terminal outcome (delivered/held/skipped) or was
+    /// skipped; advance the read cursor strictly past it (`position + 1`,
+    /// because [`SqliteLog::read`] is inclusive on `from`).
     Advance(Position),
     /// Retryable or ambiguous: keep the cursor and retry later. `Some(d)`
     /// carries a sink-provided `Retry-After` delay.
     Block(Option<Duration>),
+    /// Fail closed: a partial/permanent/corrupt batch was preserved (held) and
+    /// this signal's consumer stops, so nothing is blindly replayed.
+    Stop,
 }
 
 async fn read_page(
@@ -222,11 +264,12 @@ async fn process(
     batch: &StoredBatch,
     stats: &mut ConsumerStats,
 ) -> Step {
-    // Held batches are retained, never sent and never retired. Advancing past
-    // them loses nothing: they stay in the log (retirement excludes held rows).
+    // Held batches are retained, never sent and never retired. Advancing
+    // strictly past them (`position + 1`) loses nothing: they stay in the log
+    // and retirement excludes held rows.
     if batch.state == BatchState::Held {
         stats.held_skipped += 1;
-        return Step::Advance(batch.position);
+        return Step::Advance(batch.position + 1);
     }
 
     // Recheck the credential before dispatch: a credential revoked after the
@@ -234,15 +277,20 @@ async fn process(
     match authority.credential_active(batch.tenant, batch.credential) {
         Ok(true) => {}
         Ok(false) => {
-            // Hold idempotently, then skip. Never send revoked data.
+            // Hold idempotently, then skip. Never send revoked data. A failed
+            // hold must not advance the cursor (a later prefix retire would
+            // otherwise erase this still-pending revoked row).
             match hold(log, batch.tenant, batch.credential, batch.position).await {
-                Ok(_) => stats.revoked_held += 1,
+                Ok(_) => {
+                    stats.revoked_held += 1;
+                    return Step::Advance(batch.position + 1);
+                }
                 Err(e) => {
                     stats.log_errors += 1;
                     eprintln!("observe consumer {}: hold failed: {e:?}", signal.name());
+                    return Step::Block(None);
                 }
             }
-            return Step::Advance(batch.position);
         }
         Err(e) => {
             // Indeterminate authority read: do not send, do not drop.
@@ -265,9 +313,9 @@ async fn process(
                 signal.name(),
                 batch.position
             );
-            // Unusable and unrecoverable: retire so it cannot wedge the cursor.
-            let _ = retire(log, batch.position).await;
-            return Step::Advance(batch.position);
+            // Preserve and fail closed: hold the corrupt batch so it is never
+            // re-dispatched, never retired, and visible as Held.
+            return hold_terminal(log, batch, stats, signal).await;
         }
     };
 
@@ -275,14 +323,18 @@ async fn process(
         Outcome::Success => {
             stats.dispatched += 1;
             match retire(log, batch.position).await {
-                Ok(_) => stats.retired += 1,
+                Ok(_) => {
+                    stats.retired += 1;
+                    Step::Advance(batch.position + 1)
+                }
                 Err(e) => {
+                    // Delivered but not retired: keep the cursor so the retire
+                    // is retried rather than silently dropping the row.
                     stats.log_errors += 1;
                     eprintln!("observe consumer {}: retire failed: {e:?}", signal.name());
-                    return Step::Block(None);
+                    Step::Block(None)
                 }
             }
-            Step::Advance(batch.position)
         }
         Outcome::Partial { rejected } => {
             // Terminal: never retried. The rejected count is surfaced.
@@ -294,15 +346,7 @@ async fn process(
                 batch.position,
                 rejected
             );
-            match retire(log, batch.position).await {
-                Ok(_) => stats.retired += 1,
-                Err(e) => {
-                    stats.log_errors += 1;
-                    eprintln!("observe consumer {}: retire failed: {e:?}", signal.name());
-                    return Step::Block(None);
-                }
-            }
-            Step::Advance(batch.position)
+            hold_terminal(log, batch, stats, signal).await
         }
         Outcome::Permanent { status } => {
             stats.permanent += 1;
@@ -311,10 +355,7 @@ async fn process(
                 signal.name(),
                 batch.position
             );
-            // Terminal; never retried. Retire so the cursor advances and the
-            // rejection is exposed rather than wedging the drain.
-            let _ = retire(log, batch.position).await;
-            Step::Advance(batch.position)
+            hold_terminal(log, batch, stats, signal).await
         }
         Outcome::Retryable {
             status,
@@ -338,6 +379,98 @@ async fn process(
             Step::Block(None)
         }
     }
+}
+
+/// Preserve a terminal non-success batch (partial, permanent or corrupt) and
+/// fail closed. Holds the batch so it is retained, never re-dispatched and
+/// never erased by a later prefix retirement; then stops the consumer. A failed
+/// hold keeps the cursor put (retry the hold) rather than dropping the row.
+async fn hold_terminal(
+    log: &Arc<SqliteLog>,
+    batch: &StoredBatch,
+    stats: &mut ConsumerStats,
+    signal: Signal,
+) -> Step {
+    match hold(log, batch.tenant, batch.credential, batch.position).await {
+        Ok(_) => {
+            stats.terminal_held += 1;
+            Step::Stop
+        }
+        Err(e) => {
+            stats.log_errors += 1;
+            eprintln!(
+                "observe consumer {}: terminal hold failed for batch {}: {e:?}",
+                signal.name(),
+                batch.position
+            );
+            Step::Block(None)
+        }
+    }
+}
+
+/// Stamp each replayed record with the authority-derived tenant name and a
+/// stable `batch_id + ordinal` record ID, overwriting any client-supplied
+/// claim of the reserved keys. Ordinal is the record's position in the
+/// sanitized request, so replay reuses the identical ID.
+fn stamp_identity(
+    signal: u8,
+    request: &[u8],
+    tenant_name: &str,
+    batch_id: &[u8; 16],
+) -> Result<Vec<u8>> {
+    match signal {
+        stored::SIGNAL_LOGS => {
+            let mut req = ExportLogsServiceRequest::decode(request).map_err(|_| Error::Internal)?;
+            let mut ordinal = 0u64;
+            for rl in &mut req.resource_logs {
+                for sl in &mut rl.scope_logs {
+                    for rec in &mut sl.log_records {
+                        set_attr(&mut rec.attributes, TRUSTED_TENANT_KEY, tenant_name);
+                        set_attr(
+                            &mut rec.attributes,
+                            RECORD_ID_KEY,
+                            &stored::record_id(batch_id, ordinal),
+                        );
+                        ordinal += 1;
+                    }
+                }
+            }
+            Ok(req.encode_to_vec())
+        }
+        stored::SIGNAL_SPANS => {
+            let mut req =
+                ExportTraceServiceRequest::decode(request).map_err(|_| Error::Internal)?;
+            let mut ordinal = 0u64;
+            for rs in &mut req.resource_spans {
+                for ss in &mut rs.scope_spans {
+                    for span in &mut ss.spans {
+                        set_attr(&mut span.attributes, TRUSTED_TENANT_KEY, tenant_name);
+                        set_attr(
+                            &mut span.attributes,
+                            RECORD_ID_KEY,
+                            &stored::record_id(batch_id, ordinal),
+                        );
+                        ordinal += 1;
+                    }
+                }
+            }
+            Ok(req.encode_to_vec())
+        }
+        _ => Err(Error::Internal),
+    }
+}
+
+/// Overwrite a record attribute with the given string value, removing any
+/// client-supplied entry under the same (reserved) key first.
+fn set_attr(attrs: &mut Vec<KeyValue>, key: &str, value: &str) {
+    attrs.retain(|kv| kv.key != key);
+    attrs.push(KeyValue {
+        key: key.to_string(),
+        key_strindex: 0,
+        value: Some(AnyValue {
+            value: Some(AnyValueKind::StringValue(value.to_string())),
+        }),
+    });
 }
 
 async fn retire(log: &Arc<SqliteLog>, position: Position) -> Result<()> {
@@ -374,14 +507,19 @@ async fn sleep(d: Duration, shutdown: &mut watch::Receiver<bool>) {
 // HTTP dispatch
 // ---------------------------------------------------------------------------
 
-async fn dispatch_once(url: &str, body: &[u8], timeout: Duration) -> Outcome {
-    match tokio::time::timeout(timeout, dispatch_inner(url, body)).await {
+async fn dispatch_once(
+    url: &str,
+    body: &[u8],
+    timeout: Duration,
+    max_response_bytes: usize,
+) -> Outcome {
+    match tokio::time::timeout(timeout, dispatch_inner(url, body, max_response_bytes)).await {
         Err(_) => Outcome::Ambiguous,
         Ok(outcome) => outcome,
     }
 }
 
-async fn dispatch_inner(url: &str, body: &[u8]) -> Outcome {
+async fn dispatch_inner(url: &str, body: &[u8], max_response_bytes: usize) -> Outcome {
     let uri: Uri = match url.parse() {
         Ok(u) => u,
         Err(_) => return Outcome::Ambiguous,
@@ -427,17 +565,20 @@ async fn dispatch_inner(url: &str, body: &[u8]) -> Outcome {
         }
     };
     let outcome = match sender.send_request(req).await {
-        Ok(resp) => classify(resp).await,
+        Ok(resp) => classify(resp, max_response_bytes).await,
         Err(_) => Outcome::Ambiguous,
     };
     transport.abort_all();
     outcome
 }
 
-async fn classify(resp: Response<Incoming>) -> Outcome {
+async fn classify(resp: Response<Incoming>, max_response_bytes: usize) -> Outcome {
     let status = resp.status().as_u16();
     let retry_after = parse_retry_after(resp.headers());
-    let body = match http_body_util::BodyExt::collect(resp.into_body()).await {
+    // Bound the response body (loopback sink replies are tiny; a pathological
+    // or malicious reply must not grow memory unboundedly).
+    let limited = http_body_util::Limited::new(resp.into_body(), max_response_bytes);
+    let body = match http_body_util::BodyExt::collect(limited).await {
         Ok(b) => b.to_bytes(),
         Err(_) => Bytes::new(),
     };
@@ -446,16 +587,14 @@ async fn classify(resp: Response<Incoming>) -> Outcome {
             Some(0) | None => Outcome::Success,
             Some(n) => Outcome::Partial { rejected: n },
         },
-        // 429 is a retryable rate limit, not a permanent 4xx; honour Retry-After.
-        429 => Outcome::Retryable {
+        // OTLP retry set: 429 (rate limit) and 502/503/504 (gateway/overload).
+        // Everything else is terminal; never retried.
+        429 | 502 | 503 | 504 => Outcome::Retryable {
             status,
             retry_after,
         },
         400..=499 => Outcome::Permanent { status },
-        500..=599 => Outcome::Retryable {
-            status,
-            retry_after,
-        },
+        500..=599 => Outcome::Permanent { status },
         _ => Outcome::Ambiguous,
     }
 }

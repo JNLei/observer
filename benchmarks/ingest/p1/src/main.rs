@@ -88,6 +88,7 @@ fn main() -> Result<()> {
             tenant_a: one(&flags, "tenant-a"),
             tenant_b: one(&flags, "tenant-b"),
             reject_modulus: parse(&flags, "reject-modulus", 0u64)?,
+            trust_stamps: flags.contains_key("trust-stamps"),
         })),
         "reconcile" => {
             let seed: u64 = parse(&flags, "seed", 0)?;

@@ -75,6 +75,10 @@ fn run() -> Result<()> {
     // graceful shutdown. Absent -> intake-only (I3a behaviour preserved).
     let sink_logs = env::var("OBSERVE_SINK_LOGS").ok();
     let sink_spans = env::var("OBSERVE_SINK_SPANS").ok();
+    let consumer_cfg = consumer::ConsumerConfig {
+        stamp_identity: env::var_os("OBSERVE_STAMP_IDENTITY").is_some(),
+        ..consumer::ConsumerConfig::default()
+    };
 
     runtime.block_on(async {
         let listener = TcpListener::bind(addr).await?;
@@ -83,35 +87,47 @@ fn run() -> Result<()> {
         let mut consumers = Vec::new();
         if let Some(url) = sink_logs {
             require_loopback_url(&url)?;
-            consumers.push(tokio::spawn(consumer::run(
-                consumer::Signal::Logs,
-                app.logs().clone(),
-                app.authority().clone(),
-                url,
-                consumer::ConsumerConfig::default(),
-                shutdown_rx.clone(),
-            )));
+            consumers.push((
+                "logs",
+                tokio::spawn(consumer::run(
+                    consumer::Signal::Logs,
+                    app.logs().clone(),
+                    app.authority().clone(),
+                    url,
+                    consumer_cfg.clone(),
+                    shutdown_rx.clone(),
+                )),
+            ));
         }
         if let Some(url) = sink_spans {
             require_loopback_url(&url)?;
-            consumers.push(tokio::spawn(consumer::run(
-                consumer::Signal::Spans,
-                app.spans().clone(),
-                app.authority().clone(),
-                url,
-                consumer::ConsumerConfig::default(),
-                shutdown_rx.clone(),
-            )));
+            consumers.push((
+                "spans",
+                tokio::spawn(consumer::run(
+                    consumer::Signal::Spans,
+                    app.spans().clone(),
+                    app.authority().clone(),
+                    url,
+                    consumer_cfg.clone(),
+                    shutdown_rx.clone(),
+                )),
+            ));
         }
         let server = tokio::spawn(async move {
             let _ = ingest::serve(listener, app).await;
         });
         wait_for_shutdown().await;
         let _ = shutdown_tx.send(true);
-        for c in consumers {
-            let _ = c.await;
+        // Stop accepting at once so SIGTERM terminates the process; consumers
+        // finish at most one in-flight dispatch (bounded by request_timeout)
+        // and any outstanding batches stay durably committed in the log.
+        server.abort();
+        for (name, c) in consumers {
+            match c.await {
+                Ok(stats) => eprintln!("observe consumer {name}: {stats:?}"),
+                Err(e) => eprintln!("observe consumer {name}: task failed: {e}"),
+            }
         }
-        let _ = server.await;
         Ok(())
     })
 }
