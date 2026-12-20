@@ -1,0 +1,166 @@
+//! Observer P1 increment I3a: authenticated, bounded OTLP/HTTP intake for
+//! logs and spans, committed through the I2 durable ingest log (`local_sync`)
+//! before any acknowledgement.
+//!
+//! # Scope (local-only)
+//!
+//! This crate owns the admission boundary only. It is deliberately **not** a
+//! delivery loop and **not** a sink:
+//!
+//! * authenticate, resolve tenant/credential/capture policy from the authority;
+//! * bound connections, bodies, decompression, decode depth/time/bytes before
+//!   allocation, per tenant and globally;
+//! * decode OTLP logs/spans (protobuf and JSON), validate, redact by capture
+//!   policy, and commit the sanitized batch to a per-signal `SqliteLog`;
+//! * reply with OTLP success / partial-success / 4xx / 429 / 503 semantics.
+//!
+//! There is **no consumer, no adapter, no sink and no delivery** in I3a: a
+//! 200 means *durably committed to the local ingest log*, never *indexed or
+//! searchable*. Those follow in I3b/I4. See `docs/implementation/otlp-intake.md`.
+//!
+//! # Trust boundary
+//!
+//! Tenant, credential and capture-policy version come only from the authority.
+//! No client attribute or header is ever trusted to choose a tenant.
+//!
+//! # Security
+//!
+//! * Default-deny: an unknown, malformed or revoked bearer is refused (401).
+//! * Credentials are stored as SHA-256 digests; raw tokens exist only in
+//!   operator-private files (mode 0600) and the one-time issue response.
+//! * Redaction/capture runs before any persistence; no secret, error text or
+//!   diagnostic carries raw payload bytes.
+
+pub mod admission;
+pub mod api;
+pub mod authority;
+pub mod capture;
+pub mod ingest;
+pub mod otlp;
+pub mod otlp_json;
+pub mod stored;
+
+use std::fmt;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+pub use authority::{
+    Action, Authority, Capture, Credential, CredentialConfig, Grant, Key, TenantConfig,
+};
+
+/// Unified intake error. Every variant maps to one HTTP status; messages are
+/// deliberately terse and never contain payload bytes or secrets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error {
+    /// Malformed request: undecodable body, bad headers, bad IDs.
+    Invalid,
+    /// Missing, malformed, unknown or revoked bearer (or guard-barred commit).
+    Unauthenticated,
+    /// Authenticated but not permitted for the action.
+    Denied,
+    /// Unknown management resource.
+    Missing,
+    /// Management resource already exists.
+    Conflict,
+    /// Body read exceeded its deadline.
+    ReadTimeout,
+    /// Compressed body or decoded payload over its limit.
+    TooLarge,
+    /// Unsupported content type or encoding.
+    Media,
+    /// Tenant admission or retained-byte quota exhausted (429).
+    QuotaExceeded,
+    /// Global admission, capacity, I/O, overload or ambiguous-commit (503).
+    Unavailable,
+    /// Internal error (500); the client cannot fix it.
+    Internal,
+}
+
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+impl Error {
+    pub fn status(self) -> (u16, &'static str) {
+        match self {
+            Error::Invalid => (400, "invalid_request"),
+            Error::Unauthenticated => (401, "denied"),
+            Error::Denied => (403, "denied"),
+            Error::Missing => (404, "not_found"),
+            Error::Conflict => (409, "conflict"),
+            Error::ReadTimeout => (408, "body_timeout"),
+            Error::TooLarge => (413, "request_limit"),
+            Error::Media => (415, "unsupported_media"),
+            Error::QuotaExceeded => (429, "capacity"),
+            Error::Unavailable => (503, "unavailable"),
+            Error::Internal => (500, "internal_error"),
+        }
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}", self)
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<rusqlite::Error> for Error {
+    fn from(_: rusqlite::Error) -> Self {
+        Error::Internal
+    }
+}
+
+impl From<std::io::Error> for Error {
+    fn from(_: std::io::Error) -> Self {
+        Error::Internal
+    }
+}
+
+/// Current wall-clock time as nanoseconds since the Unix epoch.
+pub fn now_ns() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as i64)
+        .unwrap_or(0)
+}
+
+/// Intake configuration: decode limits, redaction, quotas and admission
+/// budgets. Defaults are the plan §4 starting proposals (local-only).
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub limits: otlp::Limits,
+    pub redaction: capture::RedactionConfig,
+    /// Retained-byte quota per tenant (None = unbounded). Enforced by the log.
+    pub tenant_byte_quota: Option<u64>,
+    /// Retained-byte quota across tenants (None = unbounded). Enforced by the log.
+    pub global_byte_quota: Option<u64>,
+    /// Maximum concurrent connections (pre-auth, global).
+    pub max_connections: usize,
+    /// Maximum concurrent decoders (bounded decode work).
+    pub max_decoders: usize,
+    /// Global admission: concurrent requests and in-flight bytes.
+    pub admission_global_requests: usize,
+    pub admission_global_bytes: usize,
+    /// Per-tenant admission: concurrent requests and in-flight bytes.
+    pub admission_tenant_requests: usize,
+    pub admission_tenant_bytes: usize,
+    /// Absolute body-read deadline.
+    pub body_timeout: Duration,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            limits: otlp::Limits::default(),
+            redaction: capture::RedactionConfig::default(),
+            tenant_byte_quota: Some(64 * 1024 * 1024),
+            global_byte_quota: Some(256 * 1024 * 1024),
+            max_connections: 32,
+            max_decoders: 4,
+            admission_global_requests: 64,
+            admission_global_bytes: 128 * 1024 * 1024,
+            admission_tenant_requests: 16,
+            admission_tenant_bytes: 32 * 1024 * 1024,
+            body_timeout: Duration::from_secs(2),
+        }
+    }
+}
