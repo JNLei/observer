@@ -8,8 +8,9 @@ CURRENT (v0.3, unmerged) commits `admit`, `begin_send` and `finish` through one
 mutex-held SQLite connection, three serialized commits per request, and ACKs
 only after Loki 204 plus local settlement. Store latency and outages therefore
 become producer latency and errors. The spool is sized in bytes, not against a
-published rate. Lost replies leak log and trace charges until the peer PID
-exits. A producer retry gets new record IDs, so counts can inflate without a
+published rate. Lost replies leak the log charge until the peer PID exits and
+the trace charge for the process lifetime. A producer retry gets new record IDs,
+so counts can inflate without a
 signal. Traces have no local durability.
 
 ## Decision

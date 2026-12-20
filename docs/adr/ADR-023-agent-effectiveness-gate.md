@@ -23,9 +23,9 @@ supported solve (correct component, fault type, onset, and every key claim
 resolves to an authorized supporting record), evidence validity, abstention,
 false accusation, tokens per solve (all tokens, split input/cached/output), and
 effort. Structured answers are scored by code; free text by blinded human review
-with agreement reported. Pair by incident, report paired confidence intervals
-and inconclusive cases, resample by incident; sample size is set by a pilot, not
-assumed.
+with agreement reported. Pair by incident, repeat each arm per incident (the
+pilot sets the count), report paired confidence intervals and inconclusive cases,
+resample by incident; sample size is set by a pilot, not assumed.
 
 Proposed gate (PROPOSED, no approved margin exists): pass only if, under either
 path, there is no regression in accuracy, supported solves, citation (evidence)

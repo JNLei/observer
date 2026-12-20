@@ -726,7 +726,7 @@ TEST-015–TEST-026 are added conformance expectations derived from approved A1�
 | ID | Component | Pass condition |
 | --- | --- | --- |
 | TEST-056 | Commit truth | Kill at each step of append, sync and reply, including between a detached payload write and the referencing log commit. Every 200 is recovered, and no unsynced record or dangling payload reference was acknowledged |
-| TEST-057 | Log throughput | Record sustained MB/s and ACK percentiles by batch size and tenant count. Meets the target set by the pinned-peer measurement on our rig (Section 30), not a published rate |
+| TEST-057 | Log throughput | Record sustained MB/s and ACK percentiles by batch size and tenant count. Meets the target set by the pinned-peer measurement on our rig (Section 30), not a published rate; a provisional peer version is pinned for P1 and G4 pins the final version before scoring |
 | TEST-058 | Store outage | Producers get 200 until the declared headroom, then 503. Backlog drains with live traffic |
 | TEST-059 | N0 baseline | Collector-direct comparison of guarantees, cost and rate against the owned ingest log |
 | TEST-060 | Positions | Reported positions never exceed truth under crash, reordering or quarantine |
@@ -1712,7 +1712,7 @@ For each signal separately, then mixed:
 4. Count **unique, correct, searchable** records or complete LLM runs per second, not accepted requests.
 5. Run at least five pairs in random order, plus peer-against-itself runs to choose the number of pairs.
 
-**Proposed pass condition (PROPOSED, not approved):** the lower 95% bound of the paired throughput ratio is at least 1.00 and the median is at least 1.00. A lower bound below 1.00 is fail or inconclusive, never pass; peer-against-itself noise is used only to choose the number of pairs, never as a discount. Matched latency objectives (ACK, first search and full reconstruction at p50/p95/p99) are predeclared before any scored run and met at the same offered load; there is no approved tail tolerance. No unexplained loss and no lost field. Full ingest throughput parity is required — no weakening via tolerances.
+**Proposed pass condition (PROPOSED, not approved):** the lower 95% bound of the paired throughput ratio is at least 1.00 and the median is at least 1.00. A lower bound below 1.00 is fail or inconclusive, never pass; peer-against-itself noise is used only to choose the number of pairs, never as a discount. Matched latency objectives (ACK, first search and full reconstruction at p50/p95/p99) are derived from the pinned peer's measured p50/p95/p99 at the same offered load, predeclared before any scored run, and met; there is no approved tail tolerance. No unexplained loss and no lost field. Full ingest throughput parity is required — no weakening via tolerances.
 
 Peers: OpenObserve for logs and spans, Langfuse for LLM runs, and a metrics engine chosen at G2. Also run N0 (Collector direct to the same store) to expose Observer's own overhead.
 
@@ -1739,7 +1739,7 @@ Peers: OpenObserve for logs and spans, Langfuse for LLM runs, and a metrics engi
 
 Score structured answers by code; blinded human review for free text, with agreement reported.
 
-**Statistics.** Pair by incident, compute intervals by resampling incidents, not runs. Report **paired confidence intervals** and **inconclusive cases** explicitly. Sample size is computed for the non-inferiority design below (no regression in accuracy, supported solves, evidence validity or false certainty, plus a measurable gain): estimate the paired-difference variance from a pilot, fix the held-out set size before opening it, and recompute after the pilot. No margin or fixed sample size is assumed.
+**Statistics.** Pair by incident, repeat each arm per incident (the pilot sets the count), and compute intervals by resampling incidents, not runs. Report **paired confidence intervals** and **inconclusive cases** explicitly. Sample size is computed for the non-inferiority design below (no regression in accuracy, supported solves, evidence validity or false certainty, plus a measurable gain): estimate the paired-difference variance from a pilot, fix the held-out set size before opening it, and recompute after the pilot. No margin or fixed sample size is assumed.
 
 **Proposed gate (PROPOSED, not approved).** Pass only if, under either path, there is no regression in accuracy, supported solves, citation (evidence) validity or false certainty, and there is a measurable gain:
 
@@ -1781,7 +1781,7 @@ Component tests (TEST-056–066) run after each part is implemented; integrated 
 | Phase | Content | Exit |
 | --- | --- | --- |
 | P0 | This docs revision | G0 |
-| P1 | Ingest log and typed schema for logs and spans, existing adapters as consumers | TEST-056–058, 060–061, 063, 066; TEST-062 (logs, spans); TEST-038; logs/spans peer run |
+| P1 | Ingest log and typed schema for logs and spans, existing adapters as consumers | TEST-056–061, 063, 066; TEST-062 (logs, spans); TEST-038; logs/spans peer run |
 | P2 | Storage candidates and layouts | TEST-064, G2; logs/spans peer run |
 | P3 | `describe_scope`, `aggregate`, `search`, cursors, then `compare`, samples, changes | TEST-065, small agent pilot |
 | P4 | Metrics path and exemplars | TEST-045, TEST-062 (metrics), scored peer run |
@@ -1789,7 +1789,7 @@ Component tests (TEST-056–066) run after each part is implemented; integrated 
 | P6 | Integrated mixed load and recovery | TEST-067 |
 | P7 | Held-out agent comparison | TEST-068 |
 
-P1 and P2 run exploratory (unscored) peer comparisons to test commit and storage cost early. G4 (peer latency objectives, pinned versions, machine) is an entry condition for the first scored peer run (P4 onward) and must be decided before it. G5 (held-out set and spending) is an entry condition for P7, before opening the set. TEST-038 (Rust/Go language gate) runs on the P1/P2 owned-backend slice before broad language commitment, as in M2. In the roadmap, P1 and P2 extend M2, M4 and M5; P3 extends M6; P4 extends M4; P5 extends M7 and M8; P6 and P7 feed M9. Milestones are not renumbered; M3 authorization remains a prerequisite.
+P1 and P2 pin a provisional peer version and baseline before their exploratory (unscored) peer comparisons, which test commit and storage cost early. G4 (peer latency objectives, pinned versions, machine) supersedes the provisional pin and is an entry condition for the first scored peer run (P4 onward) and must be decided before it. G5 (held-out set and spending) is an entry condition for P7, before opening the set. TEST-038 (Rust/Go language gate) runs on the P1/P2 owned-backend slice before broad language commitment, as in M2. In the roadmap, P1 and P2 extend M2, M4 and M5; P3 extends M6; P4 extends M4; P5 extends M7 and M8; P6 and P7 feed M9. Milestones are not renumbered; M3 authorization remains a prerequisite.
 
 ### 31.3 Decision gates
 

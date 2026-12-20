@@ -42,7 +42,7 @@ M3 authorization remains a prerequisite throughout.
 
 | v0.6 phase | Extends milestone(s) | Exit |
 | --- | --- | --- |
-| P1 ingest log and typed schema (logs/spans) | M2, M4, M5 | TEST-056–058, 060–061, 063, 066; TEST-062 (logs, spans); TEST-038; logs/spans peer run |
+| P1 ingest log and typed schema (logs/spans) | M2, M4, M5 | TEST-056–061, 063, 066; TEST-062 (logs, spans); TEST-038; logs/spans peer run |
 | P2 storage candidates and layouts | M2, M4 | TEST-064, G2; logs/spans peer run |
 | P3 investigation API | M6 | TEST-065, small agent pilot |
 | P4 metrics path and exemplars | M4 | TEST-045, TEST-062 (metrics), scored peer run |
@@ -50,13 +50,13 @@ M3 authorization remains a prerequisite throughout.
 | P6 integrated mixed load and recovery | M9 | TEST-067 |
 | P7 held-out agent comparison | M9 | TEST-068 |
 
-P1 and P2 run exploratory (unscored) peer comparisons to test commit and storage
-cost early. G4 (peer margins, pinned versions, machine, predeclared latency
-objectives) is an entry condition for the first scored peer run (P4 onward); G5
-(held-out set and spending) is an entry condition for P7. TEST-038 (Rust/Go
-language gate) runs on the P1/P2 owned-backend slice before broad language
-commitment, as in M2. See the [evaluation plan](evaluation-plan.md) for the peer
-and agent gate procedures.
+P1 and P2 pin a provisional peer version and baseline before their exploratory
+(unscored) peer comparisons, which test commit and storage cost early. G4 (peer
+latency objectives, pinned versions, machine) supersedes the provisional pin and
+is an entry condition for the first scored peer run (P4 onward); G5 (held-out set
+and spending) is an entry condition for P7. TEST-038 (Rust/Go language gate) runs
+on the P1/P2 owned-backend slice before broad language commitment, as in M2. See
+the [evaluation plan](evaluation-plan.md) for the peer and agent gate procedures.
 
 ## M0 — Repository foundation
 

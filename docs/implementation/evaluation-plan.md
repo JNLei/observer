@@ -23,8 +23,9 @@ Proposed pass condition: lower 95% bound of the paired throughput ratio at least
 1.00 and median at least 1.00; a lower bound below 1.00 is fail or inconclusive,
 never pass. Peer-against-itself noise is used only to choose the number of pairs,
 never as a discount. Matched latency objectives (ACK, first search and full
-reconstruction at p50/p95/p99) are predeclared before any scored run and met at
-the same offered load; there is no approved tail tolerance. No unexplained loss
+reconstruction at p50/p95/p99) are derived from the pinned peer's measured
+p50/p95/p99 at the same offered load, predeclared before any scored run, and met;
+there is no approved tail tolerance. No unexplained loss
 and no lost field. Full ingest throughput parity is required; no weakening via
 tolerances.
 
@@ -52,11 +53,12 @@ figure is from a separate storage run.
   accusation, tokens per solve (all tokens, split input/cached/output), effort.
   Structured answers scored by code; free text by blinded human review with
   agreement reported.
-- **Statistics:** pair by incident, resample by incident; report paired
-  confidence intervals and inconclusive cases. Compute sample size for the
-  non-inferiority design (no regression in accuracy, supported solves, evidence
-  validity or false certainty, plus a measurable gain) from a pilot, fix the
-  held-out set size before opening it, and recompute after the pilot.
+- **Statistics:** pair by incident, repeat each arm per incident (the pilot sets
+  the count), resample by incident; report paired confidence intervals and
+  inconclusive cases. Compute sample size for the non-inferiority design (no
+  regression in accuracy, supported solves, evidence validity or false certainty,
+  plus a measurable gain) from a pilot, fix the held-out set size before opening
+  it, and recompute after the pilot.
 
 Proposed gate: pass only if, under either path, there is no regression in
 accuracy, supported solves, citation (evidence) validity or false certainty, and
