@@ -100,21 +100,25 @@ equals the accepted count only for a request that actually committed.
 
 `revoke` sets `revoked_at` (never deletes, idempotent: a retried revoke never
 overwrites the original revocation time), so already-committed batches stay
-attributable. It then takes both signal logs' revoke barriers (the I2
-shared/exclusive lock), so once it returns no new batch from that credential
-can commit (the `CommitGuard` recheck is the commit-time second gate), and the
-committed batches are `hold`-marked and preserved across restart. On reopen the
-intake reconciles every revoked credential's committed batches to `held`, so a
-crash between revoke and hold self-heals.
+attributable. It then drains each signal on its own — acquire that signal's
+revoke barrier, read its committed watermark, release the barrier — before
+touching the other signal or waiting on a hold, so a stalled writer on one
+signal never blocks commits on the other (the `CommitGuard` recheck is the
+commit-time second gate). Committed batches are `hold`-marked and preserved
+across restart, and on reopen the intake reconciles every revoked credential's
+committed batches to `held`, so a crash between revoke and hold self-heals.
+Concurrent management revocations are bounded (`revoke_concurrency`), so
+repeated revoke retries while a writer is stalled cannot pin the blocking pool.
 
 ## Defaults (PROPOSED, reversible)
 
 Compressed 4 MiB, decoded 16 MiB, 4 decoders, 32 connections, 256 records /
 4096 fields / depth 32 per request; per-tenant retained quota 64 MiB, global
 256 MiB; per-tenant admission 16 requests / 32 MiB, global 64 requests /
-128 MiB; 8 concurrent durable commits per signal; 4 async worker threads and a
-blocking pool of `max_connections + 2·commit_concurrency + max_decoders`
-threads. All configurable via `Config`. The 256-record / 4096-field per-request
+128 MiB; 8 concurrent durable commits per signal; 1 concurrent management
+revocation; 4 async worker threads and a blocking pool of
+`max_connections + 2·commit_concurrency + max_decoders` threads. All
+configurable via `Config`. The 256-record / 4096-field per-request
 bounds are non-retryable
 413s, so a large Collector batch over these defaults is refused (not
 truncated); raise them for higher-volume deployments. Content type is matched
@@ -149,6 +153,10 @@ host fault injection, disk fill, real data or untrusted network exposure.
   carry no payload.
 - `revocation.rs` — revoke holds committed and blocks new; survives restart;
   synchronized commit-guard race on **both** signals; idempotent revoke.
+- `revoke_isolation.rs` — under the production runtime shape, a revoke while one
+  writer is stalled does not block the other signal, a concurrent revoke retry
+  is refused 503 (bounded), and the revoked credential stays revoked with its
+  batches held after release.
 - `isolation.rs` — under the production runtime shape (`build_runtime`, default
   config) a stalled writer on either signal does not block the other, with
   per-signal commit capacity filled past the old pool size and a 503 on

@@ -140,6 +140,10 @@ pub struct Config {
     /// Maximum concurrent durable commits **per signal**. The two signals get
     /// independent capacity so a stalled writer on one never blocks the other.
     pub commit_concurrency: usize,
+    /// Maximum concurrent management revocations. Bounds the blocking work a
+    /// stalled writer can make pending, so repeated revoke retries cannot pin
+    /// the shared blocking pool.
+    pub revoke_concurrency: usize,
     /// Tokio async worker threads for the service runtime.
     pub worker_threads: usize,
     /// Global admission: concurrent requests and in-flight bytes.
@@ -191,6 +195,7 @@ impl Default for Config {
             max_connections: 32,
             max_decoders: 4,
             commit_concurrency: 8,
+            revoke_concurrency: 1,
             worker_threads: 4,
             admission_global_requests: 64,
             admission_global_bytes: 128 * 1024 * 1024,

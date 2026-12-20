@@ -71,6 +71,9 @@ pub struct App {
     /// pool.
     logs_commit: Arc<Semaphore>,
     spans_commit: Arc<Semaphore>,
+    /// Bounds concurrent management revokes so repeated revoke retries while a
+    /// writer is stalled cannot pin the shared blocking pool.
+    revokes: Arc<Semaphore>,
     decoders: Arc<Semaphore>,
     cfg: Config,
 }
@@ -106,6 +109,7 @@ impl App {
             admission,
             logs_commit: Arc::new(Semaphore::new(cfg.commit_concurrency.max(1))),
             spans_commit: Arc::new(Semaphore::new(cfg.commit_concurrency.max(1))),
+            revokes: Arc::new(Semaphore::new(cfg.revoke_concurrency.max(1))),
             decoders: Arc::new(Semaphore::new(cfg.max_decoders.max(1))),
             cfg,
         };
@@ -147,19 +151,40 @@ impl App {
         Ok(())
     }
 
-    /// Revoke a credential across both signals: durably mark it revoked, take
-    /// both commit/revoke barriers so no new commit can slip in, then hold the
-    /// already-committed batches so the data is preserved but never delivered.
+    /// Revoke a credential across both signals: durably mark it revoked (the
+    /// commit guard bars any later commit), drain each signal's committed
+    /// watermark under its own barrier, then hold the already-committed batches
+    /// so the data is preserved but never delivered. One signal's barrier is
+    /// never held while waiting on the other.
     pub fn revoke_and_hold(&self, key: &Key, tenant: &str, public_id: &str) -> Result<u64> {
+        // Bound concurrent management revokes so a stalled writer cannot make
+        // repeated revoke retries pin the shared blocking pool. The permit is
+        // held for the whole (blocking) operation, including any wait on a
+        // stalled writer, and is released only when it actually completes.
+        let _permit = self
+            .revokes
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Error::Unavailable)?;
         let (tenant_id, credential_id) = self.authority.resolve(tenant, public_id)?;
+        // Durable revoke first: the commit guard rechecks every later commit,
+        // so no new batch from this credential can commit after this point.
         self.authority.revoke(key, tenant, public_id)?;
-        // Drain in-flight commits atomically against both signals.
-        let _logs_barrier = self.logs.revoke_barrier();
-        let _spans_barrier = self.spans.revoke_barrier();
-        let logs_pos = self.logs.stats().committed;
-        let spans_pos = self.spans.stats().committed;
-        drop(_logs_barrier);
-        drop(_spans_barrier);
+
+        // Drain each signal on its own: acquire its barrier, read its committed
+        // watermark, then release the barrier before touching the other signal
+        // or waiting on a hold. Never hold one signal's barrier while waiting
+        // on the other, so a stalled writer on one signal cannot block commits
+        // on the other.
+        let logs_pos = {
+            let _barrier = self.logs.revoke_barrier();
+            self.logs.stats().committed
+        };
+        let spans_pos = {
+            let _barrier = self.spans.revoke_barrier();
+            self.spans.stats().committed
+        };
+
         let held = self
             .logs
             .hold(tenant_id, credential_id, logs_pos)
