@@ -123,6 +123,12 @@ pub struct ConsumerConfig {
     /// 1` old-lane batches per one live-lane batch (`old, old, old, live` at
     /// the default 4); a single ready lane is taken regardless (work-conserving).
     pub live_share_den: u8,
+    /// Test-only deterministic-scheduling hook. Non-zero parks the loop at the
+    /// top of each iteration so an in-flight result that completes during the
+    /// pause is collected by `try_join_next` in the same tick as `fill` — the
+    /// narrow same-tick window the pending-settle filter guards (B2). Zero in
+    /// production; never affects correctness, only test determinism.
+    pub loop_latency: Duration,
 }
 
 impl Default for ConsumerConfig {
@@ -139,6 +145,7 @@ impl Default for ConsumerConfig {
             max_poison_attempts: 8,
             max_in_flight: 4,
             live_share_den: 4,
+            loop_latency: Duration::ZERO,
         }
     }
 }
@@ -241,6 +248,11 @@ pub async fn run(
     loop {
         if *shutdown.borrow() {
             break;
+        }
+
+        // Test-only hook (B2): see `ConsumerConfig::loop_latency`.
+        if !cfg.loop_latency.is_zero() {
+            sleep(cfg.loop_latency, &mut shutdown).await;
         }
 
         // Settle-only retry (C11): drain known outcomes whose local settle was
@@ -473,12 +485,6 @@ impl RetryEvidence {
     /// ambiguity flags to carry into the settlement (F2).
     fn record_terminal_non_success(&mut self, position: Position) -> u32 {
         self.forget(position)
-    }
-
-    /// Whether this tenant has recorded at least one complete success since the
-    /// consumer started — durable evidence the store was reachable for it.
-    fn has_succeeded(&self, tenant: TenantId) -> bool {
-        self.successes.get(&tenant).copied().unwrap_or(0) > 0
     }
 
     /// Drop a batch's accrued evidence on completion or hold (F5), returning
@@ -759,6 +765,12 @@ struct Sched {
     /// Tenants that have had a retryable (non-429) or ambiguous failure since
     /// their last full success — evidence for a store-wide outage (C13′).
     failed_tenants: HashSet<TenantId>,
+    /// Fresh per-lane failure evidence for a single tenant (S4d B1): `(tenant,
+    /// lane)` pairs that failed with an outage-class result since the last full
+    /// success. Cleared on any full success. Used only when a single tenant is
+    /// eligible: with one active lane a failure is store-wide immediately; with
+    /// two active lanes both must have failed freshly (no intervening success).
+    failed_lanes: HashSet<(TenantId, usize)>,
     in_flight: tokio::task::JoinSet<DispatchResult>,
     pending: PendingSet,
     settle_backoff: Duration,
@@ -772,6 +784,7 @@ impl Sched {
             rr: VecDeque::new(),
             signal: SignalState::Normal,
             failed_tenants: HashSet::new(),
+            failed_lanes: HashSet::new(),
             in_flight: tokio::task::JoinSet::new(),
             pending: PendingSet::new(cfg.pending_settle_max),
             settle_backoff: cfg.backoff_min,
@@ -923,6 +936,14 @@ impl PendingSet {
 
     fn is_full(&self) -> bool {
         self.entries.len() >= self.max
+    }
+
+    /// Whether a known-outcome settle is outstanding for `position`. Used by
+    /// lane-head selection to never re-read a deferred row for dispatch while
+    /// its settle is pending (B2), including the same-tick window right after a
+    /// re-floor where a live-lane row moves into the old lane's range.
+    fn contains(&self, position: Position) -> bool {
+        self.entries.iter().any(|e| e.position == position)
     }
 }
 
@@ -1248,8 +1269,16 @@ async fn fill(ctx: &Ctx<'_>, run: &mut Run, sched: &mut Sched, limit: usize) -> 
                 continue;
             }
         };
-        let old_batch = old_head.into_iter().find(|b| b.tenant_seq <= floor);
-        let live_batch = live_head.into_iter().next();
+        // Exclude any head whose known outcome is still pending a local settle
+        // (B2): after a re-floor a deferred live-lane row can fall into the old
+        // lane's range, and it must never be re-read for dispatch while its
+        // settle is outstanding (drain_pending settles it next tick).
+        let old_batch = old_head
+            .into_iter()
+            .find(|b| b.tenant_seq <= floor && !sched.pending.contains(b.position));
+        let live_batch = live_head
+            .into_iter()
+            .find(|b| !sched.pending.contains(b.position));
 
         let (batch, lane) = match (old_batch, live_batch) {
             (Some(o), Some(l)) => {
@@ -1374,12 +1403,19 @@ async fn handle_result(
             return Flow::Continue;
         }
         // Recovered without a restart; fall through to settle the terminal reply.
-        // The first full success after the outage re-floors every tenant's lane
-        // boundary to the current high-water mark, so rows that piled up during
-        // the outage become backlog and only post-recovery rows are live (D4).
         sched.signal = SignalState::Normal;
         sched.failed_tenants.clear();
-        sched.refloor(ctx.log).await;
+        sched.failed_lanes.clear();
+        // Re-floor only on the first *full* success (200, zero rejected), not a
+        // partial or rejected probe (N3). A partial/rejected reply still proves
+        // the store is reachable (so the outage ends) but is not evidence the
+        // store is healthy, so the lane boundary is left for the next outage
+        // recovery's full success. Re-flooring is scheduling only (N4: benign
+        // either way, because selection is work-conserving), so this never
+        // wedges delivery.
+        if matches!(outcome, Outcome::Success) {
+            sched.refloor(ctx.log).await;
+        }
     }
 
     match outcome {
@@ -1387,10 +1423,11 @@ async fn handle_result(
             run.stats.dispatched += 1;
             let flags = run.retry.record_success(tenant, position);
             // C13′ amendment: any full success is evidence the store is up, so
-            // clear the whole cross-tenant failure streak. A stale entry from a
-            // long-ago single-tenant failure must not combine with a fresh
-            // failure into a false store-wide outage.
+            // clear the whole cross-tenant failure streak (and the single-tenant
+            // per-lane streak, S4d B1). A stale entry from a long-ago failure
+            // must not combine with a fresh failure into a false outage.
             sched.failed_tenants.clear();
+            sched.failed_lanes.clear();
             let so = apply_settle(
                 ctx.log,
                 position,
@@ -1500,15 +1537,7 @@ async fn handle_retryable(
         }
         return Flow::Continue;
     }
-    if store_wide(
-        ctx,
-        sched,
-        run.retry.has_succeeded(b.tenant),
-        b.tenant,
-        b.lane,
-    )
-    .await
-    {
+    if store_wide(ctx, sched, b.tenant, b.lane).await {
         enter_outage(sched, ctx.cfg);
         return Flow::Continue;
     }
@@ -1576,15 +1605,7 @@ async fn handle_ambiguous(
             batch_id: b.batch_id,
         });
     }
-    let store = connect
-        || store_wide(
-            ctx,
-            sched,
-            run.retry.has_succeeded(b.tenant),
-            b.tenant,
-            b.lane,
-        )
-        .await;
+    let store = connect || store_wide(ctx, sched, b.tenant, b.lane).await;
     if store {
         enter_outage(sched, ctx.cfg);
     } else {
@@ -1597,20 +1618,18 @@ async fn handle_ambiguous(
     Flow::Continue
 }
 
-/// Classify a non-429 5xx / ambiguous failure's scope. Store-wide when two
-/// distinct tenants have failed with no full success in between. For a single
-/// tenant, store-wide only when there is no evidence the store is reachable:
-/// neither a recorded full success for that tenant (which makes later 5xx
-/// batch poison, never a store-wide outage) nor open work in its other lane (an
-/// independent witness that can prove the store reachable). Otherwise
-/// tenant-scoped (C13′ + S4d lanes).
-async fn store_wide(
-    ctx: &Ctx<'_>,
-    sched: &mut Sched,
-    ever_succeeded: bool,
-    tenant: TenantId,
-    lane: usize,
-) -> bool {
+/// Classify a non-429 5xx / ambiguous failure's scope (C13′ + S4d B1).
+///
+/// Store-wide when two distinct tenants have failed with no full success in
+/// between. For a single tenant, an outage-class failure is store-wide
+/// immediately when the failing lane is the only lane with open work (there is
+/// no second witness that the store is reachable); when both lanes have open
+/// work, store-wide only when both lanes have failed freshly — no intervening
+/// full success — so a single lane's failure is treated as batch poison, not a
+/// store outage. This is the provisional synthetic-only clarification of design
+/// §4: two independent witnesses are required before a lone tenant's repeated
+/// failure is deemed batch poison, and any full success clears the streak.
+async fn store_wide(ctx: &Ctx<'_>, sched: &mut Sched, tenant: TenantId, lane: usize) -> bool {
     sched.failed_tenants.insert(tenant);
     if sched.failed_tenants.len() >= 2 {
         return true;
@@ -1618,15 +1637,15 @@ async fn store_wide(
     if sched.tenants.len() >= 2 {
         return false;
     }
-    // Single tenant. Once this tenant has recorded a complete success, a later
-    // 5xx/ambiguous is tenant-scoped (batch poison), never a store-wide outage:
-    // the success is evidence the store is reachable for this tenant. Before
-    // any success, a 5xx is store-wide unless the tenant's other lane has open
-    // work — a second witness that can prove the store reachable (S4d lanes).
-    if ever_succeeded {
-        return false;
+    // Single tenant: fresh per-lane evidence, cleared on any full success.
+    sched.failed_lanes.insert((tenant, lane));
+    if other_lane_has_open(ctx, sched, tenant, lane).await {
+        // Two active lanes: both must have failed freshly.
+        sched.failed_lanes.contains(&(tenant, 1 - lane))
+    } else {
+        // One active lane: no second witness — store-wide now.
+        true
     }
-    !other_lane_has_open(ctx, sched, tenant, lane).await
 }
 
 /// Whether a single tenant's *other* lane (the one that did not just fail) has
