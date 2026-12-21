@@ -1,9 +1,10 @@
 //! S6b TEST-066, in-process: the consumer attempt-probe mode against the
-//! in-process [`AttemptSink`] double (design §7). Bounds (8 orphans per signal,
-//! 2 per tenant, 4 in flight, |attempts| ≤ 12), release-only-after-evidence,
-//! no concurrent attempts, no committed retries, recovery without restart,
-//! fairness, intake isolation, and the late-arrival fence — plus the three
-//! reason-specific negative controls (`test-mutants` feature).
+//! in-process [`AttemptSink`] double (design §7). Covers bounds engagement
+//! (8 orphans per signal, 2 per tenant, 4 in flight, |attempts| ≤ 12, positive
+//! overflow), release-only-after-evidence, no concurrent attempts, no committed
+//! retries, recovery without restart within a bound, fairness, intake
+//! isolation, the clean late-arrival fence, the registry-change fence (B1/R3),
+//! and the three reason-specific negative controls (`test-mutants` feature).
 
 mod common;
 
@@ -18,11 +19,19 @@ use common::*;
 use observer_ingest_log::{AttemptId, IngestLog, SqliteLog};
 use observer_observe::{
     authority::{Action, Capture, CredentialConfig, Key, TenantConfig},
-    consumer::{self, AttemptAccounting, ConsumerConfig, Mutant, Signal},
+    consumer::{self, AttemptAccounting, ConsumerConfig, Signal},
     ingest::App,
     Config,
 };
 use tokio::sync::watch;
+
+#[cfg(feature = "test-mutants")]
+use observer_observe::consumer::Mutant;
+
+/// Recovery bound, derived from the design: `max_handle_ms` + `2 × backoff_max`
+/// plus a drain margin. The sink aborts a hang at 300 ms, then the consumer's
+/// probe and settle drain the charge without a restart.
+const RECOVERY_BOUND: Duration = Duration::from_millis(2000);
 
 #[derive(Debug, PartialEq, Eq, Hash, Clone, Copy)]
 enum Violation {
@@ -30,6 +39,30 @@ enum Violation {
     ReleasedBeforeEvidence,
     ConcurrentAttempt,
     ProcessedAfterRelease,
+}
+
+#[derive(Debug, Default)]
+struct Measurements {
+    /// Physical attempts registered at the sink.
+    total_attempts: usize,
+    /// Hang attempts that aborted via `--max-handle-ms`.
+    hang_aborts: usize,
+    /// Committed attempts whose reply was dropped.
+    committed_lost: usize,
+    /// Distinct record ids physically delivered.
+    distinct_delivered: usize,
+    /// Attempts whose intent left the durable set (settle or release).
+    left: usize,
+    /// Of `left`: terminal recorded at the sink before the leave instant.
+    left_clean: usize,
+    /// Of `left`: terminal recorded after the leave instant.
+    left_late_terminal: usize,
+    /// Of `left`: no terminal ever recorded at the sink.
+    left_absent_terminal: usize,
+    /// Pairs of attempts for one record that overlap in time.
+    overlap_pairs: usize,
+    /// Records delivered more than once.
+    duplicates: usize,
 }
 
 async fn provision_tenant(app: &Arc<App>, owner_token: &str, name: &str) -> (String, String) {
@@ -57,7 +90,7 @@ async fn provision_tenant(app: &Arc<App>, owner_token: &str, name: &str) -> (Str
     (cred.token, cred.id)
 }
 
-fn probe_cfg(probe_addr: SocketAddr, mutant: Mutant) -> ConsumerConfig {
+fn probe_cfg(probe_addr: SocketAddr) -> ConsumerConfig {
     ConsumerConfig {
         poll_interval: Duration::from_millis(2),
         backoff_min: Duration::from_millis(2),
@@ -68,9 +101,15 @@ fn probe_cfg(probe_addr: SocketAddr, mutant: Mutant) -> ConsumerConfig {
         probe_timeout: Duration::from_millis(100),
         orphan_max: 8,
         orphan_per_tenant_max: 2,
-        mutant,
         ..Default::default()
     }
+}
+
+/// Set the test-only mutant (compiled only under `test-mutants`).
+#[cfg(feature = "test-mutants")]
+fn with_mutant(mut cfg: ConsumerConfig, m: Mutant) -> ConsumerConfig {
+    cfg.mutant = m;
+    cfg
 }
 
 fn ingest_n(port: u16, token: &str, n: u64, seq: &mut u64) {
@@ -81,21 +120,29 @@ fn ingest_n(port: u16, token: &str, n: u64, seq: &mut u64) {
     }
 }
 
+fn ingest_span(port: u16, token: &str, seq: u64) {
+    let body = traces_request(vec![make_span(seq)], vec![]);
+    assert_eq!(post_spans(port, token, body).status, 200);
+}
+
 #[derive(Default)]
 struct SampleResult {
+    /// First instant each attempt id was seen in the durable set.
     seen: HashMap<AttemptId, Instant>,
-    released: HashMap<AttemptId, Instant>,
+    /// First instant each attempt id left the durable set (settle or release).
+    left: HashMap<AttemptId, Instant>,
+    /// Peak durable `|attempts|`.
     max_attempts: usize,
 }
 
-/// Sample the durable attempt set every 10 ms, recording first-seen and
-/// first-absent (release) instants and the peak `|attempts|`.
+/// Sample the durable attempt set every 5 ms, recording first-seen and
+/// first-left (settle/release) instants and the peak `|attempts|`.
 async fn sample_loop(log: Arc<SqliteLog>, mut stop: watch::Receiver<bool>) -> SampleResult {
     let mut r = SampleResult::default();
     loop {
         tokio::select! {
             _ = stop.changed() => break,
-            _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+            _ = tokio::time::sleep(Duration::from_millis(5)) => {}
         }
         let current: Vec<AttemptId> = match log.attempts() {
             Ok(a) => a.into_iter().map(|x| x.attempt).collect(),
@@ -114,52 +161,81 @@ async fn sample_loop(log: Arc<SqliteLog>, mut stop: watch::Receiver<bool>) -> Sa
         }
         for id in r.seen.keys().copied().collect::<Vec<_>>() {
             if !curset.contains(&id) {
-                r.released.entry(id).or_insert(now);
+                r.left.entry(id).or_insert(now);
             }
         }
     }
     r
 }
 
-/// The reason-specific oracle. `capacity_returned` is `Some(false)` when the
-/// sink went `ok` and `|attempts|` still failed to drain by the grace deadline;
-/// `None` skips the capacity check (used by controls where the batch is meant
-/// to keep cycling).
-async fn oracle(
+/// Evaluate the oracle over the final sink snapshot and the sampled leave
+/// instants. Returns the violation set and the raw measurements. The leave
+/// instant from the sampler is an upper bound on the true release/settle
+/// instant, so a `terminal > leave` finding is a true release-before-terminal
+/// (never a false positive); a terminal landing inside the sampler window is
+/// bounded by the 5 ms interval.
+async fn evaluate(
     sink: &AttemptSink,
-    released: &HashMap<AttemptId, Instant>,
+    sample: &SampleResult,
     capacity_returned: Option<bool>,
-) -> HashSet<Violation> {
+) -> (HashSet<Violation>, Measurements) {
+    let snap = sink.snapshot().await;
     let mut v = HashSet::new();
+    let mut m = Measurements {
+        total_attempts: snap.phases.len(),
+        hang_aborts: snap.hang_aborts,
+        committed_lost: snap.committed_lost,
+        distinct_delivered: snap.delivered.len(),
+        left: sample.left.len(),
+        ..Default::default()
+    };
+
     if capacity_returned == Some(false) {
         v.insert(Violation::CapacityNotReturned);
     }
-    let snap = sink.snapshot().await;
-    for (id, t_release) in released {
-        if let Some(term) = snap.terminals.get(id) {
-            if *term > *t_release {
+
+    // Release-vs-terminal, including absent terminal (m2).
+    for (id, t_left) in &sample.left {
+        match snap.terminals.get(id) {
+            None => {
+                m.left_absent_terminal += 1;
+                v.insert(Violation::ReleasedBeforeEvidence);
+            }
+            Some(term) if *term > *t_left => {
+                m.left_late_terminal += 1;
                 match snap.phases.get(id) {
                     Some(AttemptPhase::Committed { .. }) => {
                         v.insert(Violation::ProcessedAfterRelease);
                     }
-                    Some(AttemptPhase::Aborted) | Some(AttemptPhase::Refused) => {
+                    _ => {
                         v.insert(Violation::ReleasedBeforeEvidence);
                     }
-                    _ => {}
                 }
             }
+            Some(_) => m.left_clean += 1,
         }
     }
+
+    // No two attempts for one record overlap in time (concurrent double write).
     for intervals in snap.intervals.values() {
         let mut s = intervals.clone();
         s.sort_by_key(|(a, _)| *a);
         for w in s.windows(2) {
             if w[1].0 < w[0].1 {
+                m.overlap_pairs += 1;
                 v.insert(Violation::ConcurrentAttempt);
             }
         }
     }
-    v
+
+    // No physical duplicates.
+    for times in snap.delivered.values() {
+        if times.len() > 1 {
+            m.duplicates += times.len() - 1;
+        }
+    }
+
+    (v, m)
 }
 
 async fn wait_for<F, Fut>(mut f: F, timeout: Duration)
@@ -172,10 +248,33 @@ where
         if f().await {
             return;
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
     panic!("wait_for timed out after {timeout:?}");
 }
+
+/// Wait until `attempts()` is empty, returning the elapsed time since `start`.
+async fn wait_empty(app: &Arc<App>, start: Instant, bound: Duration) -> Duration {
+    loop {
+        let n = app.logs().attempts().unwrap().len();
+        if n == 0 {
+            return start.elapsed();
+        }
+        assert!(
+            start.elapsed() < bound,
+            "capacity did not return within {bound:?} (still {n} attempts)"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+// The 6-tenant case.
+//   alpha  — always hangs during chaos, then recovers (4 old + 4 live lanes).
+//   c1, c2 — commit_then_drop_reply (25 each = 50 committed lost replies).
+//   h1..h3 — hang until recovery (4 old + 4 live lanes each).
+const ALPHA_TOTAL: usize = 8;
+const H_TOTAL: usize = 8;
+const C_TOTAL: usize = 25;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn test_066_in_process_attempt_probe() {
@@ -185,15 +284,12 @@ async fn test_066_in_process_attempt_probe() {
     let sink = AttemptSink::spawn().await;
     sink.set_max_handle_ms(300).await;
 
-    // Six tenants: alpha (hangs always) + c1/c2 (commit_then_drop_reply) +
-    // h1/h2/h3 (hang until recovery).
     let mut tokens: HashMap<String, String> = HashMap::new();
     tokens.insert("alpha".to_string(), p.token.clone());
     for name in ["c1", "c2", "h1", "h2", "h3"] {
         let (tok, _) = provision_tenant(&app, &p.owner_token, name).await;
         tokens.insert(name.to_string(), tok);
     }
-
     sink.set_mode("alpha", SinkMode::Hang).await;
     sink.set_mode("c1", SinkMode::CommitThenDropReply).await;
     sink.set_mode("c2", SinkMode::CommitThenDropReply).await;
@@ -201,18 +297,18 @@ async fn test_066_in_process_attempt_probe() {
     sink.set_mode("h2", SinkMode::Hang).await;
     sink.set_mode("h3", SinkMode::Hang).await;
 
+    // Old-lane backlog ingested before the consumer discovers the tenants (the
+    // discovery sets `live_floor` to the high-water mark).
     let mut seq = 0u64;
-    ingest_n(port, &tokens["alpha"], 6, &mut seq);
-    ingest_n(port, &tokens["c1"], 15, &mut seq);
-    ingest_n(port, &tokens["c2"], 15, &mut seq);
-    ingest_n(port, &tokens["h1"], 20, &mut seq);
-    ingest_n(port, &tokens["h2"], 20, &mut seq);
-    ingest_n(port, &tokens["h3"], 20, &mut seq);
-    // ≥80 lost replies: 60 hang first-attempts + 30 commit_then_drop (≥ 90),
-    // before the hang tenants' redispatch cycles add many more.
+    ingest_n(port, &tokens["alpha"], (ALPHA_TOTAL / 2) as u64, &mut seq);
+    ingest_n(port, &tokens["c1"], C_TOTAL as u64, &mut seq);
+    ingest_n(port, &tokens["c2"], C_TOTAL as u64, &mut seq);
+    ingest_n(port, &tokens["h1"], (H_TOTAL / 2) as u64, &mut seq);
+    ingest_n(port, &tokens["h2"], (H_TOTAL / 2) as u64, &mut seq);
+    ingest_n(port, &tokens["h3"], (H_TOTAL / 2) as u64, &mut seq);
 
     let probe_addr: SocketAddr = format!("127.0.0.1:{}", sink.probe_port()).parse().unwrap();
-    let cfg = probe_cfg(probe_addr, Mutant::None);
+    let cfg = probe_cfg(probe_addr);
     let url = format!("http://127.0.0.1:{}/v1/logs", sink.http_port());
     let (tx, rx) = watch::channel(false);
     let consumer = tokio::spawn(consumer::run(
@@ -226,122 +322,376 @@ async fn test_066_in_process_attempt_probe() {
     let (stop_tx, stop_rx) = watch::channel(false);
     let sampler = tokio::spawn(sample_loop(app.logs().clone(), stop_rx));
 
-    // Chaos phase: let the lost replies accumulate and the orphan budget fill.
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    // Let the consumer discover the tenants (fixing `live_floor`), then ingest
+    // the live-lane batches so each hang tenant has work in both lanes.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    ingest_n(port, &tokens["alpha"], (ALPHA_TOTAL / 2) as u64, &mut seq);
+    ingest_n(port, &tokens["h1"], (H_TOTAL / 2) as u64, &mut seq);
+    ingest_n(port, &tokens["h2"], (H_TOTAL / 2) as u64, &mut seq);
+    ingest_n(port, &tokens["h3"], (H_TOTAL / 2) as u64, &mut seq);
 
-    // Intake isolation: intake keeps returning 200 while orphans are
-    // outstanding, on both signals (3 extra logs to the always-hang tenant, 3
-    // spans with no spans consumer).
+    // Chaos phase: hang heads orphan (abort at 300 ms, redispatch, repeat) and
+    // commit-drop batches commit with a lost reply, filling the orphan budget.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    // Intake isolation: intake on both signals keeps returning 200 while
+    // orphans are outstanding (3 extra logs to the hang tenant, 3 spans to a
+    // signal with no spans consumer).
     ingest_n(port, &tokens["alpha"], 3, &mut seq);
     for _ in 0..3 {
-        let body = traces_request(vec![make_span(seq)], vec![]);
         seq += 1;
-        assert_eq!(post_spans(port, &tokens["c1"], body).status, 200);
+        ingest_span(port, &tokens["c1"], seq);
     }
 
-    // Recovery 1: the hang tenants become ok; their batches drain.
+    // Recovery 1: the recoverable hang tenants go ok; their batches drain.
     sink.set_mode("h1", SinkMode::Ok).await;
     sink.set_mode("h2", SinkMode::Ok).await;
     sink.set_mode("h3", SinkMode::Ok).await;
     wait_for(
         || async {
-            sink.deliveries_for("c1").await == 15
-                && sink.deliveries_for("c2").await == 15
-                && sink.deliveries_for("h1").await == 20
-                && sink.deliveries_for("h2").await == 20
-                && sink.deliveries_for("h3").await == 20
+            sink.deliveries_for("h1").await == H_TOTAL
+                && sink.deliveries_for("h2").await == H_TOTAL
+                && sink.deliveries_for("h3").await == H_TOTAL
         },
         Duration::from_secs(10),
     )
     .await;
 
-    // Recovery 2: the always-hang tenant becomes ok; everything drains.
+    // Recovery 2: the always-hang tenant goes ok; capacity returns without a
+    // restart, within the design bound.
     sink.set_mode("alpha", SinkMode::Ok).await;
+    let t_ok = Instant::now();
     wait_for(
-        || async { sink.deliveries_for("alpha").await == 9 },
+        || async { sink.deliveries_for("alpha").await == ALPHA_TOTAL + 3 },
         Duration::from_secs(10),
     )
     .await;
-
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !app.logs().attempts().unwrap().is_empty() && Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    let recovery = wait_empty(&app, t_ok, RECOVERY_BOUND).await;
     let capacity_returned = app.logs().attempts().unwrap().is_empty();
+    assert!(capacity_returned);
 
     let _ = tx.send(true);
     let stats = consumer.await.unwrap();
     let _ = stop_tx.send(true);
     let sample = sampler.await.unwrap();
 
-    // Bounds (exact peak evidence from the consumer, plus the durable sampler).
-    assert!(
-        stats.outstanding_peak <= 12,
-        "outstanding peak {}",
-        stats.outstanding_peak
-    );
-    assert!(stats.orphan_peak <= 8, "orphan peak {}", stats.orphan_peak);
-    assert!(
-        stats.tenant_orphan_peak <= 2,
+    // Cap engagement (exact): the design bounds were actually exercised.
+    assert_eq!(stats.orphan_peak, 8, "orphan peak {}", stats.orphan_peak);
+    assert_eq!(
+        stats.tenant_orphan_peak, 2,
         "tenant orphan peak {}",
         stats.tenant_orphan_peak
     );
+    assert_eq!(
+        stats.in_flight_peak, 4,
+        "in-flight peak {}",
+        stats.in_flight_peak
+    );
     assert!(
-        sample.max_attempts <= 12,
-        "sampled max attempts {}",
+        stats.outstanding_peak >= 10 && stats.outstanding_peak <= 12,
+        "outstanding peak {} not near-saturated (>=10) within bound (<=12)",
+        stats.outstanding_peak
+    );
+    assert!(
+        stats.overflow_peak > 0,
+        "overflow never engaged: {}",
+        stats.overflow_peak
+    );
+    assert!(
+        sample.max_attempts >= 10 && sample.max_attempts <= 12,
+        "sampled max attempts {} not near-saturated",
         sample.max_attempts
     );
 
     let snap = sink.snapshot().await;
-    // At most 4 concurrent dispatches (the `max_in_flight` cap), by the
-    // consumer's own peak accounting.
-    assert!(
-        stats.in_flight_peak <= 4,
-        "in-flight peak {}",
-        stats.in_flight_peak
-    );
-    // Sink-side concurrency is in-flight plus still-open (hanging) orphans, so
-    // it is bounded by |attempts| ≤ 12, not by the 4-dispatch cap.
-    assert!(
-        snap.max_concurrency <= 12,
-        "max concurrency {}",
-        snap.max_concurrency
-    );
     // Fairness: the always-hang tenant never held more than 1 in-flight + 2
-    // orphans, so its sink-side concurrency never exceeds 3.
+    // orphans, so its sink-side concurrency never exceeds 3, while the others
+    // kept progressing (c1/c2 delivered their full share during chaos).
     let alpha_max = snap.per_tenant_max.get("alpha").copied().unwrap_or(0);
     assert!(alpha_max <= 3, "hang tenant concurrency {alpha_max}");
 
     // No committed retries: commit_then_drop_reply batches got exactly one
     // physical attempt (zero redispatch after the probe found them committed).
-    assert_eq!(sink.attempts_for("c1").await, 15);
-    assert_eq!(sink.attempts_for("c2").await, 15);
+    assert_eq!(sink.attempts_for("c1").await, C_TOTAL);
+    assert_eq!(sink.attempts_for("c2").await, C_TOTAL);
 
-    // No loss or duplicates: 9 + 15 + 15 + 60 = 99 deliveries, each distinct
-    // record id delivered exactly once.
+    // No loss or duplicates: every distinct record id delivered exactly once.
     let delivered_total: usize = snap.per_tenant_deliveries.values().sum();
-    assert_eq!(delivered_total, 99, "delivered {delivered_total} != 99");
-    assert_eq!(snap.delivered.len(), 99);
+    let expected = ALPHA_TOTAL + 3 + 2 * C_TOTAL + 3 * H_TOTAL;
+    assert_eq!(
+        delivered_total, expected,
+        "delivered {delivered_total} != {expected}"
+    );
+    assert_eq!(snap.delivered.len(), expected);
     assert!(
         snap.delivered.values().all(|v| v.len() == 1),
         "duplicate delivery observed"
     );
 
-    // Every non-hang-tenant batch settled; the consumer made real progress.
-    assert!(stats.retired > 0, "no retired batches");
-
-    // Oracle: the non-mutant run must be clean.
-    let violations = oracle(&sink, &sample.released, Some(capacity_returned)).await;
+    let (violations, m) = evaluate(&sink, &sample, Some(capacity_returned)).await;
     assert_eq!(
         violations,
         HashSet::new(),
         "unexpected violations: {violations:?}"
     );
-    assert!(capacity_returned, "capacity did not return to zero");
+    // Measured ≥40 hang aborts and ≥40 committed lost replies (both lost-reply
+    // shapes), plus the attempt/batch counts.
+    assert!(m.hang_aborts >= 40, "hang aborts {} < 40", m.hang_aborts);
+    assert!(
+        m.committed_lost >= 40,
+        "committed lost {} < 40",
+        m.committed_lost
+    );
+    assert_eq!(m.duplicates, 0);
+    assert_eq!(m.overlap_pairs, 0);
+    assert_eq!(m.left_absent_terminal, 0);
+    assert_eq!(m.left_late_terminal, 0);
+    assert!(recovery < RECOVERY_BOUND, "recovery {recovery:?}");
+    eprintln!(
+        "TEST-066 measurements: total_attempts={} hang_aborts={} committed_lost={} \
+         distinct_delivered={} left={} left_clean={} left_late={} left_absent={} \
+         overlap={} duplicates={} recovery={recovery:?}",
+        m.total_attempts,
+        m.hang_aborts,
+        m.committed_lost,
+        m.distinct_delivered,
+        m.left,
+        m.left_clean,
+        m.left_late_terminal,
+        m.left_absent_terminal,
+        m.overlap_pairs,
+        m.duplicates,
+    );
 }
 
 // ---------------------------------------------------------------------------
-// Negative controls (§7): each must produce exactly the expected violation set.
+// Pressure subcase: six all-hang tenants each fill both lanes, so the orphan
+// budget (8) overflows into charged-as-in-flight overflow orphans and the
+// outstanding attempt set reaches the 12 bound.
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn test_066_pressure_outstanding_12() {
+    let dir = TempDir::new();
+    let p = provision(&dir.0, Capture::Full);
+    let (port, app) = spawn(&dir.0, Config::default()).await;
+    let sink = AttemptSink::spawn().await;
+    // Hang long enough that no orphan aborts (and releases) during the test,
+    // so the orphan set stays saturated deterministically.
+    sink.set_max_handle_ms(10_000).await;
+
+    let names = ["alpha", "t2", "t3", "t4", "t5", "t6"];
+    let mut tokens: HashMap<String, String> = HashMap::new();
+    tokens.insert("alpha".to_string(), p.token.clone());
+    for &name in &names[1..] {
+        let (tok, _) = provision_tenant(&app, &p.owner_token, name).await;
+        tokens.insert(name.to_string(), tok);
+    }
+    let mut seq = 0u64;
+    for &name in &names {
+        sink.set_mode(name, SinkMode::Hang).await;
+        ingest_n(port, &tokens[name], 4, &mut seq);
+    }
+
+    let probe_addr: SocketAddr = format!("127.0.0.1:{}", sink.probe_port()).parse().unwrap();
+    let cfg = probe_cfg(probe_addr);
+    let url = format!("http://127.0.0.1:{}/v1/logs", sink.http_port());
+    let (tx, rx) = watch::channel(false);
+    let consumer = tokio::spawn(consumer::run(
+        Signal::Logs,
+        app.logs().clone(),
+        app.authority().clone(),
+        url,
+        cfg,
+        rx,
+    ));
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let sampler = tokio::spawn(sample_loop(app.logs().clone(), stop_rx));
+
+    // Discover the tenants (fixing `live_floor`), then fill the live lanes.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    for &name in &names {
+        ingest_n(port, &tokens[name], 4, &mut seq);
+    }
+
+    // Chaos: every hang tenant orphan-blocks both lanes, so the orphan budget
+    // fills to 8 and the rest overflow (charged as in-flight).
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    let _ = tx.send(true);
+    let stats = consumer.await.unwrap();
+    let _ = stop_tx.send(true);
+    let sample = sampler.await.unwrap();
+
+    assert_eq!(
+        stats.outstanding_peak, 12,
+        "outstanding peak {} != 12",
+        stats.outstanding_peak
+    );
+    assert_eq!(stats.orphan_peak, 8, "orphan peak {}", stats.orphan_peak);
+    assert!(
+        stats.overflow_peak >= 4,
+        "overflow {} < 4",
+        stats.overflow_peak
+    );
+    assert!(
+        sample.max_attempts >= 10,
+        "sampled max attempts {}",
+        sample.max_attempts
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Clean late arrival (m1/R4a): a delayed registration resolved as unknown is
+// fenced, then refused on arrival. It is never processed after its release.
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn test_066_late_arrival_fenced_clean() {
+    let dir = TempDir::new();
+    let p = provision(&dir.0, Capture::Full);
+    let (port, app) = spawn(&dir.0, Config::default()).await;
+    let sink = AttemptSink::spawn().await;
+    sink.set_max_handle_ms(300).await;
+    sink.set_mode("alpha", SinkMode::Ok).await;
+    sink.set_delayed("alpha").await;
+
+    let mut seq = 0u64;
+    ingest_n(port, &p.token, 1, &mut seq);
+
+    let probe_addr: SocketAddr = format!("127.0.0.1:{}", sink.probe_port()).parse().unwrap();
+    let cfg = probe_cfg(probe_addr);
+    let url = format!("http://127.0.0.1:{}/v1/logs", sink.http_port());
+    let (tx, rx) = watch::channel(false);
+    let consumer = tokio::spawn(consumer::run(
+        Signal::Logs,
+        app.logs().clone(),
+        app.authority().clone(),
+        url,
+        cfg,
+        rx,
+    ));
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let sampler = tokio::spawn(sample_loop(app.logs().clone(), stop_rx));
+
+    // Wait for the request to be held (not registered), then release it after
+    // the consumer has resolved it as unknown → fenced → refused.
+    sink.held_notifier().notified().await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    sink.release_registration();
+
+    // The fenced original is refused; the redispatch commits exactly once.
+    wait_for(
+        || async { sink.deliveries_for("alpha").await == 1 },
+        Duration::from_secs(10),
+    )
+    .await;
+    let t_ok = Instant::now();
+    let recovery = wait_empty(&app, t_ok, RECOVERY_BOUND).await;
+
+    let _ = tx.send(true);
+    let _ = consumer.await.unwrap();
+    let _ = stop_tx.send(true);
+    let sample = sampler.await.unwrap();
+    let snap = sink.snapshot().await;
+
+    // Fenced once, delivered once, no processed-after-release, zero intents.
+    assert_eq!(snap.fenced, 1, "fenced {}", snap.fenced);
+    assert_eq!(snap.delivered.len(), 1);
+    assert_eq!(
+        snap.delivered.values().next().unwrap().len(),
+        1,
+        "duplicate on late arrival"
+    );
+    let (violations, m) = evaluate(&sink, &sample, Some(true)).await;
+    assert_eq!(
+        violations,
+        HashSet::new(),
+        "unexpected violations: {violations:?}"
+    );
+    assert_eq!(m.left_absent_terminal, 0);
+    assert!(recovery < RECOVERY_BOUND, "recovery {recovery:?}");
+}
+
+// ---------------------------------------------------------------------------
+// Registry change mid-epoch (B1/R3): a committed batch whose registry is wiped
+// must never be released or redispatched — no duplicate physical delivery.
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn test_066_registry_change_no_duplicate() {
+    let dir = TempDir::new();
+    let p = provision(&dir.0, Capture::Full);
+    let (port, app) = spawn(&dir.0, Config::default()).await;
+    let sink = AttemptSink::spawn().await;
+    sink.set_max_handle_ms(300).await;
+    sink.set_mode("alpha", SinkMode::CommitThenDropReply).await;
+
+    let mut seq = 0u64;
+    ingest_n(port, &p.token, 1, &mut seq);
+
+    let probe_addr: SocketAddr = format!("127.0.0.1:{}", sink.probe_port()).parse().unwrap();
+    // Slow the probe so the committed orphan survives until the wipe lands
+    // (the probe then sees the new registry and must not release it).
+    let mut cfg = probe_cfg(probe_addr);
+    cfg.backoff_min = Duration::from_millis(800);
+    cfg.backoff_max = Duration::from_millis(800);
+    let url = format!("http://127.0.0.1:{}/v1/logs", sink.http_port());
+    let (tx, rx) = watch::channel(false);
+    let consumer = tokio::spawn(consumer::run(
+        Signal::Logs,
+        app.logs().clone(),
+        app.authority().clone(),
+        url,
+        cfg,
+        rx,
+    ));
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let sampler = tokio::spawn(sample_loop(app.logs().clone(), stop_rx));
+
+    // The batch commits (reply dropped) and becomes an orphan.
+    wait_for(
+        || async { sink.deliveries_for("alpha").await == 1 },
+        Duration::from_secs(5),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // Wipe the sink registry mid-epoch: the consumer must detect the change on
+    // its next resolve and never trust the new registry's `refused`.
+    sink.wipe_registry().await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    let _ = tx.send(true);
+    let stats = consumer.await.unwrap();
+    let _ = stop_tx.send(true);
+    let sample = sampler.await.unwrap();
+
+    // The committed attempt was never released/redispatched: one physical
+    // attempt, one delivery, and the charge is retained (attempts() non-empty).
+    assert_eq!(
+        sink.attempts_for("alpha").await,
+        1,
+        "redispatch after registry change"
+    );
+    assert!(
+        !app.logs().attempts().unwrap().is_empty(),
+        "charge released after registry change"
+    );
+    let (violations, _) = evaluate(&sink, &sample, Some(false)).await;
+    assert_eq!(
+        violations,
+        HashSet::from([Violation::CapacityNotReturned]),
+        "registry-change violations: {violations:?} (charge must be kept, dispatch stopped)"
+    );
+    assert!(stats.faulted == 0, "unexpected park on registry change");
+}
+
+// ---------------------------------------------------------------------------
+// Negative controls (§7): each produces exactly the expected violation set.
+// Compiled only under `test-mutants`; a real sink set to `ok` after the chaos
+// phase separates the mutant from a clean consumer (B3), with no hardcoded
+// outcomes.
 // ---------------------------------------------------------------------------
 
 #[cfg(feature = "test-mutants")]
@@ -356,19 +706,21 @@ async fn control_setup() -> (TempDir, u16, Arc<App>, AttemptSink, HashMap<String
     (dir, port, app, sink, tokens)
 }
 
+/// Run a control: hang chaos, then set the sink ok, then measure recovery
+/// against the bound. Returns the violation set and the measurement summary.
 #[cfg(feature = "test-mutants")]
 async fn run_control(
     mutant: Mutant,
     mode: SinkMode,
-    run_ms: u64,
-) -> (HashSet<Violation>, SampleResult) {
+    chaos_ms: u64,
+) -> (HashSet<Violation>, Measurements) {
     let (_dir, port, app, sink, tokens) = control_setup().await;
     sink.set_mode("alpha", mode).await;
     let mut seq = 0u64;
     ingest_n(port, &tokens["alpha"], 1, &mut seq);
 
     let probe_addr: SocketAddr = format!("127.0.0.1:{}", sink.probe_port()).parse().unwrap();
-    let cfg = probe_cfg(probe_addr, mutant);
+    let cfg = with_mutant(probe_cfg(probe_addr), mutant);
     let url = format!("http://127.0.0.1:{}/v1/logs", sink.http_port());
     let (tx, rx) = watch::channel(false);
     let consumer = tokio::spawn(consumer::run(
@@ -382,27 +734,43 @@ async fn run_control(
     let (stop_tx, stop_rx) = watch::channel(false);
     let sampler = tokio::spawn(sample_loop(app.logs().clone(), stop_rx));
 
-    tokio::time::sleep(Duration::from_millis(run_ms)).await;
+    // Chaos phase: the hang/hold produces the lost reply.
+    tokio::time::sleep(Duration::from_millis(chaos_ms)).await;
+
+    // The sink goes ok; measure whether capacity returns within the bound.
+    sink.set_mode("alpha", SinkMode::Ok).await;
+    let t_ok = Instant::now();
+    let mut returned = false;
+    let mut recovery = Duration::ZERO;
+    while t_ok.elapsed() < RECOVERY_BOUND {
+        if app.logs().attempts().unwrap().is_empty() {
+            returned = true;
+            recovery = t_ok.elapsed();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
     let _ = tx.send(true);
     let _ = consumer.await.unwrap();
     let _ = stop_tx.send(true);
     let sample = sampler.await.unwrap();
 
-    let capacity_returned = if mutant == Mutant::NeverRelease {
-        Some(false)
-    } else {
-        None
-    };
-    let violations = oracle(&sink, &sample.released, capacity_returned).await;
-    (violations, sample)
+    // A clean consumer recovers; NeverRelease does not. `capacity_returned` is
+    // measured, never hardcoded (B3).
+    let (violations, m) = evaluate(&sink, &sample, Some(returned)).await;
+    if returned {
+        assert!(recovery < RECOVERY_BOUND, "recovery {recovery:?}");
+    }
+    (violations, m)
 }
 
 #[cfg(feature = "test-mutants")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn control_never_release() {
     // The sink goes ok and the attempt aborts, but the mutant keeps the charge
-    // forever: capacity never returns.
-    let (violations, _) = run_control(Mutant::NeverRelease, SinkMode::Hang, 800).await;
+    // forever: capacity never returns (measured, not hardcoded).
+    let (violations, _) = run_control(Mutant::NeverRelease, SinkMode::Hang, 700).await;
     assert_eq!(
         violations,
         HashSet::from([Violation::CapacityNotReturned]),
@@ -416,7 +784,7 @@ async fn control_release_on_timeout() {
     // The mutant releases on timeout without probe evidence: the sink is still
     // open (released_before_evidence) and the redispatch overlaps it
     // (concurrent_attempt).
-    let (violations, _) = run_control(Mutant::ReleaseOnTimeout, SinkMode::Hang, 800).await;
+    let (violations, _) = run_control(Mutant::ReleaseOnTimeout, SinkMode::Hang, 700).await;
     let expect: HashSet<Violation> = HashSet::from([
         Violation::ReleasedBeforeEvidence,
         Violation::ConcurrentAttempt,
@@ -441,7 +809,7 @@ async fn control_unknown_as_terminal() {
     ingest_n(port, &tokens["alpha"], 1, &mut seq);
 
     let probe_addr: SocketAddr = format!("127.0.0.1:{}", sink.probe_port()).parse().unwrap();
-    let cfg = probe_cfg(probe_addr, Mutant::UnknownAsTerminal);
+    let cfg = with_mutant(probe_cfg(probe_addr), Mutant::UnknownAsTerminal);
     let url = format!("http://127.0.0.1:{}/v1/logs", sink.http_port());
     let (tx, rx) = watch::channel(false);
     let consumer = tokio::spawn(consumer::run(
@@ -455,8 +823,6 @@ async fn control_unknown_as_terminal() {
     let (stop_tx, stop_rx) = watch::channel(false);
     let sampler = tokio::spawn(sample_loop(app.logs().clone(), stop_rx));
 
-    // Wait for the delayed request to be held, then let the consumer orphan it
-    // and release on "unknown", redispatching a fresh attempt that commits.
     sink.held_notifier().notified().await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     sink.release_registration();
@@ -467,7 +833,7 @@ async fn control_unknown_as_terminal() {
     let _ = stop_tx.send(true);
     let sample = sampler.await.unwrap();
 
-    let violations = oracle(&sink, &sample.released, Some(true)).await;
+    let (violations, _) = evaluate(&sink, &sample, Some(true)).await;
     assert_eq!(
         violations,
         HashSet::from([Violation::ProcessedAfterRelease]),

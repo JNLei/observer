@@ -78,6 +78,7 @@ struct AttemptRecord {
 #[derive(Default)]
 struct State {
     max_handle_ms: u64,
+    registry: [u8; 16],
     modes: HashMap<String, SinkMode>,
     attempts: HashMap<AttemptId, AttemptRecord>,
     /// record_id -> delivery instants (one per physical commit).
@@ -97,6 +98,12 @@ struct State {
     /// fencing them (negative-control knob).
     fence_unknown: bool,
     fenced: usize,
+    /// Attempts that aborted via `--max-handle-ms` (`Hang` mode): the
+    /// hang lost-reply shape.
+    hang_aborts: usize,
+    /// Attempts that committed with the reply dropped
+    /// (`CommitThenDropReply` mode): the committed lost-reply shape.
+    committed_lost: usize,
 }
 
 pub struct AttemptSink {
@@ -213,6 +220,7 @@ impl AttemptSink {
     pub async fn spawn() -> AttemptSink {
         let state = Arc::new(Mutex::new(State {
             max_handle_ms: 300,
+            registry: registry_id(),
             fence_unknown: true,
             ..Default::default()
         }));
@@ -223,8 +231,6 @@ impl AttemptSink {
         let http_port = http_listener.local_addr().unwrap().port();
         let probe_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let probe_port = probe_listener.local_addr().unwrap().port();
-
-        let rid = registry_id();
 
         // HTTP sink server.
         {
@@ -348,6 +354,7 @@ impl AttemptSink {
                                     let rec = st.attempts.get_mut(&attempt).expect("registered");
                                     rec.phase = AttemptPhase::Committed { rejected: 0 };
                                     rec.terminal = Some(now);
+                                    st.committed_lost += 1;
                                     if let Some(rid) = &record_id {
                                         st.delivered.entry(rid.clone()).or_default().push(now);
                                         st.per_tenant_deliveries
@@ -366,6 +373,7 @@ impl AttemptSink {
                                 let rec = st.attempts.get_mut(&attempt).expect("registered");
                                 rec.phase = AttemptPhase::Aborted;
                                 rec.terminal = Some(now);
+                                st.hang_aborts += 1;
                                 // No commit, no 200.
                             }
                             SinkMode::Serve503 => {
@@ -413,80 +421,87 @@ impl AttemptSink {
                     };
                     let state = state.clone();
                     tokio::spawn(async move {
-                        let mut buf = Vec::new();
+                        // Serve multiple commands per connection (the consumer
+                        // sends `hello` then `resolve <ids>` on one socket — B1).
                         let mut tmp = [0u8; 1024];
+                        let mut pending = Vec::new();
                         loop {
-                            match stream.read(&mut tmp).await {
-                                Ok(0) => return,
-                                Ok(n) => {
-                                    buf.extend_from_slice(&tmp[..n]);
-                                    if buf.contains(&b'\n') {
-                                        break;
-                                    }
-                                }
-                                Err(_) => return,
-                            }
-                        }
-                        let line = String::from_utf8_lossy(&buf);
-                        let line = line.trim();
-                        let resp = if line == "hello" {
-                            format!("{{\"registry\":\"{}\"}}", hex16(&rid))
-                        } else if let Some(rest) = line.strip_prefix("resolve ") {
-                            if rest == "legacy" {
-                                let open = state
-                                    .lock()
-                                    .await
-                                    .attempts
-                                    .values()
-                                    .filter(|r| r.phase == AttemptPhase::Open)
-                                    .count();
-                                format!("{{\"open\":{open}}}")
-                            } else {
-                                let mut out = String::from("{");
-                                let mut st = state.lock().await;
-                                for tok in rest.split_whitespace() {
-                                    let Some(id) = parse_attempt_wire(tok) else {
+                            // Read one `\n`-terminated line.
+                            let nl = pending.iter().position(|&b| b == b'\n');
+                            if nl.is_none() {
+                                match stream.read(&mut tmp).await {
+                                    Ok(0) => return,
+                                    Ok(n) => {
+                                        pending.extend_from_slice(&tmp[..n]);
                                         continue;
-                                    };
-                                    let phase_str = match st.attempts.get(&id) {
-                                        Some(r) => r.phase.wire(),
-                                        None if st.fence_unknown => {
-                                            // Fence the unknown id atomically.
-                                            let now = Instant::now();
-                                            st.attempts.insert(
-                                                id,
-                                                AttemptRecord {
-                                                    phase: AttemptPhase::Refused,
-                                                    started: now,
-                                                    terminal: Some(now),
-                                                },
-                                            );
-                                            st.fenced += 1;
-                                            "refused".to_string()
-                                        }
-                                        None => {
-                                            // Report unknown without fencing
-                                            // (negative-control knob).
-                                            "unknown".to_string()
-                                        }
-                                    };
-                                    if out.len() > 1 {
-                                        out.push(',');
                                     }
-                                    out.push_str(&format!(
-                                        "\"{}\":\"{}\"",
-                                        attempt_wire(id),
-                                        phase_str
-                                    ));
+                                    Err(_) => return,
                                 }
-                                out.push('}');
-                                out
                             }
-                        } else {
-                            "{}".to_string()
-                        };
-                        let _ = stream.write_all(format!("{resp}\n").as_bytes()).await;
-                        let _ = stream.flush().await;
+                            let nl = nl.expect("checked");
+                            let line = String::from_utf8_lossy(&pending[..nl]).into_owned();
+                            pending.drain(..=nl);
+                            let line = line.trim().to_string();
+                            let resp = if line == "hello" {
+                                let rid = state.lock().await.registry;
+                                format!("{{\"registry\":\"{}\"}}", hex16(&rid))
+                            } else if let Some(rest) = line.strip_prefix("resolve ") {
+                                if rest == "legacy" {
+                                    let open = state
+                                        .lock()
+                                        .await
+                                        .attempts
+                                        .values()
+                                        .filter(|r| r.phase == AttemptPhase::Open)
+                                        .count();
+                                    format!("{{\"open\":{open}}}")
+                                } else {
+                                    let mut out = String::from("{");
+                                    let mut st = state.lock().await;
+                                    for tok in rest.split_whitespace() {
+                                        let Some(id) = parse_attempt_wire(tok) else {
+                                            continue;
+                                        };
+                                        let phase_str = match st.attempts.get(&id) {
+                                            Some(r) => r.phase.wire(),
+                                            None if st.fence_unknown => {
+                                                // Fence the unknown id atomically.
+                                                let now = Instant::now();
+                                                st.attempts.insert(
+                                                    id,
+                                                    AttemptRecord {
+                                                        phase: AttemptPhase::Refused,
+                                                        started: now,
+                                                        terminal: Some(now),
+                                                    },
+                                                );
+                                                st.fenced += 1;
+                                                "refused".to_string()
+                                            }
+                                            None => {
+                                                // Report unknown without fencing
+                                                // (negative-control knob).
+                                                "unknown".to_string()
+                                            }
+                                        };
+                                        if out.len() > 1 {
+                                            out.push(',');
+                                        }
+                                        out.push_str(&format!(
+                                            "\"{}\":\"{}\"",
+                                            attempt_wire(id),
+                                            phase_str
+                                        ));
+                                    }
+                                    out.push('}');
+                                    out
+                                }
+                            } else {
+                                "{}".to_string()
+                            };
+                            let _ = stream.write_all(format!("{resp}\n").as_bytes()).await;
+                            let _ = stream.flush().await;
+                        }
                     });
                 }
             });
@@ -530,6 +545,18 @@ impl AttemptSink {
 
     pub async fn set_fence_unknown(&self, v: bool) {
         self.state.lock().await.fence_unknown = v;
+    }
+
+    /// Simulate a wiped/replaced sink database mid-epoch (B1/R3): a fresh
+    /// registry id and an empty attempt registry. The consumer must detect the
+    /// registry change on its next resolve and never release/redispatch a batch
+    /// that the old registry had already committed.
+    pub async fn wipe_registry(&self) {
+        let mut st = self.state.lock().await;
+        st.registry = registry_id();
+        st.attempts.clear();
+        st.delivered.clear();
+        st.intervals.clear();
     }
 
     pub fn release_registration(&self) {
@@ -589,6 +616,8 @@ impl AttemptSink {
                 .collect(),
             phases: st.attempts.iter().map(|(id, r)| (*id, r.phase)).collect(),
             fenced: st.fenced,
+            hang_aborts: st.hang_aborts,
+            committed_lost: st.committed_lost,
             per_tenant_deliveries: st.per_tenant_deliveries.clone(),
         }
     }
@@ -604,5 +633,7 @@ pub struct SinkSnapshot {
     pub terminals: HashMap<AttemptId, Instant>,
     pub phases: HashMap<AttemptId, AttemptPhase>,
     pub fenced: usize,
+    pub hang_aborts: usize,
+    pub committed_lost: usize,
     pub per_tenant_deliveries: HashMap<String, usize>,
 }

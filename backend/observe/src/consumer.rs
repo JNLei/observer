@@ -120,21 +120,33 @@ pub enum AttemptAccounting {
     },
 }
 
-/// Test-only consumer mutation for the S6b negative controls (§7). `None` in
-/// every non-test build; the `test-mutants` feature is compile-refused in
-/// release builds (mirrors `failpoints`).
+/// Test-only consumer mutation for the S6b negative controls (§7). Only
+/// [`Mutant::None`] exists unless the `test-mutants` feature is enabled, so a
+/// normal (and release) build has no mutant branch; the feature is also
+/// compile-refused in release builds (mirrors `failpoints`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Mutant {
     #[default]
     None,
     /// Never release an orphan, even on authoritative terminal evidence: the
     /// charge is kept forever (`capacity_not_returned`).
+    #[cfg(feature = "test-mutants")]
     NeverRelease,
     /// Release an orphan on timeout without probe evidence
     /// (`released_before_evidence`, possibly `concurrent_attempt`).
+    #[cfg(feature = "test-mutants")]
     ReleaseOnTimeout,
     /// Treat an `unknown` probe answer as terminal (`processed_after_release`).
+    #[cfg(feature = "test-mutants")]
     UnknownAsTerminal,
+}
+
+/// The effective mutant in force. Without the `test-mutants` feature this is
+/// always [`Mutant::None`], so no mutant branch is compiled into a normal
+/// (including release) build.
+#[cfg(feature = "test-mutants")]
+fn cfg_mutant(cfg: &ConsumerConfig) -> Mutant {
+    cfg.mutant
 }
 
 /// Consumer tuning. Local-only; the defaults are the plan §4 starting bounds.
@@ -193,8 +205,10 @@ pub struct ConsumerConfig {
     pub orphan_per_tenant_max: usize,
     /// Deadline for one probe (control-socket) call in `Probe` mode.
     pub probe_timeout: Duration,
-    /// Test-only mutation (S6b negative controls). `Mutant::None` in every
-    /// non-test build; only the `test-mutants` feature's tests set it.
+    /// Test-only mutation (S6b negative controls). Present only under the
+    /// `test-mutants` feature; the effective mutant is `Mutant::None` in every
+    /// other build (see [`cfg_mutant`]).
+    #[cfg(feature = "test-mutants")]
     pub mutant: Mutant,
 }
 
@@ -217,6 +231,7 @@ impl Default for ConsumerConfig {
             orphan_max: 8,
             orphan_per_tenant_max: 2,
             probe_timeout: Duration::from_secs(1),
+            #[cfg(feature = "test-mutants")]
             mutant: Mutant::None,
         }
     }
@@ -302,6 +317,8 @@ pub struct ConsumerStats {
     /// Peak concurrent in-flight dispatches (the `max_in_flight` cap), `Probe`
     /// mode.
     pub in_flight_peak: u64,
+    /// Peak overflow orphans still charged as in-flight, `Probe` mode.
+    pub overflow_peak: u64,
 }
 
 /// Drain one signal's log into its sink until `shutdown` flips true.
@@ -361,7 +378,20 @@ pub async fn run(
         park_diagnostic(signal);
         return run.stats;
     }
-    if matches!(cfg.attempt_accounting, AttemptAccounting::Probe { .. }) {
+    if let AttemptAccounting::Probe { probe_addr } = cfg.attempt_accounting {
+        // The probe shares the sink's loopback-only trust domain (§2): refuse a
+        // non-loopback probe address up front, before any connection.
+        if !probe_addr.ip().is_loopback() {
+            run.stats.log_errors += 1;
+            run.stats.faulted += 1;
+            eprintln!(
+                "observe consumer {}: non-loopback probe address {}; parking",
+                signal.name(),
+                probe_addr
+            );
+            park_diagnostic(signal);
+            return run.stats;
+        }
         // Draw a fresh epoch (re-drawn on collision with a stored intent).
         sched.sequencer = Some(AttemptSequencer::new(&stored));
     }
@@ -544,6 +574,7 @@ fn finish(mut run: Run, sched: &Sched) -> ConsumerStats {
     run.stats.outstanding_peak = sched.outstanding_peak as u64;
     run.stats.tenant_orphan_peak = sched.tenant_orphan_peak as u64;
     run.stats.in_flight_peak = sched.in_flight_peak as u64;
+    run.stats.overflow_peak = sched.overflow_peak as u64;
     run.stats
 }
 
@@ -999,6 +1030,16 @@ impl Orphans {
             .count()
     }
 
+    /// Whether one of a tenant's lanes has an outstanding orphan blocking its
+    /// head. An orphan is always the lane's head (FIFO: the cursor never
+    /// advances past it), so a blocked lane is ineligible while the other lane
+    /// proceeds (work-conserving).
+    fn lane_has_orphan(&self, tenant: TenantId, lane: usize) -> bool {
+        self.by_attempt
+            .values()
+            .any(|e| e.b.tenant == tenant && e.b.lane == lane)
+    }
+
     fn get(&self, id: &AttemptId) -> Option<&OrphanEntry> {
         self.by_attempt.get(id)
     }
@@ -1258,10 +1299,8 @@ struct Sched {
     /// Lost-reply attempts still outstanding at the sink (C16′).
     orphans: Orphans,
     /// A successful `hello` bound this epoch's registry (`true` once done).
+    /// Cleared on a registry-id mismatch, which blocks fresh dispatch.
     hello_done: bool,
-    /// A registry-id mismatch was observed: every later `unknown`/fence answer
-    /// is untrusted, so charges are kept rather than released (§8 P3).
-    registry_mismatch: bool,
     /// The in-flight probe (control-socket) call, if any; at most one.
     probe_in_flight: Option<oneshot::Receiver<ProbeReply>>,
     /// Earliest instant the next probe may fire.
@@ -1273,6 +1312,7 @@ struct Sched {
     outstanding_peak: usize,
     tenant_orphan_peak: usize,
     in_flight_peak: usize,
+    overflow_peak: usize,
 }
 
 impl Sched {
@@ -1291,7 +1331,6 @@ impl Sched {
             sequencer: None,
             orphans: Orphans::new(),
             hello_done: false,
-            registry_mismatch: false,
             probe_in_flight: None,
             probe_until: Instant::now(),
             probe_backoff: cfg.backoff_min,
@@ -1299,6 +1338,7 @@ impl Sched {
             outstanding_peak: 0,
             tenant_orphan_peak: 0,
             in_flight_peak: 0,
+            overflow_peak: 0,
         }
     }
 
@@ -1308,6 +1348,7 @@ impl Sched {
         self.outstanding_peak = self.outstanding_peak.max(self.outstanding_len());
         self.orphan_peak = self.orphan_peak.max(self.orphans.orphaned_count());
         self.in_flight_peak = self.in_flight_peak.max(self.in_flight.len());
+        self.overflow_peak = self.overflow_peak.max(self.orphans.overflow_count());
         let mut counts: HashMap<TenantId, usize> = HashMap::new();
         for e in self.orphans.by_attempt.values() {
             if !e.charged_in_flight {
@@ -1824,27 +1865,36 @@ async fn fill(ctx: &Ctx<'_>, run: &mut Run, sched: &mut Sched, limit: usize) -> 
 
         // Read each lane's head. The old lane is rows `(old_after, floor]`; the
         // live lane is rows `(max(live_after, floor), ∞)`, so the two never
-        // overlap and the same row is never dispatched twice.
-        let old_head =
+        // overlap and the same row is never dispatched twice. An orphan-blocked
+        // lane (B2) has its head skipped: the orphan blocks only its own lane,
+        // so the other lane proceeds while FIFO within each lane is preserved.
+        let old_head = if sched.orphans.lane_has_orphan(tenant, LANE_OLD) {
+            Vec::new()
+        } else {
             match read_open_head(ctx.log, tenant, old_after, ctx.cfg.read_page_bytes).await {
                 Ok(h) => h,
                 Err(_) => {
                     run.stats.log_errors += 1;
                     continue;
                 }
-            };
-        let live_head = match read_open_head(
-            ctx.log,
-            tenant,
-            live_after.max(floor),
-            ctx.cfg.read_page_bytes,
-        )
-        .await
-        {
-            Ok(h) => h,
-            Err(_) => {
-                run.stats.log_errors += 1;
-                continue;
+            }
+        };
+        let live_head = if sched.orphans.lane_has_orphan(tenant, LANE_LIVE) {
+            Vec::new()
+        } else {
+            match read_open_head(
+                ctx.log,
+                tenant,
+                live_after.max(floor),
+                ctx.cfg.read_page_bytes,
+            )
+            .await
+            {
+                Ok(h) => h,
+                Err(_) => {
+                    run.stats.log_errors += 1;
+                    continue;
+                }
             }
         };
         // Exclude any head whose known outcome is still pending a local settle
@@ -2009,9 +2059,23 @@ fn clear_slot(sched: &mut Sched, tenant: TenantId) {
     }
 }
 
+/// Remove a resolved orphan and free its tenant slot **only if it was still
+/// charged as in-flight** (overflow). A non-overflow orphan freed the tenant's
+/// active-dispatch slot at admission (the tenant's other lane may be actively
+/// dispatching), so clearing it here would wipe a concurrent dispatch.
+fn remove_orphan(sched: &mut Sched, id: &AttemptId) {
+    if let Some(e) = sched.orphans.remove(id) {
+        if e.charged_in_flight {
+            clear_slot(sched, e.b.tenant);
+        }
+    }
+}
+
 /// Admit a lost-reply attempt into the orphan set (C16′). If the per-signal or
 /// per-tenant orphan budget is full, the attempt stays charged as in-flight
 /// (overflow): the tenant slot and the global in-flight count stay occupied.
+/// Otherwise the orphan blocks only its own lane head, so the tenant's active
+/// dispatch slot is freed and its other lane can proceed (work-conserving).
 /// Idempotent: an already-tracked id is left unchanged (a re-admission during
 /// a deferred release must not re-count it).
 fn admit_orphan(sched: &mut Sched, cfg: &ConsumerConfig, id: AttemptId, b: BatchRef) {
@@ -2028,6 +2092,9 @@ fn admit_orphan(sched: &mut Sched, cfg: &ConsumerConfig, id: AttemptId, b: Batch
             charged_in_flight: overflow,
         },
     );
+    if !overflow {
+        clear_slot(sched, b.tenant);
+    }
     sched.note_peaks();
 }
 
@@ -2054,10 +2121,21 @@ async fn release_attempt(
     id: AttemptId,
     b: BatchRef,
 ) -> Release {
+    // A live attempt (no orphan entry yet) and an overflow orphan both occupy
+    // the tenant's active-dispatch slot; a non-overflow orphan does not (it
+    // freed the slot at admission), so it must not be cleared here or it would
+    // wipe a concurrent dispatch on the tenant's other lane.
+    let charged = sched
+        .orphans
+        .get(&id)
+        .map(|e| e.charged_in_flight)
+        .unwrap_or(true);
     match end_attempts(ctx.log, &[id]).await {
         Ok(_) => {
             sched.orphans.remove(&id);
-            clear_slot(sched, b.tenant);
+            if charged {
+                clear_slot(sched, b.tenant);
+            }
             sched.note_peaks();
             Release::Released
         }
@@ -2097,19 +2175,19 @@ async fn apply_evidence(
         Some(&e) => e,
         None => return Flow::Continue, // stale answer: attempt already resolved
     };
-    let mutant = ctx.cfg.mutant;
     match ans {
         ProbeAnswer::Open => {
             // Still processing: keep the charge, never redispatch.
             sched.orphans.mark_seen_open(&id);
             Flow::Continue
         }
-        ProbeAnswer::Committed { rejected: _ } if mutant == Mutant::NeverRelease => {
-            // Mutant: never release, even on authoritative commit evidence.
-            sched.orphans.mark_seen_open(&id);
-            Flow::Continue
-        }
         ProbeAnswer::Committed { rejected } => {
+            #[cfg(feature = "test-mutants")]
+            if cfg_mutant(ctx.cfg) == Mutant::NeverRelease {
+                // Mutant: never release, even on authoritative commit evidence.
+                sched.orphans.mark_seen_open(&id);
+                return Flow::Continue;
+            }
             // Authoritative terminal evidence: settle locally exactly once,
             // zero redispatch. A committed attempt is never retried.
             let b = entry.b;
@@ -2123,8 +2201,7 @@ async fn apply_evidence(
             }
             // E5: a committed partial head discards any deferral it witnesses.
             sched.gate.resolved_non_success(b.position);
-            sched.orphans.remove(&id);
-            clear_slot(sched, b.tenant);
+            remove_orphan(sched, &id);
             sched.note_peaks();
             let settlement = if rejected == 0 {
                 Settlement::accepted()
@@ -2145,11 +2222,12 @@ async fn apply_evidence(
             .await;
             apply_settle_outcome(sched, b.tenant, b.lane, so)
         }
-        ProbeAnswer::Aborted | ProbeAnswer::Refused if mutant == Mutant::NeverRelease => {
-            // Mutant: keep the charge forever.
-            Flow::Continue
-        }
         ProbeAnswer::Aborted | ProbeAnswer::Refused => {
+            #[cfg(feature = "test-mutants")]
+            if cfg_mutant(ctx.cfg) == Mutant::NeverRelease {
+                // Mutant: keep the charge forever.
+                return Flow::Continue;
+            }
             // Terminated without effect: release the charge, eligible again
             // (same record IDs) after tenant backoff. FIFO is preserved (the
             // head is never skipped) and flags are never cleared.
@@ -2165,22 +2243,24 @@ async fn apply_evidence(
                 Release::Fault => Flow::Park,
             }
         }
-        ProbeAnswer::Unknown if mutant == Mutant::UnknownAsTerminal => {
-            // Mutant: treat an untrusted `unknown` as terminal — release and
-            // redispatch, which lets a late arrival be processed after release.
-            let b = entry.b;
-            match release_attempt(ctx, run, sched, id, b).await {
-                Release::Released => {
-                    if let Some(s) = sched.tenants.get_mut(&b.tenant) {
-                        s.backoff_for(ctx.cfg, Instant::now(), None);
-                    }
-                    Flow::Continue
-                }
-                Release::Deferred => Flow::Continue,
-                Release::Fault => Flow::Park,
-            }
-        }
         ProbeAnswer::Unknown => {
+            #[cfg(feature = "test-mutants")]
+            if cfg_mutant(ctx.cfg) == Mutant::UnknownAsTerminal {
+                // Mutant: treat an untrusted `unknown` as terminal — release
+                // and redispatch, which lets a late arrival be processed after
+                // release.
+                let b = entry.b;
+                return match release_attempt(ctx, run, sched, id, b).await {
+                    Release::Released => {
+                        if let Some(s) = sched.tenants.get_mut(&b.tenant) {
+                            s.backoff_for(ctx.cfg, Instant::now(), None);
+                        }
+                        Flow::Continue
+                    }
+                    Release::Deferred => Flow::Continue,
+                    Release::Fault => Flow::Park,
+                };
+            }
             // Untrusted (registry mismatch / never recognised): keep the charge
             // (§8 P3); never release and never redispatch.
             Flow::Continue
@@ -2188,8 +2268,11 @@ async fn apply_evidence(
     }
 }
 
-/// Apply a completed probe reply: bind the registry from `hello`, then act on
-/// each `resolve` answer. A mismatched registry makes every answer untrusted.
+/// Apply a completed probe reply: verify the registry from the `hello` carried
+/// on the **same connection** as this reply's `resolve` (B1), then act on each
+/// `resolve` answer. Every probe call re-verifies the registry, so a wiped or
+/// replaced sink database makes that call's answers untrusted — the charges are
+/// kept and dispatch stops (no release, retry or fresh dispatch on mismatch).
 async fn apply_probe_reply(
     ctx: &Ctx<'_>,
     run: &mut Run,
@@ -2202,43 +2285,43 @@ async fn apply_probe_reply(
         sched.probe_until = Instant::now() + sched.probe_backoff;
         return Flow::Continue;
     }
-    if let Some(hello) = reply.hello {
-        match hello {
-            Ok(id) => match bind_attempt_registry(ctx.log, id).await {
-                Ok(RegistryBinding::Bound | RegistryBinding::Matches) => {
-                    sched.hello_done = true;
-                }
-                Ok(RegistryBinding::Mismatch) => {
-                    // A wiped/changed sink database: later "never seen" answers
-                    // are untrusted, so charges are kept (P3).
-                    sched.hello_done = true;
-                    sched.registry_mismatch = true;
-                    eprintln!(
-                        "observe consumer {}: sink registry id mismatch; keeping attempt charges",
-                        ctx.signal.name()
-                    );
-                }
-                Err(_) => {
-                    run.stats.log_errors += 1;
-                    sched.probe_backoff = grow_backoff(sched.probe_backoff, ctx.cfg.backoff_max);
-                    sched.probe_until = Instant::now() + sched.probe_backoff;
-                    return Flow::Continue;
-                }
-            },
-            Err(()) => {
-                // Malformed hello: back off, keep the charge.
-                run.stats.log_errors += 1;
-                sched.probe_backoff = grow_backoff(sched.probe_backoff, ctx.cfg.backoff_max);
-                sched.probe_until = Instant::now() + sched.probe_backoff;
-                return Flow::Continue;
-            }
+    // `probe_sink` always sends `hello` first, so a non-unreachable reply must
+    // carry a registry id. Malformed or mismatched: keep all charges, back off,
+    // and never trust the accompanying `resolve` answers.
+    let id = match reply.hello {
+        Some(Ok(id)) => id,
+        Some(Err(())) | None => {
+            run.stats.log_errors += 1;
+            sched.probe_backoff = grow_backoff(sched.probe_backoff, ctx.cfg.backoff_max);
+            sched.probe_until = Instant::now() + sched.probe_backoff;
+            return Flow::Continue;
         }
-    }
-    if sched.registry_mismatch {
-        // Keep all charges; nothing here is trusted.
-        sched.probe_backoff = ctx.cfg.backoff_min;
-        sched.probe_until = Instant::now() + ctx.cfg.backoff_min;
-        return Flow::Continue;
+    };
+    match bind_attempt_registry(ctx.log, id).await {
+        Ok(RegistryBinding::Bound | RegistryBinding::Matches) => {
+            sched.hello_done = true;
+        }
+        Ok(RegistryBinding::Mismatch) => {
+            // A wiped/changed sink database. "Never seen" no longer implies
+            // "never processed", so this reply's answers are untrusted: keep
+            // every charge, block fresh dispatch (fail closed, P3), and back
+            // off. Only an operator release or a matching registry resumes.
+            sched.hello_done = false;
+            run.stats.log_errors += 1;
+            eprintln!(
+                "observe consumer {}: sink registry id mismatch; keeping attempt charges and stopping dispatch",
+                ctx.signal.name()
+            );
+            sched.probe_backoff = grow_backoff(sched.probe_backoff, ctx.cfg.backoff_max);
+            sched.probe_until = Instant::now() + sched.probe_backoff;
+            return Flow::Continue;
+        }
+        Err(_) => {
+            run.stats.log_errors += 1;
+            sched.probe_backoff = grow_backoff(sched.probe_backoff, ctx.cfg.backoff_max);
+            sched.probe_until = Instant::now() + sched.probe_backoff;
+            return Flow::Continue;
+        }
     }
     for (id, ans) in reply.answers {
         if let Flow::Park = apply_evidence(ctx, run, sched, id, ans).await {
@@ -2251,8 +2334,9 @@ async fn apply_probe_reply(
     Flow::Continue
 }
 
-/// Fire the next probe call (hello or resolve) when due, and apply any
-/// completed probe reply. At most one probe call is in flight per signal.
+/// Fire the next probe call when due, and apply any completed reply. At most
+/// one probe call is in flight per signal. Every call carries `hello` plus any
+/// outstanding `resolve` ids on the same connection (B1).
 async fn drive_probe(ctx: &Ctx<'_>, run: &mut Run, sched: &mut Sched) -> Flow {
     // Apply a completed reply, if any.
     if let Some(mut rx) = sched.probe_in_flight.take() {
@@ -2287,19 +2371,14 @@ async fn drive_probe(ctx: &Ctx<'_>, run: &mut Run, sched: &mut Sched) -> Flow {
     if now < sched.probe_until {
         return Flow::Continue;
     }
-    let do_hello = !sched.hello_done;
-    let ids: Vec<AttemptId> = if do_hello {
-        Vec::new()
-    } else {
-        sched.orphans.by_attempt.keys().copied().collect()
-    };
-    if !do_hello && ids.is_empty() {
+    let ids: Vec<AttemptId> = sched.orphans.by_attempt.keys().copied().collect();
+    if sched.hello_done && ids.is_empty() {
         return Flow::Continue; // nothing outstanding to resolve
     }
     let (tx, rx) = oneshot::channel();
     let timeout = ctx.cfg.probe_timeout;
     tokio::spawn(async move {
-        let reply = probe_sink(probe_addr, timeout, do_hello, &ids).await;
+        let reply = probe_sink(probe_addr, timeout, &ids).await;
         let _ = tx.send(reply);
     });
     sched.probe_in_flight = Some(rx);
@@ -2544,26 +2623,37 @@ async fn handle_result(
                             Release::Fault => return Flow::Park,
                         }
                         handle_ambiguous(ctx, run, sched, b, connect).await
-                    } else if ctx.cfg.mutant == Mutant::ReleaseOnTimeout {
-                        // Mutant: release on timeout without probe evidence. The
-                        // sink may still be running the attempt, so a re-dispatch
-                        // can overlap it (released_before_evidence, possibly
-                        // concurrent_attempt).
-                        match release_attempt(ctx, run, sched, id, b).await {
-                            Release::Released => {
-                                if let Some(s) = sched.tenants.get_mut(&b.tenant) {
-                                    s.backoff_for(ctx.cfg, Instant::now(), None);
-                                }
-                                Flow::Continue
-                            }
-                            Release::Deferred => Flow::Continue,
-                            Release::Fault => Flow::Park,
-                        }
                     } else {
+                        #[cfg(feature = "test-mutants")]
+                        if cfg_mutant(ctx.cfg) == Mutant::ReleaseOnTimeout {
+                            // Mutant: release on timeout without probe evidence.
+                            // The sink may still be running the attempt, so a
+                            // re-dispatch can overlap it (released_before_evidence,
+                            // possibly concurrent_attempt).
+                            return match release_attempt(ctx, run, sched, id, b).await {
+                                Release::Released => {
+                                    if let Some(s) = sched.tenants.get_mut(&b.tenant) {
+                                        s.backoff_for(ctx.cfg, Instant::now(), None);
+                                    }
+                                    Flow::Continue
+                                }
+                                Release::Deferred => Flow::Continue,
+                                Release::Fault => Flow::Park,
+                            };
+                        }
                         // Lost reply: the attempt may still be running at the
                         // sink. Keep the charge as an orphan (or overflow);
-                        // never re-dispatch while it is outstanding.
-                        let _ = run.retry.record_ambiguous(position);
+                        // never re-dispatch while it is outstanding. A first
+                        // ambiguity is durably marked (S4b) before the orphan
+                        // is ever released or redispatched.
+                        let (first, _exhausted) = run.retry.record_ambiguous(position);
+                        if first {
+                            let s = sched
+                                .tenants
+                                .entry(tenant)
+                                .or_insert_with(|| TenantSched::new(0));
+                            s.pending_mark = Some(PendingMark { position, batch_id });
+                        }
                         admit_orphan(sched, ctx.cfg, id, b);
                         Flow::Continue
                     }
@@ -3086,21 +3176,28 @@ fn parse_resolve(line: &[u8]) -> std::result::Result<HashMap<AttemptId, ProbeAns
 /// given ids. Runs as its own task and never blocks the loop. On any connect,
 /// read, write, timeout or malformed reply the whole call is `unreachable`
 /// (nothing in it is evidence).
-async fn probe_sink(
-    addr: SocketAddr,
-    timeout: Duration,
-    do_hello: bool,
-    ids: &[AttemptId],
-) -> ProbeReply {
+/// One probe (control-socket) call: `hello`, then `resolve` for the given ids,
+/// on the **same connection** so the registry id can be verified before any
+/// `resolve` answer is trusted (B1). Runs as its own task and never blocks the
+/// loop. On any connect, read, write, timeout, malformed reply, or a
+/// non-loopback address the whole call is `unreachable` (nothing in it is
+/// evidence).
+async fn probe_sink(addr: SocketAddr, timeout: Duration, ids: &[AttemptId]) -> ProbeReply {
+    // The probe shares the sink's loopback-only trust domain (§2): a
+    // non-loopback address is never dialled.
+    if !addr.ip().is_loopback() {
+        return ProbeReply {
+            hello: None,
+            answers: HashMap::new(),
+            unreachable: true,
+        };
+    }
     use tokio::io::AsyncWriteExt;
     let work = async {
         let mut stream = tokio::net::TcpStream::connect(addr).await.map_err(|_| ())?;
-        let mut hello = None;
-        if do_hello {
-            stream.write_all(b"hello\n").await.map_err(|_| ())?;
-            let line = read_probe_line(&mut stream).await.map_err(|_| ())?;
-            hello = Some(parse_hello(&line));
-        }
+        stream.write_all(b"hello\n").await.map_err(|_| ())?;
+        let line = read_probe_line(&mut stream).await.map_err(|_| ())?;
+        let hello = parse_hello(&line);
         let mut answers = HashMap::new();
         if !ids.is_empty() {
             let mut line = String::from("resolve");
@@ -3117,7 +3214,7 @@ async fn probe_sink(
     };
     match tokio::time::timeout(timeout, work).await {
         Ok(Ok((hello, answers))) => ProbeReply {
-            hello,
+            hello: Some(hello),
             answers,
             unreachable: false,
         },
