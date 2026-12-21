@@ -234,6 +234,19 @@ impl IngestLog for MemLog {
         Ok(out)
     }
 
+    fn open_tenants(&self) -> Result<Vec<TenantId>> {
+        let s = self.inner.lock().unwrap();
+        let mut tenants: Vec<TenantId> = s
+            .batches
+            .iter()
+            .filter(|b| b.outcome.is_none() && !b.auth_hold)
+            .map(|b| b.tenant)
+            .collect();
+        tenants.sort_unstable();
+        tenants.dedup();
+        Ok(tenants)
+    }
+
     fn stats(&self) -> Stats {
         let s = self.inner.lock().unwrap();
         let committed = s.batches.iter().map(|b| b.position).max().unwrap_or(0);

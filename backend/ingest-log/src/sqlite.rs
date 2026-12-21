@@ -108,6 +108,8 @@ const READ_OPEN_SQL: &str =
     rejected_count, delivery_flags, payload FROM batches \
     WHERE tenant = ?1 AND tenant_seq > ?2 AND outcome IS NULL AND auth_hold = 0 \
     ORDER BY tenant_seq ASC LIMIT ?3";
+const OPEN_TENANTS_SQL: &str =
+    "SELECT DISTINCT tenant FROM batches WHERE outcome IS NULL AND auth_hold = 0 ORDER BY tenant";
 const SETTLE_SELECT_SQL: &str =
     "SELECT outcome, auth_hold, tenant, n, length(payload) FROM batches \
      WHERE pos = ?1 AND batch_id = ?2";
@@ -888,6 +890,22 @@ impl IngestLog for SqliteLog {
             if bytes >= max_bytes {
                 break;
             }
+        }
+        Ok(out)
+    }
+
+    fn open_tenants(&self) -> Result<Vec<TenantId>> {
+        // A transient discovery read failure is injected here (failpoints
+        // feature only) so the consumer can prove it treats it as an error,
+        // not an empty tenant set.
+        failpoint::maybe_trigger(&self.inner.failpoint, Failpoint::OpenTenantsError)?;
+        let conn = self.read_connection()?;
+        let mut stmt = conn.prepare(OPEN_TENANTS_SQL).map_err(Error::from_sqlite)?;
+        let mut rows = stmt.query([]).map_err(Error::from_sqlite)?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().map_err(Error::from_sqlite)? {
+            let tenant: i64 = row.get(0).map_err(Error::from_sqlite)?;
+            out.push(tenant as u64);
         }
         Ok(out)
     }

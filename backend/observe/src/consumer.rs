@@ -12,7 +12,9 @@
 //!
 //! * The client ACK is the intake's durable `append`; it never waits on the
 //!   sink (this loop is fire-and-forget from the intake's point of view).
-//! * One consumer drains one signal, one batch in flight at a time (bounded).
+//! * One consumer drains one signal with a bounded total of in-flight sends
+//!   (`max_in_flight`) and at most one in flight per tenant; tenants are
+//!   dispatched round-robin (S4c).
 //! * Progress is retirement: a batch is deleted only after the sink confirms a
 //!   terminal outcome. Held batches are never retired and never sent; they are
 //!   retained and skipped, so advancing progress past them loses nothing.
@@ -27,8 +29,8 @@
 //! * Ambiguous and retryable outcomes are never retired and never blindly
 //!   retried without backoff; a replayed ambiguous delivery may duplicate. A
 //!   retryable failure only counts toward the retry-exhausted budget when
-//!   another batch to the same sink completed a full success (200, zero
-//!   rejected) since the batch's previous failure (C13), and a 429
+//!   another batch of the same tenant completed a full success (200, zero
+//!   rejected) since the batch's previous failure (C13′), and a 429
 //!   (throttling) never counts at all — so an outage or throttling never
 //!   quarantines.
 
@@ -39,7 +41,8 @@ use hyper::{body::Incoming, client::conn::http1, header, Method, Request, Respon
 use hyper_util::rt::TokioIo;
 use observer_ingest_log::{
     BatchState, Error as LogError, ErrorKind as LogErrorKind, IngestLog, Position, Settled,
-    Settlement, SqliteLog, StoredBatch, FLAG_AMBIGUOUS_ATTEMPT, FLAG_POSSIBLY_IN_SINK,
+    Settlement, SqliteLog, StoredBatch, TenantId, TenantSeq, FLAG_AMBIGUOUS_ATTEMPT,
+    FLAG_POSSIBLY_IN_SINK,
 };
 use opentelemetry_proto::tonic::collector::{
     logs::v1::ExportLogsServiceRequest, trace::v1::ExportTraceServiceRequest,
@@ -50,7 +53,7 @@ use opentelemetry_proto::tonic::common::v1::{
 use prost::Message;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 /// Reserved record-attribute keys stamped by the I3b consumer (benchmark
@@ -106,12 +109,15 @@ pub struct ConsumerConfig {
     /// stops dispatching new batches but never drops a known outcome.
     pub pending_settle_max: usize,
     /// Retryable-failure budget before a batch is quarantined as
-    /// `retry_exhausted` (C13). A failure only counts against this budget when
-    /// another batch to the same sink completed a full success (200, zero
+    /// `retry_exhausted` (C13′). A failure only counts against this budget when
+    /// another batch of the same tenant completed a full success (200, zero
     /// rejected) since the batch's previous failure, and a 429 (throttling)
     /// never counts at all — so a store outage or throttling never exhausts
     /// anything.
     pub max_poison_attempts: u32,
+    /// Bound on the signal's total concurrent in-flight dispatches (S4c).
+    /// At most one is in flight per tenant; this caps the total across tenants.
+    pub max_in_flight: usize,
 }
 
 impl Default for ConsumerConfig {
@@ -126,6 +132,7 @@ impl Default for ConsumerConfig {
             max_response_bytes: 64 * 1024,
             pending_settle_max: 64,
             max_poison_attempts: 8,
+            max_in_flight: 4,
         }
     }
 }
@@ -151,8 +158,11 @@ pub enum Outcome {
         retry_after: Option<Duration>,
     },
     /// Transport failure, timeout or lost reply. Ambiguous; a replay may
-    /// duplicate.
-    Ambiguous,
+    /// duplicate. `connect` is true when the failure happened with no HTTP
+    /// exchange (connect refused or DNS failure), which is store-wide evidence
+    /// (C13′), and false for a timeout or lost reply after the request may
+    /// have been sent.
+    Ambiguous { connect: bool },
 }
 
 impl Outcome {
@@ -212,13 +222,16 @@ pub async fn run(
     let mut run = Run {
         stats: ConsumerStats::default(),
         retry: RetryEvidence::new(cfg.max_poison_attempts),
-        pending_mark: None,
     };
-    let mut from: Position = 0;
-    let mut backoff = cfg.backoff_min;
-    let mut settle_backoff = cfg.backoff_min;
-    let mut mark_backoff = cfg.backoff_min;
-    let mut pending = PendingSet::new(cfg.pending_settle_max);
+    let mut sched = Sched::new(&cfg);
+    let ctx = Ctx {
+        log: &log,
+        authority: &authority,
+        sink_url: &sink_url,
+        cfg: &cfg,
+        signal,
+    };
+
     loop {
         if *shutdown.borrow() {
             break;
@@ -229,10 +242,10 @@ pub async fn run(
         // never re-read for dispatch and never dropped.
         match drain_pending(
             &log,
-            &mut pending,
+            &mut sched.pending,
             signal,
             &cfg,
-            &mut settle_backoff,
+            &mut sched.settle_backoff,
             &mut run,
         )
         .await
@@ -244,19 +257,14 @@ pub async fn run(
             }
             Drain::Faulted => {
                 run.stats.faulted += 1;
-                eprintln!(
-                    "observe consumer {}: partition faulted; parking until restart",
-                    signal.name()
-                );
+                park_diagnostic(signal);
                 return run.stats;
             }
         }
 
         // S4b: a first-ambiguous batch's flags must be durably marked before it
-        // is re-dispatched or held (a lost reply means the sink may already
-        // hold the data). Retry only the mark, never a redispatch, never a
-        // cursor skip.
-        match drain_pending_mark(&log, &mut run, signal, &cfg, &mut mark_backoff).await {
+        // is re-dispatched or held. Retry only the mark, never a redispatch.
+        match drain_pending_marks(&log, &mut sched, signal, &cfg, &mut run).await {
             Drain::Cleared => {}
             Drain::Retry(wait) => {
                 sleep(wait, &mut shutdown).await;
@@ -264,89 +272,129 @@ pub async fn run(
             }
             Drain::Faulted => {
                 run.stats.faulted += 1;
-                eprintln!(
-                    "observe consumer {}: partition faulted; parking until restart",
-                    signal.name()
-                );
+                park_diagnostic(signal);
                 return run.stats;
             }
         }
 
-        // Never dispatch while the settle backlog is at its bound: known
-        // outcomes are retained, not dropped.
-        if pending.is_full() {
-            sleep(cfg.poll_interval, &mut shutdown).await;
-            continue;
-        }
-
-        let page = match read_page(&log, from, cfg.read_page_bytes).await {
-            Ok(page) => page,
-            Err(e) => {
-                run.stats.log_errors += 1;
-                eprintln!("observe consumer {}: read failed: {e:?}", signal.name());
-                sleep(cfg.poll_interval, &mut shutdown).await;
-                continue;
-            }
-        };
-        if page.is_empty() {
-            sleep(cfg.poll_interval, &mut shutdown).await;
-            continue;
-        }
-        let mut blocked_retry: Option<Option<Duration>> = None;
-        let attempts_before = attempts(&run.stats);
-        for batch in page {
-            if *shutdown.borrow() {
-                break;
-            }
-            match process(signal, &log, &authority, &sink_url, &cfg, &batch, &mut run).await {
-                Step::Advance(next) => {
-                    from = next;
-                    backoff = cfg.backoff_min;
-                }
-                Step::Block(retry_after) => {
-                    blocked_retry = Some(retry_after);
-                    break;
-                }
-                Step::Defer(entry) => {
-                    // Known outcome, settle refused non-faultingly: advance past
-                    // the row (it is never re-read for dispatch) and retry only
-                    // the settle at the top of the loop.
-                    pending.insert(entry);
-                    from = entry.position + 1;
-                    backoff = cfg.backoff_min;
-                    break;
-                }
-                Step::Park => {
-                    run.stats.faulted += 1;
+        // Collect every completed in-flight result.
+        while let Some(res) = sched.in_flight.try_join_next() {
+            let res = match res {
+                Ok(r) => r,
+                Err(e) => {
+                    // A dispatch task panicked: fail closed. Park instead of
+                    // silently wedging the tenant's in-flight slot or
+                    // continuing in an inconsistent state; the unsettled
+                    // batches replay on reopen (crash-class ambiguity).
+                    run.stats.log_errors += 1;
                     eprintln!(
-                        "observe consumer {}: partition faulted; parking until restart",
+                        "observe consumer {}: dispatch task panicked ({e:?}); parking",
                         signal.name()
                     );
+                    run.stats.faulted += 1;
+                    park_diagnostic(signal);
+                    sched.in_flight.abort_all();
                     return run.stats;
                 }
+            };
+            if handle_result(&ctx, res, &mut run, &mut sched).await == Flow::Park {
+                run.stats.faulted += 1;
+                park_diagnostic(signal);
+                sched.in_flight.abort_all();
+                return run.stats;
             }
         }
-        if let Some(retry_after) = blocked_retry {
-            // Honour an explicit Retry-After (429/503) when the sink sends one,
-            // clamped to the backoff floor so `Retry-After: 0` cannot hot-loop.
-            // A repeated `Retry-After: 0` therefore waits at the floor (the
-            // hint is honoured); the internal backoff still grows so that once
-            // the hints stop the wait resumes from the grown value.
-            let wait = retry_delay(retry_after, backoff, cfg.backoff_min);
-            sleep(wait, &mut shutdown).await;
-            backoff = grow_backoff(backoff, cfg.backoff_max);
-        } else if attempts(&run.stats) == attempts_before {
-            // The page dispatched nothing and did not block (a page of held
-            // skips): pause before re-reading so a held tail cannot spin a core.
-            sleep(cfg.poll_interval, &mut shutdown).await;
+
+        // Refresh the tenant set, then dispatch (normal fill or a single probe).
+        // A discovery error keeps the current state and skips dispatch for the
+        // tick: the loop still drains settles/marks and collects results, so no
+        // in-flight or deferred work is lost, and nothing is re-sent on stale
+        // state.
+        if sched.sync_tenants(&log).await.is_ok() {
+            let now = Instant::now();
+            let limit = match sched.signal {
+                SignalState::Normal => cfg.max_in_flight.max(1),
+                SignalState::Outage { until, backoff } => {
+                    if sched.in_flight.is_empty() && now >= until {
+                        sched.signal = SignalState::Probing { backoff };
+                        1
+                    } else {
+                        0
+                    }
+                }
+                SignalState::Probing { .. } => 0,
+            };
+            if limit > 0 && fill(&ctx, &mut run, &mut sched, limit).await == Flow::Park {
+                run.stats.faulted += 1;
+                park_diagnostic(signal);
+                sched.in_flight.abort_all();
+                return run.stats;
+            }
+            // Bounded recovery (finding 1): entering Probing but dispatching
+            // nothing — no eligible/open tenant, a held or revoked head, a
+            // read error, or a skip/block/corrupt — must not wedge the signal
+            // in Probing with nothing in flight. Fall back to Outage so the
+            // backoff timer re-arms a single probe next tick; delivery resumes
+            // as soon as an open tenant appears, without restart or hot loop.
+            if let SignalState::Probing { backoff } = sched.signal {
+                if sched.in_flight.is_empty() {
+                    sched.signal = SignalState::Outage {
+                        until: Instant::now() + backoff,
+                        backoff,
+                    };
+                }
+            }
+        } else {
+            run.stats.log_errors += 1;
+        }
+
+        // Wait for the next event: a result, shutdown, or the earliest timer.
+        // The timer tick re-runs `sync_tenants` + `fill`, so newly ingested
+        // batches (and tenants leaving backoff) are discovered even while
+        // requests are outstanding.
+        let wake = tokio::time::Instant::from_std(sched.earliest_wake(cfg.poll_interval));
+        tokio::select! {
+            _ = shutdown.changed() => {}
+            r = sched.in_flight.join_next(), if !sched.in_flight.is_empty() => {
+                if let Some(res) = r {
+                    match res {
+                        Ok(x) => {
+                            if handle_result(&ctx, x, &mut run, &mut sched).await == Flow::Park {
+                                run.stats.faulted += 1;
+                                park_diagnostic(signal);
+                                sched.in_flight.abort_all();
+                                return run.stats;
+                            }
+                        }
+                        Err(e) => {
+                            // A dispatch task panicked: fail closed (see the
+                            // collect loop above).
+                            run.stats.log_errors += 1;
+                            eprintln!(
+                                "observe consumer {}: dispatch task panicked ({e:?}); parking",
+                                signal.name()
+                            );
+                            run.stats.faulted += 1;
+                            park_diagnostic(signal);
+                            sched.in_flight.abort_all();
+                            return run.stats;
+                        }
+                    }
+                }
+            }
+            _ = tokio::time::sleep_until(wake) => {}
         }
     }
+    sched.in_flight.abort_all();
     run.stats
 }
 
-/// Total sink dispatch attempts made so far (every network attempt counts).
-fn attempts(s: &ConsumerStats) -> u64 {
-    s.dispatched + s.partial + s.permanent + s.retryable + s.ambiguous
+/// One safe "park" diagnostic, written once when a partition faults.
+fn park_diagnostic(signal: Signal) {
+    eprintln!(
+        "observe consumer {}: partition faulted; parking until restart",
+        signal.name()
+    );
 }
 
 /// The delay before the next attempt: an explicit `Retry-After` is honoured but
@@ -364,33 +412,27 @@ fn grow_backoff(backoff: Duration, max: Duration) -> Duration {
     (backoff * 2).min(max)
 }
 
-/// Evidence-gated retry budget (C13). A batch accrues a poison attempt only
-/// when it fails retryably while *another* batch to the same sink completed a
-/// full success (200, zero rejected) since its previous failure — evidence the
-/// failure belongs to the batch, not the store. A 429 (throttling) never
-/// accrues and never quarantines, whatever else succeeded (F1); a partial or
-/// permanent reply is not a success and is never evidence either. A store
-/// outage (no intervening success) never accrues poison. Ambiguous attempts
-/// are tracked only for the `possibly_in_sink` flag; they are not evidence of
-/// batch poison.
+/// Evidence-gated retry budget (C13′). A batch accrues a poison attempt only
+/// when it fails retryably while *another batch of the same tenant* completed
+/// a full success (200, zero rejected) since its previous failure — evidence
+/// the failure belongs to the batch, not the store. Other tenants' successes
+/// are never evidence (closes W2). A 429 (throttling) never accrues and never
+/// quarantines, whatever else succeeded (F1); a partial or permanent reply is
+/// not a success and is never evidence either. A store outage (no same-tenant
+/// intervening success) never accrues poison. Ambiguous attempts are tracked
+/// only for the `possibly_in_sink` flag; they are not evidence of batch poison.
 ///
-/// Activation dependency (S4): the S3 consumer is strictly in-order, so a
-/// retryable failure blocks every later dispatch to the same sink and no
-/// intervening success can occur — the budget can never be reached in-process
-/// until the S4 fair scheduler introduces concurrency and per-tenant 429
-/// backoff. It is verified now by the explicit-sequence unit tests; an outage
-/// or throttle can never trip it in any slice.
-///
-/// Counts are in-memory: a restart resets them (bounded by restart
-/// frequency). This is the stated C13 limit.
+/// Counts are in-memory: a restart resets them (bounded by restart frequency).
+/// This is the stated C13 limit.
 #[derive(Debug)]
 struct RetryEvidence {
-    /// Complete successes seen so far (200, zero rejected): the only "the
-    /// store is healthy" evidence counter.
-    successes: u64,
+    /// Complete successes seen so far (200, zero rejected) per tenant: the only
+    /// "the store is healthy" evidence counter. A tenant's success is never
+    /// evidence about another tenant's batch (C13′: closes W2).
+    successes: HashMap<TenantId, u64>,
     /// Poison attempts accrued per batch, keyed by position.
     poison: HashMap<Position, u32>,
-    /// The `successes` value at each batch's last retryable failure.
+    /// The tenant's `successes` value at each batch's last retryable failure.
     last_fail_successes: HashMap<Position, u64>,
     /// Positions that have had at least one ambiguous attempt.
     ambiguous: HashSet<Position>,
@@ -401,7 +443,7 @@ struct RetryEvidence {
 impl RetryEvidence {
     fn new(max_poison: u32) -> Self {
         Self {
-            successes: 0,
+            successes: HashMap::new(),
             poison: HashMap::new(),
             last_fail_successes: HashMap::new(),
             ambiguous: HashSet::new(),
@@ -409,14 +451,13 @@ impl RetryEvidence {
         }
     }
 
-    /// Record a complete success for a batch: the only evidence that the store
-    /// is healthy, so later retryable failures of *other* batches accrue
-    /// poison. Also drops this batch's own accrued state (F5) and returns any
-    /// ambiguity flags to carry into the accepted settlement (F2, S4b
-    /// defence-in-depth: the durable mark already holds them, but a settlement
-    /// must never drop them if a mark has not yet landed).
-    fn record_success(&mut self, position: Position) -> u32 {
-        self.successes += 1;
+    /// Record a complete success for a batch of `tenant`: the only evidence
+    /// that the store is healthy for *that tenant*, so later retryable failures
+    /// of the tenant's *other* batches accrue poison (C13′). Also drops this
+    /// batch's own accrued state (F5) and returns any ambiguity flags to carry
+    /// into the accepted settlement (F2, S4b defence-in-depth).
+    fn record_success(&mut self, tenant: TenantId, position: Position) -> u32 {
+        *self.successes.entry(tenant).or_insert(0) += 1;
         self.forget(position)
     }
 
@@ -441,26 +482,33 @@ impl RetryEvidence {
         flags
     }
 
-    /// Record a retryable failure for a batch. A 429 is throttling and is
-    /// never evidence of batch poison, so it never accrues and never exhausts
-    /// (F1), however many successes intervened. For the 5xx retryable set,
-    /// accrue only when a complete success by another batch happened since the
-    /// previous failure. Returns `Some(flags)` when exhausted (quarantine
-    /// `retry_exhausted`); `None` keeps retrying.
-    fn record_retryable(&mut self, position: Position, status: u16) -> Option<u32> {
+    /// Record a retryable failure for a batch of `tenant`. A 429 is throttling
+    /// and is never evidence of batch poison, so it never accrues and never
+    /// exhausts (F1), however many successes intervened. For the 5xx retryable
+    /// set, accrue only when a complete success by *another batch of the same
+    /// tenant* happened since the previous failure (C13′: other tenants'
+    /// successes are never evidence). Returns `Some(flags)` when exhausted
+    /// (quarantine `retry_exhausted`); `None` keeps retrying.
+    fn record_retryable(
+        &mut self,
+        tenant: TenantId,
+        position: Position,
+        status: u16,
+    ) -> Option<u32> {
         if status == 429 {
             return None;
         }
+        let tenant_successes = self.successes.get(&tenant).copied().unwrap_or(0);
         match self.last_fail_successes.get(&position).copied() {
             // First failure: no previous failure to compare against; no accrual.
             None => {
-                self.last_fail_successes.insert(position, self.successes);
+                self.last_fail_successes.insert(position, tenant_successes);
                 self.poison.entry(position).or_insert(0);
             }
             Some(last) => {
-                if self.successes > last {
+                if tenant_successes > last {
                     *self.poison.entry(position).or_insert(0) += 1;
-                    self.last_fail_successes.insert(position, self.successes);
+                    self.last_fail_successes.insert(position, tenant_successes);
                 }
             }
         }
@@ -492,16 +540,10 @@ impl RetryEvidence {
 }
 
 /// Mutable per-run consumer state: aggregate stats plus the retry-evidence
-/// tracker. Bundled so the dispatch helpers stay under the argument budget and
-/// later slices can add per-tenant state alongside them.
+/// tracker. Per-tenant and signal-level scheduler state lives in [`Sched`].
 struct Run {
     stats: ConsumerStats,
     retry: RetryEvidence,
-    /// A first-ambiguous batch whose ambiguity flags are not yet durably
-    /// marked. At most one exists (strict in-order single flight): it must be
-    /// marked before the batch is re-dispatched or held, so a revoke race or a
-    /// crash after the lost reply keeps the flags.
-    pending_mark: Option<PendingMark>,
 }
 
 /// One safe quarantine-transition diagnostic, written once per terminal
@@ -534,22 +576,229 @@ fn quarantine_diagnostic(
     }
 }
 
-/// One batch's handling result.
-enum Step {
-    /// The batch reached a terminal outcome (delivered/held/skipped) or was
-    /// skipped; advance the read cursor strictly past it (`position + 1`,
-    /// because [`SqliteLog::read`] is inclusive on `from`).
-    Advance(Position),
-    /// Retryable or ambiguous: keep the cursor and retry later. `Some(d)`
-    /// carries a sink-provided `Retry-After` delay.
-    Block(Option<Duration>),
-    /// A known outcome whose local settle was refused non-faultingly: defer the
-    /// settle to the bounded pending set and advance past the row, so it is
-    /// never re-read for dispatch (C11: no redispatch after a known outcome).
-    Defer(PendingSettle),
-    /// The partition faulted (commit ambiguous) during a settle: park this
-    /// signal until restart. The other signal's consumer is unaffected.
+/// Per-tenant scheduler state (S4c: one FIFO lane, one in flight). Each tenant
+/// stays strictly FIFO; the scheduler only reorders across tenants.
+#[derive(Debug)]
+struct TenantSched {
+    /// Highest `tenant_seq` fully handled (settled, held, or deferred into
+    /// `pending_settle`). [`SqliteLog::read_open`] returns only rows above it;
+    /// settled and held rows are also excluded by the query itself.
+    after_seq: TenantSeq,
+    /// The tenant's single in-flight dispatch, if any.
+    in_flight: Option<Position>,
+    /// A first-ambiguous batch whose flags are not yet durably marked. The
+    /// batch is blocked until the mark lands (never re-dispatched before it).
+    pending_mark: Option<PendingMark>,
+    /// Per-tenant backoff (429 or tenant-scoped 5xx): the tenant is ineligible
+    /// to dispatch until this instant.
+    backoff_until: Instant,
+    backoff: Duration,
+}
+
+impl TenantSched {
+    fn new() -> Self {
+        Self {
+            after_seq: 0,
+            in_flight: None,
+            pending_mark: None,
+            backoff_until: Instant::now(),
+            backoff: Duration::ZERO,
+        }
+    }
+
+    /// Eligible to dispatch a new batch: not already in flight, not blocked on
+    /// a pending mark, and past its backoff.
+    fn eligible(&self, now: Instant) -> bool {
+        self.in_flight.is_none() && self.pending_mark.is_none() && now >= self.backoff_until
+    }
+
+    /// Whether this tenant still holds live scheduler state that must survive a
+    /// prune: an in-flight send or a not-yet-durable ambiguity mark. A tenant
+    /// whose rows are all held mid-flight keeps its state so a late result can
+    /// still mark or settle the held row (C17/G1).
+    fn has_state(&self) -> bool {
+        self.in_flight.is_some() || self.pending_mark.is_some()
+    }
+
+    /// Grow and apply a per-tenant backoff (429 or tenant-scoped 5xx), honouring
+    /// an explicit `Retry-After` clamped to the floor (C13). Never store-wide.
+    fn backoff_for(&mut self, cfg: &ConsumerConfig, now: Instant, retry_after: Option<Duration>) {
+        let cur = if self.backoff == Duration::ZERO {
+            cfg.backoff_min
+        } else {
+            self.backoff
+        };
+        let wait = retry_delay(retry_after, cur, cfg.backoff_min);
+        self.backoff = grow_backoff(cur, cfg.backoff_max);
+        self.backoff_until = now + wait;
+    }
+}
+
+/// Signal-level outage state (C13′): a store-wide failure stops new dispatch,
+/// lets in-flight attempts complete, and fires a single half-open probe when
+/// the timer expires — recovery never needs a restart.
+#[derive(Debug, Clone, Copy)]
+enum SignalState {
+    Normal,
+    /// No new dispatch until `until`; `backoff` grows to at most `backoff_max`.
+    Outage {
+        until: Instant,
+        backoff: Duration,
+    },
+    /// Exactly one probe is in flight; `backoff` is the outage backoff it was
+    /// dispatched with, so a failed probe grows from it.
+    Probing {
+        backoff: Duration,
+    },
+}
+
+/// Identity + outcome of one completed in-flight dispatch.
+struct DispatchResult {
+    tenant: TenantId,
+    position: Position,
+    tenant_seq: TenantSeq,
+    batch_id: [u8; 16],
+    outcome: Outcome,
+}
+
+/// One batch's stable identity (position + IDs), without its outcome.
+#[derive(Clone, Copy)]
+struct BatchRef {
+    tenant: TenantId,
+    position: Position,
+    tenant_seq: TenantSeq,
+    batch_id: [u8; 16],
+}
+
+/// Immutable per-run dispatch context, bundled so the helpers stay under the
+/// clippy argument budget.
+struct Ctx<'a> {
+    log: &'a Arc<SqliteLog>,
+    authority: &'a Arc<Authority>,
+    sink_url: &'a str,
+    cfg: &'a ConsumerConfig,
+    signal: Signal,
+}
+
+/// Result of pre-dispatch preparation (authority recheck + decode + stamp).
+enum Prepare {
+    /// Dispatch the prepared request.
+    Dispatch { request: Vec<u8> },
+    /// Held / settled / revoked-and-held: advance past the row, no dispatch.
+    Skip,
+    /// Authority read or hold failed transiently: leave the cursor, retry next
+    /// tick without backoff.
+    Block,
+    /// The batch is corrupt: settle it as a quarantine (no dispatch).
+    Corrupt,
+}
+
+/// Result of a local settle.
+enum SettleOutcome {
+    /// Settled: advance the tenant cursor past `tenant_seq`.
+    Advanced(TenantSeq),
+    /// Settle refused non-faultingly: defer and advance past `tenant_seq`
+    /// (never re-dispatched).
+    Deferred(PendingSettle, TenantSeq),
+    /// The partition faulted: park the signal.
+    Fault,
+}
+
+/// Control flow out of the dispatch/result helpers.
+#[derive(PartialEq, Eq)]
+enum Flow {
+    Continue,
     Park,
+}
+
+/// All mutable scheduler state, bundled so the helpers stay under the argument
+/// budget. Owned by one task; results are handled with no locks.
+struct Sched {
+    tenants: HashMap<TenantId, TenantSched>,
+    rr: VecDeque<TenantId>,
+    signal: SignalState,
+    /// Tenants that have had a retryable (non-429) or ambiguous failure since
+    /// their last full success — evidence for a store-wide outage (C13′).
+    failed_tenants: HashSet<TenantId>,
+    in_flight: tokio::task::JoinSet<DispatchResult>,
+    pending: PendingSet,
+    settle_backoff: Duration,
+    mark_backoff: Duration,
+}
+
+impl Sched {
+    fn new(cfg: &ConsumerConfig) -> Self {
+        Self {
+            tenants: HashMap::new(),
+            rr: VecDeque::new(),
+            signal: SignalState::Normal,
+            failed_tenants: HashSet::new(),
+            in_flight: tokio::task::JoinSet::new(),
+            pending: PendingSet::new(cfg.pending_settle_max),
+            settle_backoff: cfg.backoff_min,
+            mark_backoff: cfg.backoff_min,
+        }
+    }
+
+    fn in_flight_len(&self) -> usize {
+        self.in_flight.len()
+    }
+
+    /// The earliest instant the loop must wake: the poll interval, an outage
+    /// timer, or a tenant's backoff deadline. Never in the past (a past
+    /// deadline would spin).
+    fn earliest_wake(&self, poll: Duration) -> Instant {
+        let now = Instant::now();
+        let mut wake = now + poll;
+        if let SignalState::Outage { until, .. } = self.signal {
+            wake = wake.min(until);
+        }
+        for t in self.tenants.values() {
+            if t.backoff_until > now {
+                wake = wake.min(t.backoff_until);
+            }
+        }
+        wake.max(now)
+    }
+
+    /// Reconcile the in-memory tenant set with the durable open set, preserving
+    /// round-robin order. A tenant whose rows are all open-or-held but that
+    /// still has an in-flight send or a pending ambiguity mark is kept with its
+    /// state, so a late result can mark or settle the held row (C17/G1).
+    ///
+    /// Returns `Err(())` when the durable open set could not be read: the
+    /// caller must keep the current state and skip dispatch for the tick
+    /// (never treat a discovery error as "no tenants", which would wipe all
+    /// state and re-dispatch in-flight or deferred work).
+    async fn sync_tenants(&mut self, log: &Arc<SqliteLog>) -> std::result::Result<(), ()> {
+        let open = open_tenants(log).await.map_err(|_| ())?;
+        for &t in &open {
+            self.tenants.entry(t).or_insert_with(TenantSched::new);
+        }
+        let mut next: VecDeque<TenantId> = VecDeque::new();
+        for &t in &self.rr {
+            if open.contains(&t) || self.tenants.get(&t).is_some_and(TenantSched::has_state) {
+                next.push_back(t);
+            }
+        }
+        for &t in &open {
+            if !next.contains(&t) {
+                next.push_back(t);
+            }
+        }
+        self.rr = next;
+        // Prune per-tenant state for tenants with neither open rows nor live
+        // in-flight/mark state (bounded memory).
+        self.tenants
+            .retain(|t, s| open.contains(t) || s.has_state());
+        Ok(())
+    }
+
+    /// Whether dispatching a new batch would overflow the reserved pending
+    /// capacity (C11): every in-flight result must have room in `pending_settle`.
+    fn pending_room(&self, cfg: &ConsumerConfig) -> bool {
+        self.pending.len() + self.in_flight_len() < cfg.pending_settle_max
+    }
 }
 
 /// One known sink outcome whose local settle was refused non-faultingly. Held
@@ -602,6 +851,10 @@ impl PendingSet {
 
     fn pop(&mut self) {
         self.entries.pop_front();
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
     }
 
     fn is_full(&self) -> bool {
@@ -683,116 +936,135 @@ async fn drain_pending(
     Drain::Cleared
 }
 
-/// Retry only the durable ambiguity mark for a first-ambiguous batch, with
+/// Retry only the durable ambiguity marks for first-ambiguous batches, with
 /// bounded exponential backoff, before any re-dispatch. The mark is a scoped
 /// `delivery_flags` OR: it never sets `outcome`, never deletes and never
-/// advances the cursor, so a refusal retries the mark alone (S4b).
-async fn drain_pending_mark(
+/// advances the cursor, so a refusal retries the mark alone (S4b). With S4c
+/// concurrency several tenants can hold a pending mark; each is retried in
+/// round-robin order, one at a time.
+async fn drain_pending_marks(
     log: &Arc<SqliteLog>,
-    run: &mut Run,
+    sched: &mut Sched,
     signal: Signal,
     cfg: &ConsumerConfig,
-    mark_backoff: &mut Duration,
+    run: &mut Run,
 ) -> Drain {
-    let Some(mark) = run.pending_mark else {
-        return Drain::Cleared;
-    };
-    match mark_flags(
-        log,
-        mark.position,
-        mark.batch_id,
-        FLAG_AMBIGUOUS_ATTEMPT | FLAG_POSSIBLY_IN_SINK,
-    )
-    .await
-    {
-        Ok(_) => {
-            run.pending_mark = None;
-            *mark_backoff = cfg.backoff_min;
-            Drain::Cleared
-        }
-        Err(e) if is_non_faulting(e.kind) => {
-            run.stats.mark_retries += 1;
-            eprintln!(
-                "observe consumer {}: ambiguity mark refused ({:?}); retrying only the mark",
-                signal.name(),
-                e.kind
-            );
-            let wait = *mark_backoff;
-            *mark_backoff = (*mark_backoff * 2).min(cfg.backoff_max);
-            Drain::Retry(wait)
-        }
-        Err(e) => {
-            run.stats.log_errors += 1;
-            eprintln!(
-                "observe consumer {}: ambiguity mark faulted ({:?}); parking until restart",
-                signal.name(),
-                e.kind
-            );
-            Drain::Faulted
+    // Retry each pending mark (round-robin order), one at a time.
+    while let Some(&tenant) = sched.rr.iter().find(|&&t| {
+        sched
+            .tenants
+            .get(&t)
+            .is_some_and(|s| s.pending_mark.is_some())
+    }) {
+        let mark = match sched.tenants.get(&tenant).and_then(|s| s.pending_mark) {
+            Some(m) => m,
+            None => break,
+        };
+        match mark_flags(
+            log,
+            mark.position,
+            mark.batch_id,
+            FLAG_AMBIGUOUS_ATTEMPT | FLAG_POSSIBLY_IN_SINK,
+        )
+        .await
+        {
+            Ok(_) => {
+                if let Some(s) = sched.tenants.get_mut(&tenant) {
+                    s.pending_mark = None;
+                }
+                sched.mark_backoff = cfg.backoff_min;
+            }
+            Err(e) if is_non_faulting(e.kind) => {
+                run.stats.mark_retries += 1;
+                eprintln!(
+                    "observe consumer {}: ambiguity mark refused ({:?}); retrying only the mark",
+                    signal.name(),
+                    e.kind
+                );
+                let wait = sched.mark_backoff;
+                sched.mark_backoff = (sched.mark_backoff * 2).min(cfg.backoff_max);
+                return Drain::Retry(wait);
+            }
+            Err(e) => {
+                run.stats.log_errors += 1;
+                eprintln!(
+                    "observe consumer {}: ambiguity mark faulted ({:?}); parking until restart",
+                    signal.name(),
+                    e.kind
+                );
+                return Drain::Faulted;
+            }
         }
     }
+    sched.mark_backoff = cfg.backoff_min;
+    Drain::Cleared
 }
 
-async fn read_page(
+/// Read the open tenants (one indexed query per idle tick), on the blocking
+/// pool so the single consumer task never blocks on SQLite I/O. A SQLite error
+/// or a blocking-pool join error is an error, never an empty set: the caller
+/// must distinguish "no open tenants" from "could not read the open set".
+async fn open_tenants(log: &Arc<SqliteLog>) -> Result<Vec<TenantId>> {
+    let log = log.clone();
+    tokio::task::spawn_blocking(move || log.open_tenants().map_err(|_| Error::Internal))
+        .await
+        .map_err(|_| Error::Internal)?
+}
+
+/// Read one tenant's FIFO head (the lowest open row above `after_seq`), or
+/// none. `limit = 1` because a tenant has at most one batch in flight (S4c).
+async fn read_open_head(
     log: &Arc<SqliteLog>,
-    from: Position,
+    tenant: TenantId,
+    after_seq: TenantSeq,
     max_bytes: usize,
 ) -> Result<Vec<StoredBatch>> {
     let log = log.clone();
-    tokio::task::spawn_blocking(move || log.read(from, max_bytes))
+    tokio::task::spawn_blocking(move || log.read_open(tenant, after_seq, 1, max_bytes))
         .await
         .map_err(|_| Error::Internal)?
         .map_err(|_| Error::Internal)
 }
 
-async fn process(
+/// Pre-dispatch preparation: authority recheck, decode and identity stamp. No
+/// network I/O happens here — [`Prepare::Dispatch`] defers the send to the
+/// concurrent in-flight set, so a revoked or corrupt batch is never sent.
+async fn prepare(
     signal: Signal,
     log: &Arc<SqliteLog>,
     authority: &Arc<Authority>,
-    sink_url: &str,
     cfg: &ConsumerConfig,
     batch: &StoredBatch,
     run: &mut Run,
-) -> Step {
-    // Held batches are retained, never sent and never retired. Advancing
-    // strictly past them (`position + 1`) loses nothing: they stay in the log
-    // and retirement excludes held rows.
+) -> Prepare {
+    // Held batches are retained, never sent and never retired. `read_open`
+    // excludes them, but a revoke can land between the read and this recheck.
     if batch.state == BatchState::Held {
         run.stats.held_skipped += 1;
-        // The batch is held and never dispatched again: drop any accrued
-        // retry/ambiguity evidence (F5). The durable ambiguity flags survive
-        // the hold (S4b), because `hold_authority` never touches flags.
         let _ = run.retry.forget(batch.position);
-        return Step::Advance(batch.position + 1);
+        return Prepare::Skip;
     }
-    // A batch settled in a prior run (crash replay of a quarantine, or a
-    // retained accepted-with-hold row) is never re-dispatched.
+    // A batch settled in a prior run (crash replay) is never re-dispatched.
     if batch.outcome.is_some() {
-        return Step::Advance(batch.position + 1);
+        return Prepare::Skip;
     }
 
     // Recheck the credential before dispatch: a credential revoked after the
     // batch committed (and not yet reconciled into a hold) must never be sent.
     match authority.credential_active(batch.tenant, batch.credential) {
         Ok(true) => {}
-        Ok(false) => {
-            // Authority-hold idempotently, then skip. Never send revoked data.
-            // A failed hold must not advance the cursor.
-            match hold_authority(log, batch.tenant, batch.credential).await {
-                Ok(_) => {
-                    run.stats.revoked_held += 1;
-                    // The batch is held and never dispatched again: drop any
-                    // accrued retry/ambiguity evidence (F5).
-                    let _ = run.retry.forget(batch.position);
-                    return Step::Advance(batch.position + 1);
-                }
-                Err(e) => {
-                    run.stats.log_errors += 1;
-                    eprintln!("observe consumer {}: hold failed: {e:?}", signal.name());
-                    return Step::Block(None);
-                }
+        Ok(false) => match hold_authority(log, batch.tenant, batch.credential).await {
+            Ok(_) => {
+                run.stats.revoked_held += 1;
+                let _ = run.retry.forget(batch.position);
+                return Prepare::Skip;
             }
-        }
+            Err(e) => {
+                run.stats.log_errors += 1;
+                eprintln!("observe consumer {}: hold failed: {e:?}", signal.name());
+                return Prepare::Block;
+            }
+        },
         Err(e) => {
             // Indeterminate authority read: do not send, do not drop.
             run.stats.authority_errors += 1;
@@ -800,7 +1072,7 @@ async fn process(
                 "observe consumer {}: authority recheck failed: {e:?}",
                 signal.name()
             );
-            return Step::Block(None);
+            return Prepare::Block;
         }
     }
 
@@ -809,17 +1081,13 @@ async fn process(
         Ok(s) => s,
         Err(_) => {
             run.stats.corrupt += 1;
-            // Quarantine the corrupt batch: settle it so it is never
-            // re-dispatched, never retired, and continue in order. A corrupt
-            // batch is never sent downstream.
             let _ = run.retry.forget(batch.position);
             quarantine_diagnostic(signal, batch.tenant, batch.position, "corrupt", None);
-            return settle_known(log, batch, Settlement::corrupt(), signal, run).await;
+            return Prepare::Corrupt;
         }
     };
 
-    // Benchmark opt-in: stamp authority-derived identity before dispatch so
-    // the sink and reconciler never trust client-controlled claims.
+    // Benchmark opt-in: stamp authority-derived identity before dispatch.
     let request = if cfg.stamp_identity {
         match authority
             .tenant_name(batch.tenant)
@@ -833,95 +1101,237 @@ async fn process(
                     signal.name(),
                     batch.position
                 );
-                return Step::Block(None);
+                return Prepare::Block;
             }
         }
     } else {
         stored.request
     };
 
-    match dispatch_once(
-        sink_url,
-        &request,
-        cfg.request_timeout,
-        cfg.max_response_bytes,
-    )
-    .await
-    {
+    Prepare::Dispatch { request }
+}
+
+/// Dispatch up to `limit` batches, round-robin over eligible tenants (S4c).
+/// Each tenant stays strictly FIFO and has at most one batch in flight; the
+/// total in-flight never exceeds `max_in_flight`, and a new dispatch reserves
+/// `pending_settle` room so a known outcome is never dropped (C11).
+async fn fill(ctx: &Ctx<'_>, run: &mut Run, sched: &mut Sched, limit: usize) -> Flow {
+    let n = sched.rr.len();
+    let mut dispatched = 0usize;
+    for _ in 0..n {
+        if dispatched >= limit {
+            break;
+        }
+        if sched.in_flight_len() >= ctx.cfg.max_in_flight.max(1) {
+            break;
+        }
+        if !sched.pending_room(ctx.cfg) {
+            break;
+        }
+        let tenant = match sched.rr.pop_front() {
+            Some(t) => t,
+            None => break,
+        };
+        sched.rr.push_back(tenant);
+
+        let eligible = sched
+            .tenants
+            .get(&tenant)
+            .is_some_and(|s| s.eligible(Instant::now()));
+        if !eligible {
+            continue;
+        }
+        let after_seq = sched.tenants.get(&tenant).map(|s| s.after_seq).unwrap_or(0);
+        let head = match read_open_head(ctx.log, tenant, after_seq, ctx.cfg.read_page_bytes).await {
+            Ok(h) => h,
+            Err(_) => {
+                run.stats.log_errors += 1;
+                continue;
+            }
+        };
+        let Some(batch) = head.into_iter().next() else {
+            continue;
+        };
+
+        match prepare(ctx.signal, ctx.log, ctx.authority, ctx.cfg, &batch, run).await {
+            Prepare::Dispatch { request } => {
+                let url = ctx.sink_url.to_string();
+                let timeout = ctx.cfg.request_timeout;
+                let max_bytes = ctx.cfg.max_response_bytes;
+                sched.in_flight.spawn(async move {
+                    let outcome = dispatch_once(&url, &request, timeout, max_bytes).await;
+                    DispatchResult {
+                        tenant,
+                        position: batch.position,
+                        tenant_seq: batch.tenant_seq,
+                        batch_id: batch.batch_id,
+                        outcome,
+                    }
+                });
+                if let Some(s) = sched.tenants.get_mut(&tenant) {
+                    s.in_flight = Some(batch.position);
+                }
+                dispatched += 1;
+            }
+            Prepare::Skip => {
+                if let Some(s) = sched.tenants.get_mut(&tenant) {
+                    s.after_seq = batch.tenant_seq;
+                }
+            }
+            Prepare::Block => {
+                // Leave the cursor; retry next tick (no backoff).
+            }
+            Prepare::Corrupt => {
+                let so = apply_settle(
+                    ctx.log,
+                    batch.position,
+                    batch.batch_id,
+                    batch.tenant_seq,
+                    Settlement::corrupt(),
+                    ctx.signal,
+                    run,
+                )
+                .await;
+                if apply_settle_outcome(sched, tenant, so) == Flow::Park {
+                    return Flow::Park;
+                }
+            }
+        }
+    }
+    Flow::Continue
+}
+
+/// Handle one completed in-flight dispatch (terminal outcomes, per-tenant
+/// backoff, and the outage half-open probe). Returns [`Flow::Park`] only on a
+/// settle fault; a signal fault stops dispatch and parks until restart.
+async fn handle_result(
+    ctx: &Ctx<'_>,
+    res: DispatchResult,
+    run: &mut Run,
+    sched: &mut Sched,
+) -> Flow {
+    let DispatchResult {
+        tenant,
+        position,
+        tenant_seq,
+        batch_id,
+        outcome,
+    } = res;
+    let b = BatchRef {
+        tenant,
+        position,
+        tenant_seq,
+        batch_id,
+    };
+    if let Some(s) = sched.tenants.get_mut(&tenant) {
+        s.in_flight = None;
+    }
+
+    // Probe path: the store is up iff the sink produced a terminal reply.
+    if let SignalState::Probing { backoff } = sched.signal {
+        if !outcome.is_terminal() {
+            // Still down: back to Outage with grown backoff. Never quarantine
+            // and never accrue poison during an outage (C13′).
+            match outcome {
+                Outcome::Retryable { .. } => run.stats.retryable += 1,
+                Outcome::Ambiguous { .. } => run.stats.ambiguous += 1,
+                _ => {}
+            }
+            let backoff = grow_backoff(backoff, ctx.cfg.backoff_max);
+            sched.signal = SignalState::Outage {
+                until: Instant::now() + backoff,
+                backoff,
+            };
+            if matches!(outcome, Outcome::Ambiguous { .. }) {
+                // The tenant may have been held out of the open set while this
+                // probe was in flight; recreate (or reuse) its state so the
+                // held row is still marked (C17/G1).
+                let s = sched.tenants.entry(tenant).or_insert_with(TenantSched::new);
+                s.pending_mark = Some(PendingMark { position, batch_id });
+            }
+            return Flow::Continue;
+        }
+        // Recovered without a restart; fall through to settle the terminal reply.
+        sched.signal = SignalState::Normal;
+        sched.failed_tenants.clear();
+    }
+
+    match outcome {
         Outcome::Success => {
             run.stats.dispatched += 1;
-            let flags = run.retry.record_success(batch.position);
-            settle_known(
-                log,
-                batch,
+            let flags = run.retry.record_success(tenant, position);
+            // C13′ amendment: any full success is evidence the store is up, so
+            // clear the whole cross-tenant failure streak. A stale entry from a
+            // long-ago single-tenant failure must not combine with a fresh
+            // failure into a false store-wide outage.
+            sched.failed_tenants.clear();
+            let so = apply_settle(
+                ctx.log,
+                position,
+                batch_id,
+                tenant_seq,
                 Settlement::accepted().with_flags(flags),
-                signal,
+                ctx.signal,
                 run,
             )
-            .await
+            .await;
+            apply_settle_outcome(sched, tenant, so)
         }
         Outcome::Partial { rejected } => {
-            // Terminal: never retried, never bisected (the OTLP partial
-            // contract). The raw rejected count is surfaced and stored;
-            // failed-record IDs are never invented. Any earlier lost reply is
-            // carried as ambiguity flags (F2).
             run.stats.dispatched += 1;
             run.stats.partial += 1;
-            let flags = run.retry.record_terminal_non_success(batch.position);
+            let flags = run.retry.record_terminal_non_success(position);
             quarantine_diagnostic(
-                signal,
-                batch.tenant,
-                batch.position,
+                ctx.signal,
+                tenant,
+                position,
                 "partial",
                 Some(rejected as u64),
             );
-            settle_known(
-                log,
-                batch,
+            let so = apply_settle(
+                ctx.log,
+                position,
+                batch_id,
+                tenant_seq,
                 Settlement::partial(rejected as u64).with_flags(flags),
-                signal,
+                ctx.signal,
                 run,
             )
-            .await
+            .await;
+            apply_settle_outcome(sched, tenant, so)
         }
         Outcome::InvalidPartial => {
-            // A 200 with a negative rejected count is an invalid reply (F6):
-            // never accepted, never deleted, never retried. Quarantined as
-            // partial with an unknown count and the invalid-partial flag; no
-            // count or record ID is fabricated.
             run.stats.dispatched += 1;
             run.stats.partial += 1;
-            let flags = run.retry.record_terminal_non_success(batch.position);
-            quarantine_diagnostic(
-                signal,
-                batch.tenant,
-                batch.position,
-                "invalid_partial",
-                None,
-            );
-            settle_known(
-                log,
-                batch,
+            let flags = run.retry.record_terminal_non_success(position);
+            quarantine_diagnostic(ctx.signal, tenant, position, "invalid_partial", None);
+            let so = apply_settle(
+                ctx.log,
+                position,
+                batch_id,
+                tenant_seq,
                 Settlement::invalid_partial().with_flags(flags),
-                signal,
+                ctx.signal,
                 run,
             )
-            .await
+            .await;
+            apply_settle_outcome(sched, tenant, so)
         }
         Outcome::Permanent { status } => {
             run.stats.permanent += 1;
-            // A permanent reply after an earlier lost reply still carries the
-            // ambiguity flags (F2): the batch may already be in the sink.
-            let flags = run.retry.record_terminal_non_success(batch.position);
-            quarantine_diagnostic(signal, batch.tenant, batch.position, "rejected", None);
-            settle_known(
-                log,
-                batch,
+            let flags = run.retry.record_terminal_non_success(position);
+            quarantine_diagnostic(ctx.signal, tenant, position, "rejected", None);
+            let so = apply_settle(
+                ctx.log,
+                position,
+                batch_id,
+                tenant_seq,
                 Settlement::rejected(status).with_flags(flags),
-                signal,
+                ctx.signal,
                 run,
             )
-            .await
+            .await;
+            apply_settle_outcome(sched, tenant, so)
         }
         Outcome::Retryable {
             status,
@@ -930,146 +1340,213 @@ async fn process(
             run.stats.retryable += 1;
             eprintln!(
                 "observe consumer {}: batch {} retryable (HTTP {status})",
-                signal.name(),
-                batch.position
+                ctx.signal.name(),
+                position
             );
-            match run.retry.record_retryable(batch.position, status) {
-                None => Step::Block(retry_after),
-                Some(flags) => {
-                    // Retry budget exhausted (C13): quarantine, never retried
-                    // again.
-                    quarantine_diagnostic(
-                        signal,
-                        batch.tenant,
-                        batch.position,
-                        "retry_exhausted",
-                        None,
-                    );
-                    settle_known(
-                        log,
-                        batch,
-                        Settlement::retry_exhausted(Some(status), flags),
-                        signal,
-                        run,
-                    )
-                    .await
-                }
-            }
+            handle_retryable(ctx, run, sched, b, status, retry_after).await
         }
-        Outcome::Ambiguous => {
+        Outcome::Ambiguous { connect } => {
             run.stats.ambiguous += 1;
             eprintln!(
                 "observe consumer {}: batch {} outcome ambiguous",
-                signal.name(),
-                batch.position
+                ctx.signal.name(),
+                position
             );
-            let (first, exhausted) = run.retry.record_ambiguous(batch.position);
-            if let Some(flags) = exhausted {
-                quarantine_diagnostic(
-                    signal,
-                    batch.tenant,
-                    batch.position,
-                    "retry_exhausted",
-                    None,
-                );
-                settle_known(
-                    log,
-                    batch,
-                    Settlement::retry_exhausted(None, flags),
-                    signal,
-                    run,
-                )
-                .await
-            } else if first {
-                // First ambiguous reply: durably mark the ambiguity before the
-                // batch can be re-dispatched or held, so a revoke race or a
-                // crash after the lost reply keeps the flags (S4b). A
-                // non-faulting refusal retries only the mark; a fault parks.
-                match mark_flags(
-                    log,
-                    batch.position,
-                    batch.batch_id,
-                    FLAG_AMBIGUOUS_ATTEMPT | FLAG_POSSIBLY_IN_SINK,
-                )
-                .await
-                {
-                    Ok(_) => Step::Block(None),
-                    Err(e) if is_non_faulting(e.kind) => {
-                        run.stats.mark_retries += 1;
-                        eprintln!(
-                            "observe consumer {}: ambiguity mark refused for batch {} ({:?}); retrying only the mark",
-                            signal.name(),
-                            batch.position,
-                            e.kind
-                        );
-                        run.pending_mark = Some(PendingMark {
-                            position: batch.position,
-                            batch_id: batch.batch_id,
-                        });
-                        Step::Block(None)
-                    }
-                    Err(e) => {
-                        run.stats.log_errors += 1;
-                        eprintln!(
-                            "observe consumer {}: ambiguity mark faulted for batch {} ({:?}); parking until restart",
-                            signal.name(),
-                            batch.position,
-                            e.kind
-                        );
-                        Step::Park
-                    }
-                }
-            } else {
-                Step::Block(None)
-            }
+            handle_ambiguous(ctx, run, sched, b, connect).await
         }
     }
 }
 
-/// Settle one known outcome (accepted or quarantine) scoped to
-/// `(position, batch_id)`. On success it advances past the row: an accepted
-/// batch is retired, a quarantine is retained and the consumer continues with
-/// the next eligible batch (C12). A non-faulting refusal defers the settle so
-/// it is retried alone (never a redispatch); a fault parks the signal.
-async fn settle_known(
+/// A retryable reply: 429 is throttling (never store-wide, never poison);
+/// 502/503/504 is tenant-scoped unless two distinct tenants failed (or only
+/// one tenant is eligible), which is a store-wide outage (C13′).
+async fn handle_retryable(
+    ctx: &Ctx<'_>,
+    run: &mut Run,
+    sched: &mut Sched,
+    b: BatchRef,
+    status: u16,
+    retry_after: Option<Duration>,
+) -> Flow {
+    if status == 429 {
+        if let Some(s) = sched.tenants.get_mut(&b.tenant) {
+            s.backoff_for(ctx.cfg, Instant::now(), retry_after);
+        }
+        return Flow::Continue;
+    }
+    if store_wide(sched, b.tenant) {
+        enter_outage(sched, ctx.cfg);
+        return Flow::Continue;
+    }
+    // Tenant-scoped 5xx: per-tenant backoff + same-tenant poison evidence.
+    match run.retry.record_retryable(b.tenant, b.position, status) {
+        None => {
+            if let Some(s) = sched.tenants.get_mut(&b.tenant) {
+                s.backoff_for(ctx.cfg, Instant::now(), retry_after);
+            }
+            Flow::Continue
+        }
+        Some(flags) => {
+            quarantine_diagnostic(ctx.signal, b.tenant, b.position, "retry_exhausted", None);
+            let so = apply_settle(
+                ctx.log,
+                b.position,
+                b.batch_id,
+                b.tenant_seq,
+                Settlement::retry_exhausted(Some(status), flags),
+                ctx.signal,
+                run,
+            )
+            .await;
+            apply_settle_outcome(sched, b.tenant, so)
+        }
+    }
+}
+
+/// An ambiguous reply: mark the first ambiguity durably (S4b) before any
+/// re-dispatch or hold, then classify scope. A connect refusal (no HTTP
+/// exchange) is store-wide; otherwise an ambiguous result is store-wide only
+/// when two distinct tenants failed or only one tenant is eligible.
+async fn handle_ambiguous(
+    ctx: &Ctx<'_>,
+    run: &mut Run,
+    sched: &mut Sched,
+    b: BatchRef,
+    connect: bool,
+) -> Flow {
+    let (first, exhausted) = run.retry.record_ambiguous(b.position);
+    if let Some(flags) = exhausted {
+        quarantine_diagnostic(ctx.signal, b.tenant, b.position, "retry_exhausted", None);
+        let so = apply_settle(
+            ctx.log,
+            b.position,
+            b.batch_id,
+            b.tenant_seq,
+            Settlement::retry_exhausted(None, flags),
+            ctx.signal,
+            run,
+        )
+        .await;
+        return apply_settle_outcome(sched, b.tenant, so);
+    }
+    if first {
+        // The tenant may have been held out of the open set while this send was
+        // in flight; recreate (or reuse) its state so the held row is marked
+        // before any hold or redispatch (C17/G1).
+        let s = sched
+            .tenants
+            .entry(b.tenant)
+            .or_insert_with(TenantSched::new);
+        s.pending_mark = Some(PendingMark {
+            position: b.position,
+            batch_id: b.batch_id,
+        });
+    }
+    let store = connect || store_wide(sched, b.tenant);
+    if store {
+        enter_outage(sched, ctx.cfg);
+    } else {
+        let s = sched
+            .tenants
+            .entry(b.tenant)
+            .or_insert_with(TenantSched::new);
+        s.backoff_for(ctx.cfg, Instant::now(), None);
+    }
+    Flow::Continue
+}
+
+/// Classify a non-429 5xx / ambiguous failure's scope. Store-wide when two
+/// distinct tenants have failed with no full success in between, or when only
+/// one tenant is eligible (C13′). Otherwise tenant-scoped.
+fn store_wide(sched: &mut Sched, tenant: TenantId) -> bool {
+    sched.failed_tenants.insert(tenant);
+    sched.failed_tenants.len() >= 2 || sched.tenants.len() <= 1
+}
+
+/// Grow and apply the signal outage backoff.
+fn enter_outage(sched: &mut Sched, cfg: &ConsumerConfig) {
+    let cur = match sched.signal {
+        SignalState::Outage { backoff, .. } => backoff,
+        _ => Duration::ZERO,
+    };
+    let backoff = if cur == Duration::ZERO {
+        cfg.backoff_min
+    } else {
+        grow_backoff(cur, cfg.backoff_max)
+    };
+    sched.signal = SignalState::Outage {
+        until: Instant::now() + backoff,
+        backoff,
+    };
+}
+
+/// Settle one known outcome scoped to `(position, batch_id)`. Returns a
+/// [`SettleOutcome`] the caller applies to the tenant cursor.
+async fn apply_settle(
     log: &Arc<SqliteLog>,
-    batch: &StoredBatch,
+    position: Position,
+    batch_id: [u8; 16],
+    tenant_seq: TenantSeq,
     settlement: Settlement,
     signal: Signal,
     run: &mut Run,
-) -> Step {
-    match settle(log, batch.position, batch.batch_id, settlement).await {
+) -> SettleOutcome {
+    match settle(log, position, batch_id, settlement).await {
         Ok(result) => {
             record_settle(&mut run.stats, result, settlement);
-            Step::Advance(batch.position + 1)
+            SettleOutcome::Advanced(tenant_seq)
         }
         Err(e) if is_non_faulting(e.kind) => {
             // Delivered but not settled: defer the settle (bounded pending
-            // set), advance past the row so it is never re-read for dispatch,
-            // and retry only the settle with backoff.
+            // set) and advance past the row so it is never re-read for
+            // dispatch; retry only the settle with backoff (C11).
             run.stats.settle_retries += 1;
             eprintln!(
                 "observe consumer {}: settle refused for batch {} ({:?}); retrying only the settle",
                 signal.name(),
-                batch.position,
+                position,
                 e.kind
             );
-            Step::Defer(PendingSettle {
-                position: batch.position,
-                batch_id: batch.batch_id,
-                settlement,
-            })
+            SettleOutcome::Deferred(
+                PendingSettle {
+                    position,
+                    batch_id,
+                    settlement,
+                },
+                tenant_seq,
+            )
         }
         Err(e) => {
             run.stats.log_errors += 1;
             eprintln!(
                 "observe consumer {}: settle faulted for batch {} ({:?}); parking until restart",
                 signal.name(),
-                batch.position,
+                position,
                 e.kind
             );
-            Step::Park
+            SettleOutcome::Fault
         }
+    }
+}
+
+/// Apply a settle result to the tenant cursor (advance past a settled row, or
+/// defer into `pending_settle` and still advance so it is never re-read).
+fn apply_settle_outcome(sched: &mut Sched, tenant: TenantId, so: SettleOutcome) -> Flow {
+    match so {
+        SettleOutcome::Advanced(seq) => {
+            if let Some(s) = sched.tenants.get_mut(&tenant) {
+                s.after_seq = seq;
+            }
+            Flow::Continue
+        }
+        SettleOutcome::Deferred(pending, seq) => {
+            sched.pending.insert(pending);
+            if let Some(s) = sched.tenants.get_mut(&tenant) {
+                s.after_seq = seq;
+            }
+            Flow::Continue
+        }
+        SettleOutcome::Fault => Flow::Park,
     }
 }
 
@@ -1197,7 +1674,9 @@ async fn dispatch_once(
     max_response_bytes: usize,
 ) -> Outcome {
     match tokio::time::timeout(timeout, dispatch_inner(url, body, max_response_bytes)).await {
-        Err(_) => Outcome::Ambiguous,
+        // A timeout is ambiguous: the request may have been sent and the reply
+        // lost, so it is not evidence of a store-wide failure.
+        Err(_) => Outcome::Ambiguous { connect: false },
         Ok(outcome) => outcome,
     }
 }
@@ -1205,15 +1684,16 @@ async fn dispatch_once(
 async fn dispatch_inner(url: &str, body: &[u8], max_response_bytes: usize) -> Outcome {
     let uri: Uri = match url.parse() {
         Ok(u) => u,
-        Err(_) => return Outcome::Ambiguous,
+        // A malformed URL is a config error; no HTTP exchange happened.
+        Err(_) => return Outcome::Ambiguous { connect: true },
     };
     let Some(host) = uri.host() else {
-        return Outcome::Ambiguous;
+        return Outcome::Ambiguous { connect: true };
     };
     // Loopback only, by construction of the opt-in configuration.
     let addr = match (host, uri.port_u16().unwrap_or(4318)) {
         ("127.0.0.1", p) | ("localhost", p) => std::net::SocketAddr::from(([127, 0, 0, 1], p)),
-        _ => return Outcome::Ambiguous,
+        _ => return Outcome::Ambiguous { connect: true },
     };
     let path = uri
         .path_and_query()
@@ -1221,13 +1701,15 @@ async fn dispatch_inner(url: &str, body: &[u8], max_response_bytes: usize) -> Ou
         .unwrap_or("/")
         .to_string();
 
+    // Connect refused (no listener) is store-wide evidence: no HTTP exchange
+    // happened, so the request provably never reached the sink.
     let stream = match tokio::net::TcpStream::connect(addr).await {
         Ok(s) => s,
-        Err(_) => return Outcome::Ambiguous,
+        Err(_) => return Outcome::Ambiguous { connect: true },
     };
     let (mut sender, connection) = match http1::handshake(TokioIo::new(stream)).await {
         Ok(v) => v,
-        Err(_) => return Outcome::Ambiguous,
+        Err(_) => return Outcome::Ambiguous { connect: false },
     };
     let mut transport = tokio::task::JoinSet::new();
     transport.spawn(async move {
@@ -1244,12 +1726,12 @@ async fn dispatch_inner(url: &str, body: &[u8], max_response_bytes: usize) -> Ou
         Ok(r) => r,
         Err(_) => {
             transport.abort_all();
-            return Outcome::Ambiguous;
+            return Outcome::Ambiguous { connect: false };
         }
     };
     let outcome = match sender.send_request(req).await {
         Ok(resp) => classify(resp, max_response_bytes).await,
-        Err(_) => Outcome::Ambiguous,
+        Err(_) => Outcome::Ambiguous { connect: false },
     };
     transport.abort_all();
     outcome
@@ -1283,7 +1765,9 @@ async fn classify(resp: Response<Incoming>, max_response_bytes: usize) -> Outcom
         },
         400..=499 => Outcome::Permanent { status },
         500..=599 => Outcome::Permanent { status },
-        _ => Outcome::Ambiguous,
+        // An unknown status is still a sink reply (the store reached us): not a
+        // store-wide connect failure.
+        _ => Outcome::Ambiguous { connect: false },
     }
 }
 
@@ -1332,7 +1816,8 @@ mod tests {
             retry_after: None
         }
         .is_terminal());
-        assert!(!Outcome::Ambiguous.is_terminal());
+        assert!(!Outcome::Ambiguous { connect: false }.is_terminal());
+        assert!(!Outcome::Ambiguous { connect: true }.is_terminal());
     }
 
     #[test]
@@ -1531,23 +2016,24 @@ mod tests {
     fn poison_accrues_only_after_intervening_success() {
         let mut r = RetryEvidence::new(8);
         // First retryable failure: no previous failure, no accrual.
-        assert_eq!(r.record_retryable(1, 503), None);
+        assert_eq!(r.record_retryable(1, 1, 503), None);
         // A retry with no intervening success (store outage): no accrual.
-        assert_eq!(r.record_retryable(1, 503), None);
-        assert_eq!(r.record_retryable(1, 503), None);
-        // A different batch completes a full success: evidence the store is up.
-        // The next retryable failure of batch 1 now accrues.
-        r.record_success(2);
-        assert_eq!(r.record_retryable(1, 503), None); // poison 1
-                                                      // Six more (success then failure) pairs bring poison to 7.
+        assert_eq!(r.record_retryable(1, 1, 503), None);
+        assert_eq!(r.record_retryable(1, 1, 503), None);
+        // A different batch of the same tenant completes a full success:
+        // evidence the store is healthy for that tenant. The next retryable
+        // failure of batch 1 now accrues.
+        r.record_success(1, 2);
+        assert_eq!(r.record_retryable(1, 1, 503), None); // poison 1
+                                                         // Six more (success then failure) pairs bring poison to 7.
         for _ in 0..6 {
-            r.record_success(2);
-            assert_eq!(r.record_retryable(1, 503), None);
+            r.record_success(1, 2);
+            assert_eq!(r.record_retryable(1, 1, 503), None);
         }
         // One final intervening success + failure hits the budget: exhausted,
         // with no ambiguity flags (no ambiguous attempt).
-        r.record_success(2);
-        assert_eq!(r.record_retryable(1, 503), Some(0));
+        r.record_success(1, 2);
+        assert_eq!(r.record_retryable(1, 1, 503), Some(0));
     }
 
     #[test]
@@ -1556,7 +2042,19 @@ mod tests {
         // A batch that keeps failing with no intervening success (a store
         // outage) never exhausts, however many failures accumulate.
         for _ in 0..100 {
-            assert_eq!(r.record_retryable(1, 503), None);
+            assert_eq!(r.record_retryable(1, 1, 503), None);
+        }
+    }
+
+    #[test]
+    fn other_tenants_success_is_not_poison_evidence() {
+        // W2 regression (C13′): tenant b's successes are never evidence that
+        // tenant a's batch is poison, so a never exhausts however many of b's
+        // batches succeed.
+        let mut r = RetryEvidence::new(1);
+        for _ in 0..100 {
+            r.record_success(2, 100); // tenant b succeeds
+            assert_eq!(r.record_retryable(1, 1, 503), None, "cross-tenant evidence");
         }
     }
 
@@ -1566,42 +2064,42 @@ mod tests {
         // Batch 1 fails once (no accrual). Another batch then returns a partial
         // and a rejected reply: neither is a complete success, so neither is
         // evidence that batch 1's failure is its own fault (F1).
-        assert_eq!(r.record_retryable(1, 503), None);
+        assert_eq!(r.record_retryable(1, 1, 503), None);
         let _ = r.record_terminal_non_success(2); // partial
         let _ = r.record_terminal_non_success(2); // rejected
         assert_eq!(
-            r.record_retryable(1, 503),
+            r.record_retryable(1, 1, 503),
             None,
             "partial/rejected are not evidence"
         );
-        // A genuine complete success IS evidence and exhausts the budget.
-        r.record_success(2);
-        assert!(r.record_retryable(1, 503).is_some());
+        // A genuine complete success of the same tenant IS evidence.
+        r.record_success(1, 2);
+        assert!(r.record_retryable(1, 1, 503).is_some());
     }
 
     #[test]
     fn throttling_429_never_accrues_even_with_interleaved_success() {
         let mut r = RetryEvidence::new(1);
-        // Interleave many other-batch successes with tenant-a 429s: a 429 is
-        // throttling, never batch poison, so it never exhausts (F1), even with
-        // the interleaved successes that would trip a 5xx retryable.
+        // Interleave many other-batch successes with 429s: a 429 is throttling,
+        // never batch poison, so it never exhausts (F1), even with the
+        // interleaved same-tenant successes that would trip a 5xx retryable.
         for _ in 0..100 {
-            r.record_success(2); // another batch succeeds
-            assert_eq!(r.record_retryable(1, 429), None);
+            r.record_success(1, 2); // another batch of the same tenant succeeds
+            assert_eq!(r.record_retryable(1, 1, 429), None);
         }
         // And a lone 429 with no success does not accrue either.
-        assert_eq!(r.record_retryable(1, 429), None);
+        assert_eq!(r.record_retryable(1, 1, 429), None);
     }
 
     #[test]
     fn ambiguous_attempt_flags_possibly_in_sink_on_exhaustion() {
         let mut r = RetryEvidence::new(2);
-        assert_eq!(r.record_retryable(1, 503), None); // first failure
+        assert_eq!(r.record_retryable(1, 1, 503), None); // first failure
         assert_eq!(r.record_ambiguous(1), (true, None)); // first ambiguous, no accrual
-        r.record_success(2); // intervening success
-        assert_eq!(r.record_retryable(1, 503), None); // poison 1
-        r.record_success(2);
-        let flags = r.record_retryable(1, 503).expect("budget exhausted");
+        r.record_success(1, 2); // intervening same-tenant success
+        assert_eq!(r.record_retryable(1, 1, 503), None); // poison 1
+        r.record_success(1, 2);
+        let flags = r.record_retryable(1, 1, 503).expect("budget exhausted");
         assert_ne!(flags & FLAG_POSSIBLY_IN_SINK, 0);
         assert_ne!(flags & FLAG_AMBIGUOUS_ATTEMPT, 0);
         // Exhaustion forgets the batch's accrued state (F5).
@@ -1639,14 +2137,14 @@ mod tests {
     #[test]
     fn success_clears_own_poison_state() {
         let mut r = RetryEvidence::new(2);
-        r.record_success(2); // successes = 1
-        assert_eq!(r.record_retryable(1, 503), None); // first failure
-        r.record_success(2); // successes = 2
-        assert_eq!(r.record_retryable(1, 503), None); // poison 1
-                                                      // Batch 1 recovers with a full success: its poison state clears.
-        r.record_success(1);
+        r.record_success(1, 2); // successes = 1
+        assert_eq!(r.record_retryable(1, 1, 503), None); // first failure
+        r.record_success(1, 2); // successes = 2
+        assert_eq!(r.record_retryable(1, 1, 503), None); // poison 1
+                                                         // Batch 1 recovers with a full success: its poison state clears.
+        r.record_success(1, 1);
         // A fresh failure starts over with no poison and no ambiguous flag.
-        assert_eq!(r.record_retryable(1, 503), None);
+        assert_eq!(r.record_retryable(1, 1, 503), None);
         assert_eq!(r.poison.get(&1).copied(), Some(0));
     }
 }

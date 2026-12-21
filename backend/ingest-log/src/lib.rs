@@ -549,6 +549,11 @@ pub trait IngestLog: Send + Sync {
         max_bytes: usize,
     ) -> Result<Vec<StoredBatch>>;
 
+    /// List every tenant that currently has at least one open (unsettled,
+    /// `auth_hold = 0`) batch. The fair scheduler (S4c) uses this, one indexed
+    /// query per idle tick, to discover the round-robin tenant set.
+    fn open_tenants(&self) -> Result<Vec<TenantId>>;
+
     /// Aggregate stats for the partition.
     fn stats(&self) -> Stats;
 
