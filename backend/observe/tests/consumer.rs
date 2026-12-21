@@ -1539,6 +1539,29 @@ mod failpoint_tests {
     use super::*;
     use observer_ingest_log::failpoint::{Failpoint, FailpointConfig};
     use observer_ingest_log::{Batch, FLAG_REVOKED_AFTER_DISPATCH};
+    use observer_observe::authority::Authority;
+    use std::os::unix::process::ExitStatusExt;
+    use std::sync::atomic::AtomicU32;
+
+    /// RAII guard that SIGKILLs and reaps an owned crash child on drop
+    /// (including unwinding on a panic), so no test path leaks the child
+    /// against a dead loopback port. `kill()` is idempotent.
+    struct ChildGuard(std::process::Child);
+
+    impl ChildGuard {
+        /// SIGKILL and reap the child. Returns the exit status, or `None` if
+        /// the child was already reaped.
+        fn kill(&mut self) -> Option<std::process::ExitStatus> {
+            let _ = self.0.kill();
+            self.0.wait().ok()
+        }
+    }
+
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            self.kill();
+        }
+    }
 
     /// A consumer config with a short backoff floor so settle retries complete
     /// within the test deadline.
@@ -2170,15 +2193,17 @@ mod failpoint_tests {
     }
 
     /// B2: an owned child is SIGKILLed between the durable mark and the retry;
-    /// an offline revoke then reopens and reconciles the hold, and the flags
-    /// survive the crash.
+    /// the credential is then revoked through the Authority alone (App closed),
+    /// and reopening the App runs `reconcile_holds` to hold the committed batch
+    /// while the durable ambiguity flags survive the crash. The owned child is
+    /// killed and reaped on every path, marker reached or not.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn lost_reply_crash_then_offline_revoke() {
         let dir = TempDir::new();
         let p = provision(&dir.0, Capture::Full);
         let (port, app, serve_handle) = spawn_controlled_fp(&dir.0, None, None).await;
         ingest_logs(port, &p.token, 1);
-        // Release the exclusive SQLite lock so the crash child can open it.
+        // Release the exclusive SQLite locks so the crash child can open them.
         serve_handle.abort();
         let _ = serve_handle.await;
         drop(app);
@@ -2189,33 +2214,39 @@ mod failpoint_tests {
         *sink.mode.lock().await = SinkMode::DropReply;
         let sink_url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
 
-        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_consumer-crash-child"))
-            .arg(&dir.0)
-            .arg(&sink_url)
-            .arg(&barrier)
-            .spawn()
-            .expect("spawn consumer crash child");
+        let mut guard = ChildGuard(
+            std::process::Command::new(env!("CARGO_BIN_EXE_consumer-crash-child"))
+                .arg(&dir.0)
+                .arg(&sink_url)
+                .arg(&barrier)
+                .spawn()
+                .expect("spawn consumer crash child"),
+        );
 
+        // Bounded wait for the mark-after-commit pause, then kill+reap BEFORE
+        // asserting, so a missing marker cannot leak the child.
         let marker = barrier.join("mark_after_commit.reached");
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while !marker.exists() && std::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        assert!(marker.exists(), "mark pause failpoint never reached");
-        // Kill between the durable mark and the retry.
-        let _ = child.kill();
-        let _ = child.wait();
+        let reached = marker.exists();
+        let _ = guard.kill(); // kill between the durable mark and the retry
+        assert!(reached, "mark pause failpoint never reached");
 
-        // Offline revoke + reopen: reconcile_holds holds the committed batch
-        // while the ambiguity flags survive the crash.
-        let app2 = Arc::new(App::open(&dir.0, Config::default()).unwrap());
+        // Offline revoke: authority-only, with the App closed. Reopening then
+        // runs reconcile_holds and holds the committed batch.
         let owner = Key::from_token(&p.owner_token).unwrap();
-        app2.revoke_and_hold(&owner, &p.tenant, &p.credential_id)
-            .unwrap();
+        {
+            let auth = Authority::open(&dir.0, false).unwrap();
+            auth.revoke(&owner, &p.tenant, &p.credential_id).unwrap();
+        }
+        let app2 = Arc::new(App::open(&dir.0, Config::default()).unwrap());
 
         let batches = app2.logs().read(0, usize::MAX).unwrap();
         assert_eq!(batches.len(), 1);
-        assert!(batches[0].auth_hold, "offline revoke must hold the row");
+        assert!(batches[0].auth_hold, "reconcile_holds must hold the row");
+        assert_eq!(batches[0].state, BatchState::Held);
         assert_eq!(batches[0].outcome, None);
         assert_eq!(
             batches[0].flags,
@@ -2301,27 +2332,73 @@ mod failpoint_tests {
         assert!(stats.settle_retries >= 4);
     }
 
+    /// Loopback sink for B4's ordering proof: it drops the first request (lost
+    /// reply → ambiguous) and, the moment the second request arrives, snapshots
+    /// the row's delivery flags before responding with a clean 200. The
+    /// snapshot is deterministic — it is read inside the sink's request-2
+    /// handler, so it cannot be lost to a consumer-vs-test polling race.
+    async fn b4_sink_snapshot(app: &App) -> (u16, Arc<AtomicU32>, Arc<AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let flags_at_second = Arc::new(AtomicU32::new(u32::MAX)); // sentinel
+        let (req2, flags2) = (requests.clone(), flags_at_second.clone());
+        let log = app.logs().clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let (req, flags, log) = (req2.clone(), flags2.clone(), log.clone());
+                tokio::spawn(async move {
+                    let Some(_body) = read_request(&mut stream).await else {
+                        return;
+                    };
+                    let n = req.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n == 1 {
+                        return; // lost reply: no response
+                    }
+                    if n == 2 {
+                        // Deterministic observation: the mark must already be
+                        // durable when this second request reaches the sink.
+                        let b = log.read(0, usize::MAX).unwrap();
+                        flags.store(b[0].flags, Ordering::SeqCst);
+                    }
+                    let _ = write_response(&mut stream, 200, None, &encode_logs_response(0)).await;
+                });
+            }
+        });
+        (port, flags_at_second, requests)
+    }
+
     /// B4 (part 1): N ambiguity-mark refusals retry only the mark — never a
     /// redispatch — and the batch is re-dispatched only once the mark is
-    /// durable.
+    /// durable. The sink snapshots the flags at the moment request two arrives,
+    /// so the durable-mark-before-redispatch ordering is proven, not raced.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn mark_reject_once_blocks_redispatch() {
         let dir = TempDir::new();
         let p = provision(&dir.0, Capture::Full);
         let fp = Some(FailpointConfig::first_n(Failpoint::MarkRejectOnce, 3));
         let (port, app) = spawn_with_failpoint(&dir.0, fp, None).await;
-        let sink = spawn_sink().await;
         // One lost reply (ambiguous), then a full success on the re-dispatch.
-        *sink.mode.lock().await = SinkMode::DropFirstThenPartial(0);
         ingest_logs(port, &p.token, 1);
 
-        let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
+        let (sport, flags_at_second, requests) = b4_sink_snapshot(&app).await;
+        let url = format!("http://127.0.0.1:{sport}/v1/logs");
         let stats = run_to_drain_cfg(&app, url, settle_cfg()).await;
 
         // Exactly two sends: the lost reply and, only after the mark is
         // durable, the re-dispatched success. The three mark refusals never
         // touched the network.
-        assert_eq!(sink.requests.load(Ordering::SeqCst), 2);
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        // Ordering proof: when request two reached the sink, the row already
+        // carried AMBIGUOUS_ATTEMPT | POSSIBLY_IN_SINK (3).
+        assert_eq!(
+            flags_at_second.load(Ordering::SeqCst),
+            FLAG_AMBIGUOUS_ATTEMPT | FLAG_POSSIBLY_IN_SINK,
+            "the second request must arrive only after the durable mark"
+        );
         assert_eq!(stats.ambiguous, 1);
         assert_eq!(stats.dispatched, 1);
         assert_eq!(stats.retired, 1, "the success is retired");
@@ -2367,5 +2444,55 @@ mod failpoint_tests {
         let batches = app.logs().read(0, usize::MAX).unwrap();
         assert_eq!(batches.len(), 1);
         assert_eq!(batches[0].outcome, None);
+    }
+
+    /// Disposable negative control for the B2 child-leak fix: with no committed
+    /// batch the crash child never dispatches, so the `MarkAfterCommit` marker
+    /// is never created. The bounded wait then kills and reaps the owned child
+    /// on the missing-marker path, and the SIGKILL exit status proves the child
+    /// was still alive and has now been reaped — no leak.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn crash_child_reaped_when_marker_missing() {
+        let dir = TempDir::new();
+        let _p = provision(&dir.0, Capture::Full);
+        // Open (and drop) the App so the logs.sqlite exists, but ingest
+        // nothing: the child's consumer polls an empty log forever and never
+        // dispatches, so the mark-after-commit barrier is never reached.
+        let (_port, app, serve_handle) = spawn_controlled_fp(&dir.0, None, None).await;
+        serve_handle.abort();
+        let _ = serve_handle.await;
+        drop(app);
+
+        let barrier = dir.0.join("mark-barrier");
+        std::fs::create_dir_all(&barrier).unwrap();
+
+        let mut guard = ChildGuard(
+            std::process::Command::new(env!("CARGO_BIN_EXE_consumer-crash-child"))
+                .arg(&dir.0)
+                .arg("http://127.0.0.1:9/v1/logs") // never reached: nothing to send
+                .arg(&barrier)
+                .spawn()
+                .expect("spawn consumer crash child"),
+        );
+
+        let marker = barrier.join("mark_after_commit.reached");
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !marker.exists() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            !marker.exists(),
+            "negative control: marker must never appear with no committed batch"
+        );
+
+        // The missing-marker path must kill and reap the child. A SIGKILL exit
+        // signal proves the child was still alive at kill time and that wait()
+        // reaped it: no process is left alive.
+        let status = guard.kill().expect("owned child must be reaped");
+        assert_eq!(
+            status.signal(),
+            Some(9), // SIGKILL
+            "child must be SIGKILLed and reaped, not left alive"
+        );
     }
 }
