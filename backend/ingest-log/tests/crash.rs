@@ -19,7 +19,7 @@
 
 mod common;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use sha2::{Digest, Sha256};
 
 use observer_ingest_log::failpoint::Failpoint;
-use observer_ingest_log::{test_payload, IngestLog, OpenOptions, SqliteLog};
+use observer_ingest_log::{test_payload, IngestLog, OpenOptions, Outcome, SqliteLog, StoredBatch};
 
 const KILL_FAILPOINTS: [Failpoint; 5] = [
     Failpoint::BeforeInsert,
@@ -310,6 +310,241 @@ fn reconcile(db: &Path, ledger: &Path, seed: u64, point: Failpoint, at: u64) -> 
             }
         }
         _ => unreachable!("crash suite uses only pause failpoints"),
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// A10: sparse out-of-order settlement crash (S4a). Each child appends across
+// three tenants, pre-holds a subset, then settles accepted/rejected/held rows
+// out of order, logging each *attempt* before the settle and each *receipt*
+// after the ACK. The parent kills at a seeded point; on reopen conservation
+// must hold, every acknowledged outcome must be exact, and no unattempted row
+// may be missing.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn sparse_settle_crash_random() {
+    let bin = env!("CARGO_BIN_EXE_crash-child");
+    let parent = common::temp_dir("sparse-settle-crash");
+    let mut failures = 0u64;
+    for seed in 0..20u64 {
+        if let Err(e) = run_sparse_settle(bin, &parent, seed) {
+            failures += 1;
+            eprintln!("FAIL seed={seed}: {e}");
+        }
+    }
+    common::cleanup(&parent);
+    assert_eq!(
+        failures, 0,
+        "{failures}/20 sparse-settle crash cases failed"
+    );
+    eprintln!("sparse-settle crash suite: 20 seeded SIGKILLs passed");
+}
+
+fn run_sparse_settle(bin: &str, parent: &Path, seed: u64) -> Result<(), String> {
+    let run_dir: PathBuf = parent.join(format!("seed-{seed}"));
+    std::fs::create_dir_all(&run_dir).map_err(|e| e.to_string())?;
+    let db = run_dir.join("db.sqlite");
+    let ledger = run_dir.join("ledger");
+
+    let mut child = Command::new(bin)
+        .arg("--mode")
+        .arg("settle_sparse")
+        .arg("--db")
+        .arg(&db)
+        .arg("--ledger")
+        .arg(&ledger)
+        .arg("--seed")
+        .arg(seed.to_string())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("spawn child: {e}"))?;
+
+    // Wait for the "started" marker: every append and pre-hold is durable.
+    let started = PathBuf::from(format!("{}.started", ledger.display()));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut ready = false;
+    while Instant::now() < deadline {
+        if started.exists() {
+            ready = true;
+            break;
+        }
+        if child.try_wait().map_err(|e| e.to_string())?.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    if !ready {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("child did not reach the started marker".into());
+    }
+
+    // Kill at a seeded point in the settle pass (target attempt count).
+    let target = 1 + seed % 25;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        if count_attempts(&ledger)? >= target {
+            break;
+        }
+        if child.try_wait().map_err(|e| e.to_string())?.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+
+    reconcile_sparse(&db, &ledger)
+}
+
+fn count_attempts(ledger: &Path) -> Result<u64, String> {
+    if !ledger.exists() {
+        return Ok(0);
+    }
+    let text = std::fs::read_to_string(ledger).map_err(|e| e.to_string())?;
+    Ok(text.lines().filter(|l| l.starts_with("T ")).count() as u64)
+}
+
+fn reconcile_sparse(db: &Path, ledger: &Path) -> Result<(), String> {
+    const N: i64 = 30;
+    // A successful open already runs the conservation check; any loss or
+    // counter drift would refuse the file here.
+    let log = SqliteLog::open(db, &OpenOptions::default()).map_err(|e| format!("reopen: {e}"))?;
+    let batches = log.read(0, usize::MAX).map_err(|e| format!("read: {e}"))?;
+    let by_pos: HashMap<i64, StoredBatch> = batches.into_iter().map(|b| (b.position, b)).collect();
+
+    let text = std::fs::read_to_string(ledger).map_err(|e| format!("read ledger: {e}"))?;
+    let mut holds: HashSet<i64> = HashSet::new();
+    let mut attempts: HashMap<i64, char> = HashMap::new();
+    let mut receipts: HashMap<i64, String> = HashMap::new();
+    let mut append_positions = Vec::new();
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        match parts.next() {
+            Some("A") => {
+                let p: i64 = parts
+                    .next()
+                    .ok_or("A malformed")?
+                    .parse::<i64>()
+                    .map_err(|e| e.to_string())?;
+                append_positions.push(p);
+            }
+            Some("H") => {
+                let _t = parts.next();
+                let p: i64 = parts
+                    .next()
+                    .ok_or("H malformed")?
+                    .parse::<i64>()
+                    .map_err(|e| e.to_string())?;
+                holds.insert(p);
+            }
+            Some("T") => {
+                let p: i64 = parts
+                    .next()
+                    .ok_or("T malformed")?
+                    .parse::<i64>()
+                    .map_err(|e| e.to_string())?;
+                let intent: char = parts
+                    .next()
+                    .ok_or("T intent")?
+                    .parse::<char>()
+                    .map_err(|e| e.to_string())?;
+                attempts.insert(p, intent);
+            }
+            Some("R") => {
+                let p: i64 = parts
+                    .next()
+                    .ok_or("R malformed")?
+                    .parse::<i64>()
+                    .map_err(|e| e.to_string())?;
+                let _intent = parts.next();
+                let result = parts.next().unwrap_or("").to_string();
+                receipts.insert(p, result);
+            }
+            _ => {}
+        }
+    }
+
+    if append_positions.len() as i64 != N {
+        return Err(format!(
+            "append ledger has {} records, expected {N}",
+            append_positions.len()
+        ));
+    }
+
+    for pos in 1..=N {
+        let held = holds.contains(&pos);
+        let batch = by_pos.get(&pos);
+        let intent = attempts.get(&pos).copied();
+        let receipt = receipts.get(&pos).map(|s| s.as_str());
+
+        if let Some(result) = receipt {
+            // Acknowledged: the outcome must be exact.
+            let i = intent.ok_or_else(|| format!("receipt without attempt at pos {pos}"))?;
+            match i {
+                'a' => {
+                    if result != "deleted" {
+                        return Err(format!("accepted settle pos {pos} result {result}"));
+                    }
+                    if batch.is_some() {
+                        return Err(format!("acknowledged accepted pos {pos} still retained"));
+                    }
+                }
+                'r' => {
+                    let b =
+                        batch.ok_or_else(|| format!("acknowledged rejected pos {pos} missing"))?;
+                    if b.outcome != Some(Outcome::Rejected) || b.auth_hold {
+                        return Err(format!("acknowledged rejected pos {pos} inconsistent"));
+                    }
+                }
+                'h' => {
+                    let b = batch.ok_or_else(|| format!("acknowledged held pos {pos} missing"))?;
+                    if b.outcome != Some(Outcome::Accepted) || !b.auth_hold {
+                        return Err(format!("acknowledged held-accepted pos {pos} inconsistent"));
+                    }
+                }
+                other => return Err(format!("bad intent {other} at pos {pos}")),
+            }
+        } else if let Some(i) = intent {
+            // In-flight attempt: either consistent outcome is allowed.
+            match i {
+                'a' => {
+                    if let Some(b) = batch {
+                        if b.outcome.is_some() || b.auth_hold {
+                            return Err(format!("in-flight accepted pos {pos} inconsistent"));
+                        }
+                    }
+                }
+                'r' => {
+                    let b = batch.ok_or_else(|| format!("in-flight rejected pos {pos} missing"))?;
+                    if !(b.outcome.is_none() || b.outcome == Some(Outcome::Rejected)) || b.auth_hold
+                    {
+                        return Err(format!("in-flight rejected pos {pos} inconsistent"));
+                    }
+                }
+                'h' => {
+                    let b = batch.ok_or_else(|| format!("in-flight held pos {pos} missing"))?;
+                    if !b.auth_hold
+                        || !(b.outcome.is_none() || b.outcome == Some(Outcome::Accepted))
+                    {
+                        return Err(format!("in-flight held pos {pos} inconsistent"));
+                    }
+                }
+                other => return Err(format!("bad intent {other} at pos {pos}")),
+            }
+        } else {
+            // Unattempted: present and unsettled, with the setup hold state.
+            let b = batch.ok_or_else(|| format!("unattempted pos {pos} missing"))?;
+            if b.outcome.is_some() {
+                return Err(format!("unattempted pos {pos} has an outcome"));
+            }
+            if b.auth_hold != held {
+                return Err(format!("unattempted pos {pos} hold mismatch"));
+            }
+        }
     }
     Ok(())
 }

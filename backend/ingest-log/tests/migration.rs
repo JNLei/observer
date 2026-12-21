@@ -46,6 +46,51 @@ CREATE TABLE tenant_usage (
 );
 "#;
 
+/// Format-2 schema (the S1–S3 on-disk shape): `batches` carries the disposition
+/// columns but `tenant_usage` has no `retired` counter.
+const V2_SCHEMA: &str = r#"
+CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE batches (
+    pos INTEGER PRIMARY KEY AUTOINCREMENT,
+    tenant INTEGER NOT NULL,
+    tenant_seq INTEGER NOT NULL,
+    batch_id BLOB NOT NULL UNIQUE,
+    credential INTEGER NOT NULL,
+    policy_version INTEGER NOT NULL,
+    ingested_ns INTEGER NOT NULL,
+    n INTEGER NOT NULL,
+    sha256 BLOB NOT NULL,
+    payload BLOB NOT NULL,
+    state INTEGER NOT NULL DEFAULT 0,
+    auth_hold INTEGER NOT NULL DEFAULT 0,
+    auth_hold_ns INTEGER,
+    outcome INTEGER,
+    outcome_ns INTEGER,
+    http_status INTEGER,
+    rejected_count INTEGER,
+    delivery_flags INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(tenant, tenant_seq)
+);
+CREATE TABLE dispositions (
+    pos INTEGER NOT NULL,
+    ordinal INTEGER NOT NULL,
+    reason INTEGER NOT NULL,
+    at_ns INTEGER NOT NULL,
+    PRIMARY KEY(pos, ordinal)
+);
+CREATE TABLE checkpoints (
+    consumer TEXT NOT NULL,
+    pos INTEGER NOT NULL,
+    updated_ns INTEGER NOT NULL,
+    PRIMARY KEY(consumer)
+);
+CREATE TABLE tenant_usage (
+    tenant INTEGER PRIMARY KEY,
+    bytes INTEGER NOT NULL DEFAULT 0,
+    seq INTEGER NOT NULL DEFAULT 0
+);
+"#;
+
 /// Build a genuine format-1 database with the given `(tenant, credential,
 /// state, tag)` rows, valid digests and `tenant_usage` accounting.
 fn build_v1(path: &Path, rows: &[(u64, u64, i64, u8)]) {
@@ -106,6 +151,75 @@ fn build_v1(path: &Path, rows: &[(u64, u64, i64, u8)]) {
     }
 }
 
+/// Build a genuine format-2 database from a `(tenant, present, outcome,
+/// auth_hold, tag)` spec. `present = false` is a row that was accepted and
+/// deleted (its sequence is assigned but no row remains). Payloads are 16 bytes
+/// tagged by `tag`; digests and `tenant_usage` accounting are exact.
+fn build_v2(path: &Path, rows: &[(u64, bool, Option<i64>, i64, u8)]) {
+    use sha2::Digest;
+    use std::collections::HashMap;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    {
+        let _f = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(path)
+            .expect("create v2 db");
+    }
+    let conn = rusqlite::Connection::open(path).expect("open v2 db");
+    conn.execute_batch("PRAGMA journal_mode=WAL;").expect("wal");
+    conn.execute_batch(V2_SCHEMA).expect("v2 schema");
+    conn.execute(
+        "INSERT INTO meta(key, value) VALUES('format_version', '2')",
+        [],
+    )
+    .expect("meta");
+
+    let mut seq_by_tenant: HashMap<u64, i64> = HashMap::new();
+    let mut bytes_by_tenant: HashMap<u64, i64> = HashMap::new();
+    for (i, &(tenant, present, outcome, auth_hold, tag)) in rows.iter().enumerate() {
+        let s = seq_by_tenant.entry(tenant).or_insert(0);
+        *s += 1;
+        let tenant_seq = *s;
+        if present {
+            let payload = vec![tag; 16];
+            let sha = sha2::Sha256::digest(&payload);
+            let mut batch_id = [0u8; 16];
+            batch_id[0..8].copy_from_slice(&((i as u64) + 1).to_be_bytes());
+            conn.execute(
+                "INSERT INTO batches(tenant, tenant_seq, batch_id, credential, policy_version, \
+                 ingested_ns, n, sha256, payload, state, auth_hold, outcome) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, ?11)",
+                rusqlite::params![
+                    tenant as i64,
+                    tenant_seq,
+                    batch_id.to_vec(),
+                    1i64,
+                    1i64,
+                    1_600_000_000_000_000_000i64,
+                    1i64,
+                    sha.to_vec(),
+                    payload,
+                    auth_hold,
+                    outcome,
+                ],
+            )
+            .expect("insert v2 row");
+            *bytes_by_tenant.entry(tenant).or_insert(0) += 16i64;
+        }
+    }
+    for tenant in seq_by_tenant.keys() {
+        let bytes = bytes_by_tenant.get(tenant).copied().unwrap_or(0);
+        conn.execute(
+            "INSERT INTO tenant_usage(tenant, bytes, seq) VALUES (?1, ?2, ?3)",
+            rusqlite::params![*tenant as i64, bytes, seq_by_tenant[tenant]],
+        )
+        .expect("v2 usage");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 7. Conservative classification of legacy rows.
 // ---------------------------------------------------------------------------
@@ -148,7 +262,7 @@ fn migration_v1_classifies_conservatively() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(version, "2", "migration must bump the format version");
+    assert_eq!(version, "3", "migration must bump the format version");
 
     // Positions, tenant_usage.seq and the AUTOINCREMENT high-water unchanged.
     let max_row: i64 = conn
@@ -283,7 +397,7 @@ fn v1_schema_with_missing_meta_migrates() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(version, "2");
+    assert_eq!(version, "3");
     let has_outcome: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM pragma_table_info('batches') WHERE name='outcome'",
@@ -389,9 +503,10 @@ fn migration_crash_is_atomic() {
         drop(conn);
 
         match (version.as_str(), has_outcome > 0) {
-            ("1", false) | ("2", true) => {
-                // Intact v1 (which then migrates) or complete v2: both open
-                // cleanly with every legacy row classified.
+            ("1", false) | ("2", true) | ("3", true) => {
+                // Intact v1 (which then migrates), complete v2 (which then
+                // migrates) or complete v3: all open cleanly with every legacy
+                // row classified and the counter backfilled.
                 let log = SqliteLog::open(&db, &OpenOptions::default()).unwrap();
                 let c = log.read_connection().unwrap();
                 let v: String = c
@@ -401,7 +516,7 @@ fn migration_crash_is_atomic() {
                         |r| r.get(0),
                     )
                     .unwrap();
-                assert_eq!(v, "2");
+                assert_eq!(v, "3");
                 let bad: i64 = c
                     .query_row(
                         "SELECT COUNT(*) FROM batches \
@@ -519,9 +634,9 @@ fn migration_post_commit_crash_is_complete() {
         assert_eq!(has_outcome, 1, "seed {seed}: v2 columns must be present");
         assert_eq!(unclassified, 0, "seed {seed}: every legacy row classified");
 
-        // And the file reopens cleanly as v2.
+        // And the file reopens cleanly, migrating v2 → v3.
         let log = SqliteLog::open(&db, &OpenOptions::default())
-            .expect("reopen complete v2 after post-commit kill");
+            .expect("reopen complete v2 after post-commit kill (migrates to v3)");
         let c = log.read_connection().unwrap();
         let v: String = c
             .query_row(
@@ -530,7 +645,306 @@ fn migration_post_commit_crash_is_complete() {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(v, "2");
+        assert_eq!(v, "3");
     }
     common::cleanup(&parent);
+}
+
+// ---------------------------------------------------------------------------
+// S4a migration tests (A5–A8).
+// ---------------------------------------------------------------------------
+
+/// A5: a v2 file in the S1–S3 shape (deletes, quarantines, holds, a pending
+/// suffix, a multi-tenant mix) backfills `retired = seq - retained` exactly and
+/// leaves positions, `sqlite_sequence` and `tenant_usage.seq`/`bytes` unchanged.
+#[test]
+fn migrate_v2_to_v3_backfills_exactly() {
+    let dir = common::temp_dir("migrate-v2-v3");
+    let path = common::db_path(&dir, "m");
+    // tenant 1: seq1 rejected, seq2 deleted, seq3 held, seq4/5 pending.
+    // tenant 2: seq1..3 pending. tenant 3: seq1 legacy, seq2 pending.
+    let rows: &[(u64, bool, Option<i64>, i64, u8)] = &[
+        (1, true, Some(3), 0, 0xB1),
+        (1, false, None, 0, 0xB2),
+        (1, true, None, 1, 0xB3),
+        (1, true, None, 0, 0xB4),
+        (1, true, None, 0, 0xB5),
+        (2, true, None, 0, 0xC1),
+        (2, true, None, 0, 0xC2),
+        (2, true, None, 0, 0xC3),
+        (3, true, Some(6), 1, 0xD1),
+        (3, true, None, 0, 0xD2),
+    ];
+    build_v2(&path, rows);
+
+    let log = SqliteLog::open(&path, &OpenOptions::default()).expect("migrate v2 → v3");
+    let conn = log.read_connection().unwrap();
+    let version: String = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key='format_version'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(version, "3");
+
+    // Positions and the AUTOINCREMENT high-water are unchanged.
+    let max_row: i64 = conn
+        .query_row("SELECT MAX(pos) FROM batches", [], |r| r.get(0))
+        .unwrap();
+    let seq: i64 = conn
+        .query_row(
+            "SELECT seq FROM sqlite_sequence WHERE name='batches'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(max_row, 9);
+    assert_eq!(seq, 9);
+
+    // retired = seq - retained per tenant; bytes and seq unchanged.
+    assert_eq!(
+        log.tenant_stats(1).unwrap().retired,
+        1,
+        "tenant 1 has one delete"
+    );
+    assert_eq!(log.tenant_stats(2).unwrap().retired, 0);
+    assert_eq!(log.tenant_stats(3).unwrap().retired, 0);
+    assert_eq!(log.tenant_stats(1).unwrap().bytes, 64);
+    assert_eq!(log.tenant_stats(1).unwrap().tenant_seq, 5);
+    assert_eq!(log.tenant_stats(2).unwrap().bytes, 48);
+    assert_eq!(log.tenant_stats(2).unwrap().tenant_seq, 3);
+    assert_eq!(log.tenant_stats(3).unwrap().bytes, 32);
+    assert_eq!(log.tenant_stats(3).unwrap().tenant_seq, 2);
+
+    // The next append goes above the high water.
+    let a = log.append(common::batch(1, vec![0xE1; 16])).unwrap();
+    assert_eq!(a.tenant_seq, 6);
+    common::cleanup(&dir);
+}
+
+/// A5 (v1 path): a v1 file runs v1 → v2 → v3 and lands at format 3 with the
+/// counter backfilled (all rows retained → retired 0).
+#[test]
+fn migrate_v1_through_v3_backfills() {
+    let dir = common::temp_dir("migrate-v1-v3");
+    let path = common::db_path(&dir, "m");
+    let rows: &[(u64, u64, i64, u8)] = &[
+        (1, 1, 1, 0xA1), // legacy held
+        (1, 1, 0, 0xA2), // pending
+        (1, 1, 0, 0xA3), // pending
+    ];
+    build_v1(&path, rows);
+
+    let log = SqliteLog::open(&path, &OpenOptions::default()).expect("migrate v1 → v3");
+    let conn = log.read_connection().unwrap();
+    let version: String = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key='format_version'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(version, "3");
+    assert_eq!(log.tenant_stats(1).unwrap().retired, 0);
+    assert_eq!(log.tenant_stats(1).unwrap().tenant_seq, 3);
+    let a = log.append(common::batch(1, vec![0xF1; 16])).unwrap();
+    assert_eq!(a.tenant_seq, 4);
+    common::cleanup(&dir);
+}
+
+/// A6: a v2 file with a lost middle pending row is refused (never laundered
+/// into the counter); the file stays v2 and byte-identical.
+#[test]
+fn migrate_v2_refuses_gap_not_launders() {
+    let dir = common::temp_dir("migrate-v2-gap");
+    let path = common::db_path(&dir, "m");
+    let rows: &[(u64, bool, Option<i64>, i64, u8)] = &[
+        (1, true, None, 0, 0xA1),
+        (1, true, None, 0, 0xA2),
+        (1, true, None, 0, 0xA3),
+        (1, true, None, 0, 0xA4),
+        (1, true, None, 0, 0xA5),
+    ];
+    build_v2(&path, rows);
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        // Delete a middle pending row and reclaim its bytes so the byte
+        // reconciliation still passes: only the strict suffix check (and the
+        // conservation backfill after it) can refuse this gap.
+        conn.execute_batch(
+            "DELETE FROM batches WHERE tenant = 1 AND tenant_seq = 3; \
+             UPDATE tenant_usage SET bytes = bytes - 16 WHERE tenant = 1;",
+        )
+        .unwrap();
+    }
+    let before = std::fs::read(&path).unwrap();
+    let err = SqliteLog::open(&path, &OpenOptions::default()).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Corrupt);
+    let after = std::fs::read(&path).unwrap();
+    assert_eq!(before, after, "migration must not mutate a corrupt v2 file");
+
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let version: String = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key='format_version'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(version, "2");
+    let has_retired: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('tenant_usage') WHERE name='retired'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(has_retired, 0);
+    common::cleanup(&dir);
+}
+
+/// A8: a v3 file relabeled with the v2 constant is a downgrade and refused.
+#[test]
+fn downgrade_refused_v3() {
+    let dir = common::temp_dir("downgrade-v3");
+    let path = common::db_path(&dir, "d");
+    {
+        let log = common::open(&dir, "d");
+        log.append(common::batch(1, vec![1u8; 16])).unwrap();
+        drop(log);
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute(
+            "UPDATE meta SET value = '2' WHERE key = 'format_version'",
+            [],
+        )
+        .unwrap();
+    }
+    let err = SqliteLog::open(&path, &OpenOptions::default()).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::InvalidStartup);
+    assert!(
+        err.message.contains("unsupported format_version"),
+        "downgrade must be refused, got: {}",
+        err.message
+    );
+    common::cleanup(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// A7: v2 → v3 migration crash atomicity (20 seeded SIGKILL runs).
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "failpoints")]
+#[test]
+fn migrate_v3_crash_is_atomic() {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let bin = env!("CARGO_BIN_EXE_crash-child");
+    let parent = common::temp_dir("migrate-v3-crash");
+    let mut failures = 0u64;
+    for seed in 0..20u64 {
+        let run_dir = parent.join(format!("seed-{seed}"));
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let db = run_dir.join("db.sqlite");
+        let barrier = run_dir.join("barrier");
+        std::fs::create_dir_all(&barrier).unwrap();
+
+        // Alternate the two kill windows across seeds.
+        let (failpoint, marker) = if seed % 2 == 0 {
+            ("", "migrate_v3_before_commit.reached")
+        } else {
+            ("migrate_v3_after_commit", "migrate_v3_after_commit.reached")
+        };
+        let mut cmd = Command::new(bin);
+        cmd.arg("--mode")
+            .arg("migrate_v3")
+            .arg("--db")
+            .arg(&db)
+            .arg("--barrier")
+            .arg(&barrier)
+            .arg("--seed")
+            .arg(seed.to_string())
+            .arg("--at")
+            .arg("1");
+        if !failpoint.is_empty() {
+            cmd.arg("--failpoint").arg(failpoint);
+        }
+        let mut child = cmd
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn crash-child migrate_v3");
+
+        let marker_path = barrier.join(marker);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut reached = false;
+        while Instant::now() < deadline {
+            if marker_path.exists() {
+                reached = true;
+                break;
+            }
+            if child.try_wait().unwrap().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if !reached {
+            let _ = child.kill();
+            let _ = child.wait();
+            eprintln!("seed {seed}: child did not reach the v3 migration barrier");
+            failures += 1;
+            continue;
+        }
+        child.kill().expect("SIGKILL");
+        child.wait().expect("wait");
+
+        // Never a mix: intact v2 (no `retired` column) or complete v3.
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let version: String = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key='format_version'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let has_retired: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('tenant_usage') WHERE name='retired'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        drop(conn);
+
+        match (version.as_str(), has_retired > 0) {
+            ("2", false) | ("3", true) => {
+                // Intact v2 (migrates on next open) or complete v3: both open
+                // cleanly at v3 with conservation holding.
+                let log = SqliteLog::open(&db, &OpenOptions::default()).unwrap();
+                let c = log.read_connection().unwrap();
+                let v: String = c
+                    .query_row(
+                        "SELECT value FROM meta WHERE key='format_version'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(v, "3");
+                // Backfill is exact: tenant 1 has one delete.
+                assert_eq!(log.tenant_stats(1).unwrap().retired, 1);
+                assert_eq!(log.tenant_stats(2).unwrap().retired, 0);
+                assert_eq!(log.tenant_stats(3).unwrap().retired, 0);
+            }
+            (v, has) => {
+                eprintln!("seed {seed}: mixed state after kill (version={v}, has_retired={has})");
+                failures += 1;
+            }
+        }
+    }
+    common::cleanup(&parent);
+    assert_eq!(
+        failures, 0,
+        "{failures}/20 migrate-v3 crash cases were a mix"
+    );
 }

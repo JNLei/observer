@@ -60,6 +60,12 @@ pub enum Failpoint {
     /// Pause after the v1→v2 migration's COMMIT (kill window: the migration is
     /// durable and complete, but the open has not yet finished).
     MigrateAfterCommit,
+    /// Pause between the v2→v3 migration's backfill and its COMMIT (kill
+    /// window: either the whole migration is rolled back or it is complete).
+    MigrateV3BeforeCommit,
+    /// Pause after the v2→v3 migration's COMMIT (kill window: the migration is
+    /// durable and complete, but the open has not yet finished).
+    MigrateV3AfterCommit,
 }
 
 impl Failpoint {
@@ -76,6 +82,8 @@ impl Failpoint {
             "settle_reject_once" => Failpoint::SettleRejectOnce,
             "migrate_before_commit" => Failpoint::MigrateBeforeCommit,
             "migrate_after_commit" => Failpoint::MigrateAfterCommit,
+            "migrate_v3_before_commit" => Failpoint::MigrateV3BeforeCommit,
+            "migrate_v3_after_commit" => Failpoint::MigrateV3AfterCommit,
             _ => return None,
         })
     }
@@ -93,6 +101,8 @@ impl Failpoint {
             Failpoint::SettleRejectOnce => "settle_reject_once",
             Failpoint::MigrateBeforeCommit => "migrate_before_commit",
             Failpoint::MigrateAfterCommit => "migrate_after_commit",
+            Failpoint::MigrateV3BeforeCommit => "migrate_v3_before_commit",
+            Failpoint::MigrateV3AfterCommit => "migrate_v3_after_commit",
         }
     }
 

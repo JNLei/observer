@@ -470,3 +470,251 @@ fn terminal_settle_then_later_deliver_reopens_and_appends() {
     );
     common::cleanup(&dir);
 }
+
+// ---------------------------------------------------------------------------
+// S4a: sparse pending after out-of-order settlement (v3 conservation, A1–A4).
+// ---------------------------------------------------------------------------
+
+/// Build a v3 file with `setup`, apply a raw SQL corruption/loss (simulating a
+/// delete or counter tamper with no counter update), and assert the next open
+/// refuses the file as `Corrupt`.
+fn reopen_expect_corrupt_after(dir_name: &str, sql: &str, setup: impl FnOnce(&SqliteLog)) {
+    let dir = common::temp_dir(dir_name);
+    let path = common::db_path(&dir, "s");
+    {
+        let log = common::open(&dir, "s");
+        setup(&log);
+    }
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(sql).unwrap();
+    }
+    let kind = SqliteLog::open(&path, &OpenOptions::default())
+        .unwrap_err()
+        .kind;
+    assert_eq!(
+        kind,
+        ErrorKind::Corrupt,
+        "{dir_name}: expected Corrupt, got {kind:?}"
+    );
+    common::cleanup(&dir);
+}
+
+/// A1: settling a tenant's middle sequences out of order leaves sparse pending
+/// rows that must reopen cleanly under v3 conservation (this was the r2 gap
+/// under the strict invariant).
+#[test]
+fn sparse_pending_after_out_of_order_settle_reopens() {
+    let dir = common::temp_dir("a1-sparse");
+    let path = common::db_path(&dir, "s");
+    {
+        let log = common::open(&dir, "s");
+        let appended: Vec<Appended> = (0..5u8).map(|i| append(&log, 1, 1, i + 1, 1)).collect();
+        for idx in [1usize, 3] {
+            assert_eq!(
+                log.settle(
+                    appended[idx].position,
+                    &appended[idx].batch_id,
+                    Settlement::accepted()
+                )
+                .unwrap(),
+                Settled::Deleted
+            );
+        }
+    }
+    let log = SqliteLog::open(&path, &OpenOptions::default()).expect("reopen sparse pending");
+    let open = log.read_open(1, 0, 100, usize::MAX).unwrap();
+    let seqs: Vec<i64> = open.iter().map(|b| b.tenant_seq).collect();
+    assert_eq!(seqs, vec![1, 3, 5], "retained sparse rows 1,3,5");
+    let payloads: Vec<Vec<u8>> = open.iter().map(|b| b.payload.clone()).collect();
+    assert_eq!(payloads, vec![vec![1; 16], vec![3; 16], vec![5; 16]]);
+    let stats = log.tenant_stats(1).unwrap();
+    assert_eq!(stats.retired, 2, "two accepted settles counted as retired");
+    assert_eq!(stats.bytes, 48, "retained bytes only");
+    assert_eq!(stats.tenant_seq, 5, "high water preserved");
+    // The next append continues above the high water.
+    let a = append(&log, 1, 1, 6, 1);
+    assert_eq!(a.tenant_seq, 6);
+    common::cleanup(&dir);
+}
+
+/// A2: a mix of quarantine, accepted-deleted, held-then-accepted and pending
+/// rows reopens cleanly; held and quarantined bytes are not reclaimed and the
+/// held accepted row keeps its revoked-after-dispatch flag (4).
+#[test]
+fn sparse_with_quarantine_hold_and_accepted_on_hold() {
+    let dir = common::temp_dir("a2-sparse");
+    let path = common::db_path(&dir, "s");
+    {
+        let log = common::open(&dir, "s");
+        // seq1 rejected (quarantine), seq2 accepted (deleted), seq3 held+accepted
+        // (credential 2 so the hold targets only it), seq4 pending, seq5 deleted.
+        let a1 = append(&log, 1, 1, 1, 1);
+        let a2 = append(&log, 1, 1, 2, 1);
+        let a3 = append(&log, 1, 2, 3, 1);
+        let _a4 = append(&log, 1, 1, 4, 1);
+        let a5 = append(&log, 1, 1, 5, 1);
+        assert_eq!(
+            log.settle(a1.position, &a1.batch_id, Settlement::rejected(400))
+                .unwrap(),
+            Settled::Recorded
+        );
+        assert_eq!(
+            log.settle(a2.position, &a2.batch_id, Settlement::accepted())
+                .unwrap(),
+            Settled::Deleted
+        );
+        assert_eq!(log.hold_authority(1, 2).unwrap(), 1, "hold only seq3");
+        assert_eq!(
+            log.settle(a3.position, &a3.batch_id, Settlement::accepted())
+                .unwrap(),
+            Settled::Recorded
+        );
+        assert_eq!(
+            log.settle(a5.position, &a5.batch_id, Settlement::accepted())
+                .unwrap(),
+            Settled::Deleted
+        );
+    }
+    let log = SqliteLog::open(&path, &OpenOptions::default()).expect("reopen sparse mix");
+    let got = log.read(0, usize::MAX).unwrap();
+    assert_eq!(got.len(), 3, "seq1, seq3, seq4 retained");
+    let stats = log.tenant_stats(1).unwrap();
+    assert_eq!(stats.bytes, 48, "held and quarantined bytes not reclaimed");
+    assert_eq!(stats.retired, 2, "seq2 and seq5 deleted");
+    assert_eq!(stats.tenant_seq, 5);
+    let held = got.iter().find(|b| b.tenant_seq == 3).unwrap();
+    assert_eq!(held.outcome, Some(Outcome::Accepted));
+    assert!(held.auth_hold, "held accepted row stays retained");
+    assert_ne!(held.flags & FLAG_REVOKED_AFTER_DISPATCH, 0, "flag 4 set");
+
+    // Append in between, then reopen again: still healthy.
+    let _a = append(&log, 1, 1, 6, 1);
+    drop(log);
+    let log2 = SqliteLog::open(&path, &OpenOptions::default()).expect("reopen again");
+    assert_eq!(log2.read(0, usize::MAX).unwrap().len(), 4);
+    common::cleanup(&dir);
+}
+
+/// A3: genuine loss (a row deleted and its bytes reclaimed, but with no
+/// `retired` counter update) is still refused. Reclaiming the bytes makes the
+/// byte reconciliation pass, so the conservation check is the only thing that
+/// can catch the loss — this is exactly the r9 shape, plus held/quarantined/
+/// legacy rows.
+#[test]
+fn genuine_loss_still_refused() {
+    // (a) a middle pending row.
+    reopen_expect_corrupt_after(
+        "a3-mid-pending",
+        "DELETE FROM batches WHERE tenant = 1 AND tenant_seq = 3; \
+         UPDATE tenant_usage SET bytes = bytes - 16 WHERE tenant = 1;",
+        |log| {
+            for i in 0..5u8 {
+                append(log, 1, 1, i + 1, 1);
+            }
+        },
+    );
+    // (b) the last pending row above a quarantine.
+    reopen_expect_corrupt_after(
+        "a3-last-above-quar",
+        "DELETE FROM batches WHERE tenant = 1 AND tenant_seq = 4; \
+         UPDATE tenant_usage SET bytes = bytes - 16 WHERE tenant = 1;",
+        |log| {
+            let a: Vec<Appended> = (0..4u8).map(|i| append(log, 1, 1, i + 1, 1)).collect();
+            log.settle(a[0].position, &a[0].batch_id, Settlement::rejected(400))
+                .unwrap();
+        },
+    );
+    // (c) a middle row above a quarantine.
+    reopen_expect_corrupt_after(
+        "a3-mid-above-quar",
+        "DELETE FROM batches WHERE tenant = 1 AND tenant_seq = 3; \
+         UPDATE tenant_usage SET bytes = bytes - 16 WHERE tenant = 1;",
+        |log| {
+            let a: Vec<Appended> = (0..4u8).map(|i| append(log, 1, 1, i + 1, 1)).collect();
+            log.settle(a[0].position, &a[0].batch_id, Settlement::rejected(400))
+                .unwrap();
+        },
+    );
+    // (d) a held row below the first pending row.
+    reopen_expect_corrupt_after(
+        "a3-held-below",
+        "DELETE FROM batches WHERE tenant = 1 AND tenant_seq = 1; \
+         UPDATE tenant_usage SET bytes = bytes - 16 WHERE tenant = 1;",
+        |log| {
+            for i in 0..5u8 {
+                append(log, 1, if i == 0 { 2 } else { 1 }, i + 1, 1);
+            }
+            log.hold_authority(1, 2).unwrap();
+        },
+    );
+    // (e) a quarantined row.
+    reopen_expect_corrupt_after(
+        "a3-quarantined",
+        "DELETE FROM batches WHERE tenant = 1 AND tenant_seq = 1; \
+         UPDATE tenant_usage SET bytes = bytes - 16 WHERE tenant = 1;",
+        |log| {
+            let a: Vec<Appended> = (0..5u8).map(|i| append(log, 1, 1, i + 1, 1)).collect();
+            log.settle(a[0].position, &a[0].batch_id, Settlement::rejected(400))
+                .unwrap();
+        },
+    );
+    // (f) a legacy_unresolved row (marked valid, then deleted).
+    reopen_expect_corrupt_after(
+        "a3-legacy",
+        "UPDATE batches SET outcome = 6, auth_hold = 1 WHERE tenant_seq = 1; \
+         DELETE FROM batches WHERE tenant = 1 AND tenant_seq = 1; \
+         UPDATE tenant_usage SET bytes = bytes - 16 WHERE tenant = 1;",
+        |log| {
+            for i in 0..5u8 {
+                append(log, 1, 1, i + 1, 1);
+            }
+        },
+    );
+}
+
+/// A4: counter tampering is refused (retired off by one in either direction, a
+/// zero sequence, and a no-rows tenant whose retired != seq).
+#[test]
+fn counter_tamper_refused() {
+    // retired + 1 breaks conservation.
+    reopen_expect_corrupt_after(
+        "a4-retired-plus",
+        "UPDATE tenant_usage SET retired = retired + 1;",
+        |log| {
+            for i in 0..5u8 {
+                append(log, 1, 1, i + 1, 1);
+            }
+        },
+    );
+    // retired - 1 (negative) breaks conservation.
+    reopen_expect_corrupt_after(
+        "a4-retired-minus",
+        "UPDATE tenant_usage SET retired = retired - 1;",
+        |log| {
+            for i in 0..5u8 {
+                append(log, 1, 1, i + 1, 1);
+            }
+        },
+    );
+    // tenant_seq = 0 is refused by the row scan.
+    reopen_expect_corrupt_after(
+        "a4-seq-zero",
+        "UPDATE batches SET tenant_seq = 0 WHERE tenant_seq = 1;",
+        |log| {
+            for i in 0..5u8 {
+                append(log, 1, 1, i + 1, 1);
+            }
+        },
+    );
+    // A no-rows tenant with retired != seq is refused.
+    reopen_expect_corrupt_after(
+        "a4-norows-retired",
+        "UPDATE tenant_usage SET retired = 0 WHERE tenant = 1;",
+        |log| {
+            let a = append(log, 1, 1, 1, 1);
+            log.settle(a.position, &a.batch_id, Settlement::accepted())
+                .unwrap();
+        },
+    );
+}
