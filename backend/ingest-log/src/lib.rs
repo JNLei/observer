@@ -560,6 +560,14 @@ pub trait IngestLog: Send + Sync {
     /// Per-tenant stats (gap-free sequence and committed bytes).
     fn tenant_stats(&self, tenant: TenantId) -> Result<TenantStats>;
 
+    /// Durable per-tenant status snapshot for one signal (C15). Computed from
+    /// a single read-only connection inside one read transaction, so every
+    /// field comes from one consistent WAL snapshot; in-memory progress is
+    /// never reported, and a global position never appears. `now_ns` is the
+    /// caller's wall-clock (nanoseconds since the Unix epoch) used only to
+    /// derive ages.
+    fn tenant_status(&self, tenant: TenantId, now_ns: i64) -> Result<TenantStatus>;
+
     /// The durability class this implementation provides.
     fn durability_class(&self) -> DurabilityClass;
 }
@@ -597,6 +605,71 @@ pub struct TenantStats {
     /// delete. With `tenant_seq` it makes every assigned sequence accountable
     /// as either retained or retired.
     pub retired: u64,
+}
+
+/// Durable per-tenant status snapshot for one signal (C15).
+///
+/// All counts cover **retained** rows only: a retired (deleted) row is gone and
+/// is never overcounted. The held breakdown deliberately never reports
+/// "unsent": without S6 attempt evidence a held row is either `possibly_in_sink`
+/// (flagged) or `attempt_unknown` (no evidence), and a known outcome is
+/// reported separately as `held_known_outcome`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TenantStatus {
+    /// Highest `tenant_seq` ever assigned (`tenant_usage.seq`).
+    pub committed: TenantSeq,
+    /// Lowest unsettled, un-held `tenant_seq` minus one, or `committed` when no
+    /// such row exists. Monotonic while an outcome is never cleared and a hold
+    /// is never released (I4): it can only advance.
+    pub indexed: TenantSeq,
+    /// True only when nothing at or below `indexed` is quarantined or held and
+    /// the signal is not faulted (C15 completeness). `false` means the
+    /// queryable range is `PARTIAL` for the reasons in the counts below.
+    pub complete: bool,
+    /// Retained quarantined rows (a recorded non-`accepted` outcome).
+    pub quarantined: u64,
+    /// Retained `partial` rows.
+    pub partial: u64,
+    /// Retained `rejected` rows.
+    pub rejected: u64,
+    /// Retained `corrupt` rows.
+    pub corrupt: u64,
+    /// Retained `retry_exhausted` rows.
+    pub retry_exhausted: u64,
+    /// Retained `legacy_unresolved` rows.
+    pub legacy: u64,
+    /// Retained authority-held rows (`auth_hold = 1`).
+    pub held: u64,
+    /// Payload bytes of retained authority-held rows.
+    pub held_bytes: u64,
+    /// Oldest held row's age in whole seconds, or `None` when nothing is held.
+    pub oldest_held_age_s: Option<u64>,
+    /// True when at least one held row's hold time is unknown (a legacy row
+    /// migrated with a NULL `auth_hold_ns`): its age is then an ingest-age
+    /// upper bound, never an exact hold age.
+    pub held_since_unknown: bool,
+    /// Held rows with a recorded, real sink disposition (accepted, partial,
+    /// rejected, corrupt or retry-exhausted) retained only by the hold, e.g.
+    /// revoke-while-in-flight then 2xx/4xx. Excludes `legacy_unresolved`, which
+    /// is an unknown cause, not a known disposition.
+    pub held_known_outcome: u64,
+    /// Held rows flagged `possibly_in_sink` (may already be in the sink).
+    pub held_possibly_in_sink: u64,
+    /// Held rows with no known disposition and no `possibly_in_sink` flag
+    /// (unsettled, or `legacy_unresolved` without a flag): no disposition
+    /// evidence at all. Never reported as "unsent".
+    pub held_attempt_unknown: u64,
+    /// Retained rows flagged `possibly_in_sink` (any hold state).
+    pub possibly_in_sink: u64,
+    /// Retained rows flagged `ambiguous_attempt` (crash/replay duplicates).
+    pub ambiguous: u64,
+    /// Payload bytes of open (unsettled, un-held) rows.
+    pub backlog_bytes: u64,
+    /// Oldest open row's ingest age in whole seconds, or `None` when no open
+    /// rows remain.
+    pub oldest_unindexed_age_s: Option<u64>,
+    /// Whether the partition is currently faulted (commit ambiguous).
+    pub faulted: bool,
 }
 
 /// Deterministic test payload generator, shared by tests and the crash-child

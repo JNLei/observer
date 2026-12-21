@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use observer_ingest_log::{
     test_payload, Appended, Batch, BatchState, DurabilityClass, Error, ErrorKind, IngestLog,
     Outcome, Position, Result, Settled, Settlement, Stats, StoredBatch, TenantId, TenantSeq,
-    TenantStats, FLAG_AMBIGUOUS_ATTEMPT, FLAG_INVALID_PARTIAL, FLAG_POSSIBLY_IN_SINK,
+    TenantStats, TenantStatus, FLAG_AMBIGUOUS_ATTEMPT, FLAG_INVALID_PARTIAL, FLAG_POSSIBLY_IN_SINK,
 };
 
 // ---------------------------------------------------------------------------
@@ -273,6 +273,81 @@ impl IngestLog for MemLog {
             // (no test asserts it on the memory double).
             retired: 0,
         })
+    }
+
+    fn tenant_status(&self, tenant: TenantId, now_ns: i64) -> Result<TenantStatus> {
+        let s = self.inner.lock().unwrap();
+        let committed = s.tenant_seq.get(&tenant).copied().unwrap_or(0);
+        let rows: Vec<&StoredBatch> = s.batches.iter().filter(|b| b.tenant == tenant).collect();
+        let min_open = rows
+            .iter()
+            .filter(|b| b.outcome.is_none() && !b.auth_hold)
+            .map(|b| b.tenant_seq)
+            .min();
+        let indexed = min_open.map_or(committed, |m| m - 1);
+        let age_s = |ns: i64| (now_ns.saturating_sub(ns).max(0) / 1_000_000_000) as u64;
+
+        let mut st = TenantStatus {
+            committed,
+            indexed,
+            faulted: s.faulted,
+            ..Default::default()
+        };
+        let mut oldest_held_ns: Option<i64> = None;
+        let mut oldest_unindexed_ns: Option<i64> = None;
+        for b in &rows {
+            match b.outcome {
+                Some(Outcome::Partial) => st.partial += 1,
+                Some(Outcome::Rejected) => st.rejected += 1,
+                Some(Outcome::Corrupt) => st.corrupt += 1,
+                Some(Outcome::RetryExhausted) => st.retry_exhausted += 1,
+                Some(Outcome::LegacyUnresolved) => st.legacy += 1,
+                Some(Outcome::Accepted) | None => {}
+            }
+            if b.outcome.is_some() && b.outcome != Some(Outcome::Accepted) {
+                st.quarantined += 1;
+                if b.tenant_seq <= indexed {
+                    st.complete = false;
+                }
+            }
+            if b.auth_hold {
+                st.held += 1;
+                st.held_bytes += b.payload.len() as u64;
+                oldest_held_ns =
+                    Some(oldest_held_ns.map_or(b.ingested_ns, |m| m.min(b.ingested_ns)));
+                if b.outcome.is_some() && b.outcome != Some(Outcome::LegacyUnresolved) {
+                    st.held_known_outcome += 1;
+                }
+                if b.flags & FLAG_POSSIBLY_IN_SINK != 0 {
+                    st.held_possibly_in_sink += 1;
+                }
+                if (b.outcome.is_none() || b.outcome == Some(Outcome::LegacyUnresolved))
+                    && b.flags & FLAG_POSSIBLY_IN_SINK == 0
+                {
+                    st.held_attempt_unknown += 1;
+                }
+                if b.tenant_seq <= indexed {
+                    st.complete = false;
+                }
+            }
+            if b.flags & FLAG_POSSIBLY_IN_SINK != 0 {
+                st.possibly_in_sink += 1;
+            }
+            if b.flags & FLAG_AMBIGUOUS_ATTEMPT != 0 {
+                st.ambiguous += 1;
+            }
+            if b.outcome.is_none() && !b.auth_hold {
+                st.backlog_bytes += b.payload.len() as u64;
+                oldest_unindexed_ns =
+                    Some(oldest_unindexed_ns.map_or(b.ingested_ns, |m| m.min(b.ingested_ns)));
+            }
+        }
+        st.oldest_held_age_s = oldest_held_ns.map(age_s);
+        st.oldest_unindexed_age_s = oldest_unindexed_ns.map(age_s);
+        // The double does not model hold timestamps: treat holds as of known
+        // time (contract tests do not assert this field).
+        st.held_since_unknown = false;
+        Ok(st)
     }
 
     fn durability_class(&self) -> DurabilityClass {

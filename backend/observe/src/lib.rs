@@ -39,6 +39,7 @@ pub mod consumer;
 pub mod ingest;
 pub mod otlp;
 pub mod otlp_json;
+pub mod status;
 pub mod stored;
 
 use std::fmt;
@@ -124,6 +125,24 @@ pub fn now_ns() -> i64 {
         .unwrap_or(0)
 }
 
+/// Per-signal sink visibility contract reported by `GET /v1/status`.
+///
+/// `queryable` is only ever claimed when a **configured synthetic consumer**
+/// carries an **explicit** synchronous-visibility declaration. A missing
+/// consumer, an unknown adapter, or a mere URL is [`VisibilityContract::Unknown`]:
+/// the endpoint then reports `queryable: null` and `queryable_basis: "unknown"`
+/// and asserts nothing about when (or whether) a settled row becomes visible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VisibilityContract {
+    /// No consumer, an unknown adapter, or a bare URL: nothing is asserted
+    /// about sink visibility.
+    #[default]
+    Unknown,
+    /// The configured synthetic sink declares synchronous visibility: it
+    /// commits before replying 200, so a settled row is visible once indexed.
+    AdapterDeclaredSyncVisible,
+}
+
 /// Intake configuration: decode limits, redaction, quotas and admission
 /// budgets. Defaults are the plan §4 starting proposals (local-only).
 #[derive(Debug, Clone)]
@@ -145,6 +164,18 @@ pub struct Config {
     /// stalled writer can make pending, so repeated revoke retries cannot pin
     /// the shared blocking pool.
     pub revoke_concurrency: usize,
+    /// Maximum concurrent `GET /v1/status` snapshots. Each snapshot uses one
+    /// independent read-only connection (never the writer) and is refused with
+    /// 503 when the bound is saturated, so a status flood can never exhaust the
+    /// blocking pool or stall ingestion.
+    pub status_concurrency: usize,
+    /// Per-signal sink visibility declaration for `GET /v1/status`. `Unknown`
+    /// (the default) means no consumer, an unknown adapter, or a bare URL:
+    /// `queryable` is `null` and `queryable_basis` is `"unknown"`. Only an
+    /// explicit `AdapterDeclaredSyncVisible` declaration claims `queryable ==
+    /// indexed`.
+    pub logs_sink_visibility: VisibilityContract,
+    pub spans_sink_visibility: VisibilityContract,
     /// Tokio async worker threads for the service runtime.
     pub worker_threads: usize,
     /// Global admission: concurrent requests and in-flight bytes.
@@ -203,6 +234,9 @@ impl Default for Config {
             max_decoders: 4,
             commit_concurrency: 8,
             revoke_concurrency: 1,
+            status_concurrency: 4,
+            logs_sink_visibility: VisibilityContract::Unknown,
+            spans_sink_visibility: VisibilityContract::Unknown,
             worker_threads: 4,
             admission_global_requests: 64,
             admission_global_bytes: 128 * 1024 * 1024,

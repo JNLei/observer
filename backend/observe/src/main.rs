@@ -11,7 +11,7 @@ use std::{
 
 use observer_observe::{
     authority::Authority, build_runtime, capture::RedactionConfig, consumer, ingest, Config, Error,
-    Result,
+    Result, VisibilityContract,
 };
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -68,13 +68,21 @@ fn run() -> Result<()> {
             blocked_substrings: Vec::new(),
         };
     }
+    // Opt-in I3b sink consumers: one per signal, bounded, independent, with
+    // graceful shutdown. Absent -> intake-only (I3a behaviour preserved). A
+    // visibility declaration is only honoured for a *configured* consumer and
+    // is never implied by a bare URL (B1).
+    let sink_logs = env::var("OBSERVE_SINK_LOGS").ok();
+    let sink_spans = env::var("OBSERVE_SINK_SPANS").ok();
+    if sink_logs.is_some() {
+        cfg.logs_sink_visibility = sink_visibility("OBSERVE_SINK_LOGS_VISIBILITY")?;
+    }
+    if sink_spans.is_some() {
+        cfg.spans_sink_visibility = sink_visibility("OBSERVE_SINK_SPANS_VISIBILITY")?;
+    }
     let app = Arc::new(ingest::App::open(&dir, cfg.clone())?);
     let runtime = build_runtime(&cfg)?;
 
-    // Opt-in I3b sink consumers: one per signal, bounded, independent, with
-    // graceful shutdown. Absent -> intake-only (I3a behaviour preserved).
-    let sink_logs = env::var("OBSERVE_SINK_LOGS").ok();
-    let sink_spans = env::var("OBSERVE_SINK_SPANS").ok();
     let consumer_cfg = consumer::ConsumerConfig {
         stamp_identity: env::var_os("OBSERVE_STAMP_IDENTITY").is_some(),
         ..consumer::ConsumerConfig::default()
@@ -130,6 +138,18 @@ fn run() -> Result<()> {
         }
         Ok(())
     })
+}
+
+/// Parse an explicit synchronous-visibility declaration. The only recognized
+/// value is `sync` (`AdapterDeclaredSyncVisible`); any other non-empty value is
+/// refused at startup (fail closed). Absent -> `Unknown`: a bare URL never
+/// implies visibility.
+fn sink_visibility(var: &str) -> Result<VisibilityContract> {
+    match env::var(var) {
+        Ok(v) if v == "sync" => Ok(VisibilityContract::AdapterDeclaredSyncVisible),
+        Ok(_) => Err(Error::Invalid),
+        Err(_) => Ok(VisibilityContract::Unknown),
+    }
 }
 
 /// A sink URL must be a loopback HTTP destination; anything else is refused at

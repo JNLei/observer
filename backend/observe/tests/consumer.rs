@@ -6,14 +6,14 @@ mod common;
 
 use common::*;
 use observer_ingest_log::{
-    Batch, BatchState, IngestLog, Outcome, StoredBatch, FLAG_AMBIGUOUS_ATTEMPT,
+    Batch, BatchState, IngestLog, Outcome, Settlement, StoredBatch, FLAG_AMBIGUOUS_ATTEMPT,
     FLAG_INVALID_PARTIAL, FLAG_POSSIBLY_IN_SINK, FLAG_REVOKED_AFTER_DISPATCH,
 };
 use observer_observe::{
     authority::{Action, Capture, CredentialConfig, Key, TenantConfig},
     consumer::{self, ConsumerConfig, ConsumerStats, Signal},
     ingest::App,
-    Config,
+    Config, VisibilityContract,
 };
 use opentelemetry_proto::tonic::collector::logs::v1::{
     ExportLogsPartialSuccess, ExportLogsServiceRequest, ExportLogsServiceResponse,
@@ -23,7 +23,7 @@ use opentelemetry_proto::tonic::collector::trace::v1::{
 };
 use prost::Message;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -4037,6 +4037,38 @@ async fn f1_stale_held_witness_replaced_by_new_episode() {
         .unwrap();
     wait_delivered(&sink, 3, 10).await;
 
+    // seq 3's sink delivery can precede its local settle (the 200 lands in the
+    // sink ahead of the SQLite delete), and the tenant prune only happens on
+    // the scheduler's next `sync_tenants` pass — the durable-log `settled()`
+    // check cannot see that pass. Wait for seq 3's durable settle, then drive a
+    // distinct second-tenant sentinel: its batch can only be dispatched through
+    // a fresh `sync_tenants` discovery that, in the same pass, prunes the
+    // now-empty first tenant. The sentinel's delivery is therefore proof the
+    // prune ran, so the stale `live_floor` cannot survive into episode 2 (where
+    // it would put seq 4 and seq 5 in one lane and let the witness block seq 5).
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !settled(app.logs().as_ref()) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        settled(app.logs().as_ref()),
+        "episode 1 durably settled before the sentinel"
+    );
+    let (sentinel_token, _) = provision_second_tenant(&app, &p.owner_token, "sentinel").await;
+    ingest_one(port, &sentinel_token, 9000);
+    wait_delivered(&sink, 9000, 10).await;
+    // Drain the sentinel tenant too: its durable settle lets the seq-4
+    // discovery prune it in the same pass that re-floors the first tenant, so
+    // seq 4's failure is still classified single-lane (one tenant eligible).
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !settled(app.logs().as_ref()) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        settled(app.logs().as_ref()),
+        "sentinel durably settled before episode 2"
+    );
+
     // Episode 2: a new single-lane witness (seq 4), outage rows 5..10.
     sink.set_batch_mode(4, SinkMode::Serve503NoRetry).await;
     sink.hold_reply(5).await;
@@ -5159,6 +5191,56 @@ mod failpoint_tests {
         assert_eq!(batches[0].outcome, None);
     }
 
+    /// G2: a faulted partition reports `faulted: true` and `complete: false` in
+    /// a single status snapshot — completeness accounts for the fault, not just
+    /// quarantines and holds (C15).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn faulted_partition_status_is_incomplete() {
+        let dir = TempDir::new();
+        let p = provision(&dir.0, Capture::Full);
+        let fp = Some(FailpointConfig::at(Failpoint::ProgressCommitError, 1));
+        let (port, app) = spawn_with_failpoint(&dir.0, fp, None).await;
+        let sink = spawn_sink().await;
+        *sink.mode.lock().await = SinkMode::DropReply;
+        ingest_logs(port, &p.token, 1);
+
+        let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
+        let (_tx, rx) = watch::channel(false);
+        let handle = tokio::spawn(consumer::run(
+            Signal::Logs,
+            app.logs().clone(),
+            app.authority().clone(),
+            url,
+            fast_cfg(),
+            rx,
+        ));
+        let stats = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("consumer parks on the mark fault")
+            .unwrap();
+        assert_eq!(stats.faulted, 1, "{stats:?}");
+        assert!(app.logs().stats().faulted);
+
+        // Single snapshot while faulted (headless: no visibility declared).
+        let v = json_value(&request(
+            port,
+            "GET",
+            "/v1/status",
+            b"",
+            &[("authorization", bearer(&p.token))],
+        ));
+        let logs = &v["signals"]["logs"];
+        assert_eq!(logs["committed"].as_i64(), Some(1));
+        assert!(logs["faulted"].as_bool().unwrap(), "faulted in status");
+        assert_eq!(
+            logs["completeness"].as_str(),
+            Some("partial"),
+            "a fault forces incomplete (C15)"
+        );
+        assert_eq!(logs["queryable"], serde_json::Value::Null);
+        assert_eq!(logs["queryable_basis"].as_str(), Some("unknown"));
+    }
+
     /// Disposable negative control for the B2 child-leak fix: with no committed
     /// batch the crash child never dispatches, so the `MarkAfterCommit` marker
     /// is never created. The bounded wait then kills and reaps the owned child
@@ -5484,4 +5566,760 @@ mod failpoint_tests {
             .count();
         assert_eq!(duplicated, 4, "duplicates limited to the in-flight batches");
     }
+}
+
+// ---------------------------------------------------------------------------
+// S5: outside sampler (TEST-060) — poll `GET /v1/status` every 50 ms as each
+// tenant while the consumer drains, then reconcile against recoverable durable
+// state, the synthetic sink's evidence, and recorded dispositions.
+// ---------------------------------------------------------------------------
+
+/// One status sample plus the independent sink evidence that existed when the
+/// response was taken (R1): a snapshot of the sink's delivered body seqs and
+/// the tenant's acknowledged log-ingest count bracketing the request. Nothing
+/// here borrows later evidence, so an overclaim ahead of the sink is caught.
+struct StatusSample {
+    json: serde_json::Value,
+    /// Sink body seqs that had been answered 200 as of this sample.
+    delivered: HashSet<u64>,
+    /// Logs acknowledged (ingest returned 200) before the request / after the
+    /// response, for this tenant.
+    acked_before: u64,
+    acked_after: u64,
+    /// The spans gap-close flag observed just after this response: false means
+    /// the direct settle of spans 1 and 2 had not started, so `indexed` must
+    /// still be the gap value (0); true means the settle started, so `indexed`
+    /// is 0 or the final 4. Snapshotting it after the response (like `acked`)
+    /// makes the before/after boundary race-free.
+    spans_settled: bool,
+}
+
+/// Poll `GET /v1/status` every 50 ms as one tenant until `stop` flips true,
+/// snapshotting the sink's delivered evidence, the tenant's acknowledged count
+/// and the spans settle flag around each response. The blocking raw-HTTP
+/// `request` runs on the blocking pool (`spawn_blocking`) so a sampling poll can
+/// never pin a worker thread and starve the intake server, sink or consumer
+/// sharing the runtime.
+async fn sample_status(
+    port: u16,
+    token: String,
+    stop: watch::Receiver<bool>,
+    sink: Arc<RoutingSink>,
+    acked: Arc<AtomicU64>,
+    spans_settled: Arc<AtomicBool>,
+) -> Vec<StatusSample> {
+    let mut out = Vec::new();
+    loop {
+        if *stop.borrow() {
+            break;
+        }
+        let acked_before = acked.load(Ordering::SeqCst);
+        let token = token.clone();
+        let r = tokio::task::spawn_blocking(move || {
+            request(
+                port,
+                "GET",
+                "/v1/status",
+                b"",
+                &[("authorization", bearer(&token))],
+            )
+        })
+        .await
+        .expect("sampler request panicked");
+        assert_eq!(r.status, 200, "sampler status request");
+        let delivered: HashSet<u64> = sink.delivered_seqs().await.into_iter().collect();
+        let acked_after = acked.load(Ordering::SeqCst);
+        let spans_settled = spans_settled.load(Ordering::SeqCst);
+        out.push(StatusSample {
+            json: json_value(&r),
+            delivered,
+            acked_before,
+            acked_after,
+            spans_settled,
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    out
+}
+
+/// Ingest one synthetic batch with bounded backpressure retry (B3). A 503 is a
+/// legitimate backpressure reply (admission/status bound): it is retried a
+/// bounded number of times and never silently masked. The blocking POST runs on
+/// the blocking pool, never the async test task.
+async fn ingest_retry(
+    port: u16,
+    token: String,
+    seq: u64,
+    post: fn(u16, &str, Vec<u8>) -> Response,
+    body: Vec<u8>,
+) {
+    for attempt in 0..10u64 {
+        let token = token.clone();
+        let body = body.clone();
+        let r = tokio::task::spawn_blocking(move || post(port, &token, body))
+            .await
+            .expect("ingest POST panicked");
+        if r.status == 200 {
+            return;
+        }
+        assert_eq!(
+            r.status, 503,
+            "ingest {seq}: unexpected status {}",
+            r.status
+        );
+        tokio::time::sleep(Duration::from_millis(10 * (attempt + 1))).await;
+    }
+    panic!("ingest {seq}: 503 persisted after 10 attempts");
+}
+
+async fn ingest_log_retry(port: u16, token: String, seq: u64) {
+    ingest_retry(
+        port,
+        token,
+        seq,
+        post_logs,
+        logs_request(vec![make_log(seq)], vec![]),
+    )
+    .await;
+}
+
+async fn ingest_span_retry(port: u16, token: String, seq: u64) {
+    ingest_retry(
+        port,
+        token,
+        seq,
+        post_spans,
+        traces_request(vec![make_span(seq)], vec![]),
+    )
+    .await;
+}
+
+/// Verify one status sample against the independent evidence that existed when
+/// it was taken (R1): the sample's own delivered snapshot plus static held
+/// rows, and the tenant's acknowledged ingest count. `evidence` is `None` for
+/// an undeclared signal with no sink (positions/visibility only).
+fn verify_sample(
+    sample: &StatusSample,
+    tenant: u64,
+    signal: &str,
+    visibility: VisibilityContract,
+    evidence: Option<&HashSet<u64>>,
+    seq_of_tenant_seq: &dyn Fn(u64) -> u64,
+    max_committed: i64,
+) -> Result<(), String> {
+    if sample.json["tenant"].as_u64() != Some(tenant) {
+        return Err(format!("tenant mismatch: {:?}", sample.json["tenant"]));
+    }
+    let g = &sample.json["signals"][signal];
+    let committed = g["committed"].as_i64().ok_or("missing committed")?;
+    let indexed = g["indexed"].as_i64().ok_or("missing indexed")?;
+    if indexed < 0 || committed < 0 {
+        return Err("negative position".into());
+    }
+    if indexed > committed {
+        return Err(format!("indexed {indexed} > committed {committed}"));
+    }
+    if committed > max_committed {
+        return Err(format!("committed {committed} overclaims {max_committed}"));
+    }
+    // Sequential ingestion commits at most one batch that is acknowledged but
+    // not yet counted, so committed is bounded by the bracketing acks (R1).
+    if signal == "logs" {
+        if (sample.acked_before as i64) > committed {
+            return Err(format!(
+                "committed {committed} below acked-before {}",
+                sample.acked_before
+            ));
+        }
+        if committed > (sample.acked_after as i64) + 1 {
+            return Err(format!(
+                "committed {committed} above acked-after {} + 1",
+                sample.acked_after
+            ));
+        }
+    }
+    match visibility {
+        VisibilityContract::AdapterDeclaredSyncVisible => {
+            if g["queryable"].as_i64() != Some(indexed) {
+                return Err("declared queryable != indexed".into());
+            }
+            if g["queryable_basis"].as_str() != Some("adapter_declared_sync_visible") {
+                return Err("wrong declared basis".into());
+            }
+        }
+        VisibilityContract::Unknown => {
+            if !g["queryable"].is_null() {
+                return Err("undeclared queryable is not null".into());
+            }
+            if g["queryable_basis"].as_str() != Some("unknown") {
+                return Err("wrong unknown basis".into());
+            }
+        }
+    }
+    if let Some(ev) = evidence {
+        // Every sequence at or below `indexed` must be explained by this
+        // sample's own evidence. A wrong max-settled index (or the declared
+        // `indexed = committed` overclaim) would cite a gap sequence the sink
+        // has not answered yet.
+        for t in 1..=indexed {
+            let body = seq_of_tenant_seq(t as u64);
+            if !ev.contains(&body) {
+                return Err(format!("indexed {t} (body {body}) unjustified"));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn status_outside_sampler_reconciles() {
+    let dir = TempDir::new();
+    let p = provision(&dir.0, Capture::Full);
+    // Logs: a configured synthetic consumer with an explicit sync-visibility
+    // declaration. Spans: no consumer -> undeclared (the mixed per-signal case).
+    let cfg = Config {
+        logs_sink_visibility: VisibilityContract::AdapterDeclaredSyncVisible,
+        ..Config::default()
+    };
+    let (port, app) = spawn(&dir.0, cfg).await;
+    let owner = Key::from_token(&p.owner_token).unwrap();
+    app.authority()
+        .create_tenant(
+            &owner,
+            TenantConfig {
+                tenant: "beta".into(),
+                capture: Capture::Full,
+            },
+        )
+        .unwrap();
+    let b1 = app
+        .authority()
+        .issue(
+            &owner,
+            "beta",
+            CredentialConfig {
+                service: "svc".into(),
+                permissions: vec![Action::IngestLogs, Action::IngestSpans],
+            },
+        )
+        .unwrap();
+    let (alpha_id, _) = app
+        .authority()
+        .resolve(&p.tenant, &p.credential_id)
+        .unwrap();
+    let (beta_id, _) = app.authority().resolve("beta", &b1.id).unwrap();
+
+    // --- Pre-sampler setup (deterministic, before the consumer and samplers).
+    // Beta rows 101..103 (tenant_seq 1..3) are ingested now; 104,105 are
+    // ingested *during* sampling. The sink holds the reply for 104, so after
+    // 101..103 settle the consumer parks on 104 while committed is already 5:
+    // a committed-but-unindexed prefix (indexed 3) produced by real consumer
+    // behaviour, not a direct settle.
+    for seq in [101u64, 102, 103] {
+        ingest_log_retry(port, b1.token.clone(), seq).await;
+    }
+
+    // Alpha spans 1..4 with no consumer; settle 3,4 first (sparse out-of-order)
+    // so indexed stays 0 while committed is 4.
+    for seq in 1..=4u64 {
+        ingest_span_retry(port, p.token.clone(), seq).await;
+    }
+    let span_batches = app.spans().read(0, usize::MAX).unwrap();
+    assert_eq!(span_batches.len(), 4);
+    for b in span_batches.iter().filter(|b| b.tenant_seq >= 3) {
+        app.spans()
+            .settle(b.position, &b.batch_id, Settlement::accepted())
+            .unwrap();
+    }
+    // Sparse out-of-order settlement is verified directly (deterministic, no
+    // concurrent writer yet): 3 and 4 are settled but 1 and 2 remain open, so
+    // committed is 4 while indexed stays at the gap, 0.
+    let spans_mid = app
+        .spans()
+        .tenant_status(alpha_id, 1_600_000_000_000_000_000i64)
+        .unwrap();
+    assert_eq!(spans_mid.committed, 4, "four spans committed");
+    assert_eq!(spans_mid.indexed, 0, "spans 1,2 open hold indexed at 0");
+
+    let sink = Arc::new(spawn_routing_sink().await);
+    // Alpha log seq 1 -> partial (retained quarantine); the rest accepted. The
+    // sink holds 104's reply until released, the deterministic hold window.
+    sink.set_batch_mode(1, SinkMode::Partial(1)).await;
+    sink.hold_reply(104).await;
+
+    // A long request timeout so the held 104 never times out into an ambiguous
+    // mark before the coordinated release (deterministic, race-free).
+    let mut ccfg = s4c_cfg(4);
+    ccfg.request_timeout = Duration::from_secs(5);
+    let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
+    let (tx, rx) = watch::channel(false);
+    let handle = tokio::spawn(consumer::run(
+        Signal::Logs,
+        app.logs().clone(),
+        app.authority().clone(),
+        url,
+        ccfg,
+        rx,
+    ));
+
+    // Per-tenant logs ack counters, advanced after each acknowledged ingest.
+    let alpha_acked = Arc::new(AtomicU64::new(0));
+    let beta_acked = Arc::new(AtomicU64::new(3)); // 101,102,103 pre-acked
+                                                  // Set just before the direct settle of spans 1 and 2 (the gap close), so
+                                                  // each sample can observe which settle phase it is in.
+    let spans_settled = Arc::new(AtomicBool::new(false));
+
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let alpha_sampler = tokio::spawn(sample_status(
+        port,
+        p.token.clone(),
+        stop_rx.clone(),
+        sink.clone(),
+        alpha_acked.clone(),
+        spans_settled.clone(),
+    ));
+    let beta_sampler = tokio::spawn(sample_status(
+        port,
+        b1.token.clone(),
+        stop_rx.clone(),
+        sink.clone(),
+        beta_acked.clone(),
+        spans_settled.clone(),
+    ));
+
+    // Phase 1: one alpha log, wait for its delivery, then a settling pause so
+    // the 50 ms samplers observe the intermediate committed=1 (deterministic
+    // observable progress, coordinated to avoid races).
+    ingest_log_retry(port, p.token.clone(), 1).await;
+    alpha_acked.fetch_add(1, Ordering::SeqCst);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !sink.delivered_seqs().await.contains(&1) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        sink.delivered_seqs().await.contains(&1),
+        "alpha seq 1 not delivered"
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // Phase 2: the remaining alpha logs and beta rows 104,105.
+    for seq in 2..=4u64 {
+        ingest_log_retry(port, p.token.clone(), seq).await;
+        alpha_acked.fetch_add(1, Ordering::SeqCst);
+    }
+    for seq in [104u64, 105] {
+        ingest_log_retry(port, b1.token.clone(), seq).await;
+        beta_acked.fetch_add(1, Ordering::SeqCst);
+    }
+
+    // Deterministic hold window: wait until 101..103 are delivered and 104 has
+    // been attempted (its reply is held), so indexed is exactly 3 while
+    // committed is 5. The 150 ms pause lets the sampler record this state.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let del = sink.delivered_seqs().await;
+        let att = sink.attempted_seqs().await;
+        if del.contains(&101) && del.contains(&102) && del.contains(&103) && att.contains(&104) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "hold window never opened"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // Verify the held state directly through the log (deterministic): the held
+    // 104 leaves a gap, so committed is 5 while indexed is 3 and the backlog is
+    // non-zero.
+    let held_st = app
+        .logs()
+        .tenant_status(beta_id, 1_600_000_000_000_000_000i64)
+        .unwrap();
+    assert_eq!(held_st.committed, 5, "all five beta rows are committed");
+    assert_eq!(held_st.indexed, 3, "held 104 gaps indexed at 3");
+    assert!(held_st.backlog_bytes > 0, "104/105 remain unsettled");
+
+    // Long enough that the ~50 ms sampler records the held state several times.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    // Release 104 and drain to a settled state.
+    sink.release(104).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !settled(app.logs().as_ref()) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(settled(app.logs().as_ref()), "drain did not settle in time");
+
+    // Close the spans gap while samplers still run: flip the settle flag first,
+    // then settle 1 and 2, so the sampler observes indexed jump 0 -> 4.
+    spans_settled.store(true, Ordering::SeqCst);
+    for b in span_batches.iter().filter(|b| b.tenant_seq <= 2) {
+        app.spans()
+            .settle(b.position, &b.batch_id, Settlement::accepted())
+            .unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let _ = tx.send(true);
+    let _ = stop_tx.send(true);
+    let _ = handle.await.unwrap();
+    let alpha = alpha_sampler.await.unwrap();
+    let beta = beta_sampler.await.unwrap();
+    assert!(!alpha.is_empty() && !beta.is_empty(), "no samples");
+
+    let identity = |t: u64| t;
+    let beta_map = |t: u64| 100 + t; // 1..=5 -> 101..=105
+
+    // Verify every sample against its OWN sink-evidence snapshot (R1), the ack
+    // bound, tenant isolation and per-signal visibility. Spans have no sink, so
+    // their positions are checked here (committed/visibility) and their settle
+    // phase is checked against the `spans_settled` flag below.
+    for s in &alpha {
+        verify_sample(
+            s,
+            alpha_id,
+            "logs",
+            VisibilityContract::AdapterDeclaredSyncVisible,
+            Some(&s.delivered),
+            &identity,
+            4,
+        )
+        .unwrap();
+        verify_sample(
+            s,
+            alpha_id,
+            "spans",
+            VisibilityContract::Unknown,
+            None,
+            &identity,
+            4,
+        )
+        .unwrap();
+    }
+    for s in &beta {
+        verify_sample(
+            s,
+            beta_id,
+            "logs",
+            VisibilityContract::AdapterDeclaredSyncVisible,
+            Some(&s.delivered),
+            &beta_map,
+            5,
+        )
+        .unwrap();
+        verify_sample(
+            s,
+            beta_id,
+            "spans",
+            VisibilityContract::Unknown,
+            None,
+            &identity,
+            0,
+        )
+        .unwrap();
+    }
+
+    // Spans settle-phase evidence (R1): before the gap-close flag is set, spans
+    // 1 and 2 are still open, so indexed must be the gap value 0 (3 and 4 were
+    // settled out of order before sampling). After the flag, spans 1 and 2 are
+    // settled in two separate calls, so a sampler may observe the intermediate
+    // indexed 1 (1, 3 and 4 settled, 2 open) before the final 4. Thus 0, 1 and
+    // 4 are all valid, converging to 4 at the final snapshot below. This is the
+    // test's own record of the direct settles, since spans have no sink to
+    // justify them.
+    for s in &alpha {
+        let spans_idx = s.json["signals"]["spans"]["indexed"].as_i64().unwrap();
+        if s.spans_settled {
+            assert!(
+                spans_idx == 0 || spans_idx == 1 || spans_idx == 4,
+                "spans indexed {spans_idx} after gap close"
+            );
+        } else {
+            assert_eq!(spans_idx, 0, "spans indexed {spans_idx} before gap close");
+        }
+    }
+
+    // Observable committed progress per tenant: each is observed at a
+    // non-final committed and at its final committed (samplers started before
+    // ingestion finished).
+    let logs_committed =
+        |s: &StatusSample| s.json["signals"]["logs"]["committed"].as_i64().unwrap();
+    assert!(
+        alpha.iter().any(|s| logs_committed(s) < 4),
+        "alpha committed never observed below its final 4"
+    );
+    assert!(
+        alpha.iter().any(|s| logs_committed(s) == 4),
+        "alpha committed never reached its final 4"
+    );
+    assert!(
+        beta.iter().any(|s| logs_committed(s) < 5),
+        "beta committed never observed below its final 5"
+    );
+    assert!(
+        beta.iter().any(|s| logs_committed(s) == 5),
+        "beta committed never reached its final 5"
+    );
+
+    // Monotonic per-tenant positions on both signals: `committed` and `indexed`
+    // are each nondecreasing, and `indexed` never exceeds `committed`.
+    for (samples, name) in [(&alpha, "alpha"), (&beta, "beta")] {
+        let mut prev: HashMap<&str, (i64, i64)> = HashMap::new();
+        for s in samples.iter() {
+            for sig in ["logs", "spans"] {
+                let g = &s.json["signals"][sig];
+                let c = g["committed"].as_i64().unwrap();
+                let i = g["indexed"].as_i64().unwrap();
+                assert!(i <= c, "{name}.{sig} indexed never exceeds committed");
+                if let Some(&(pc, pi)) = prev.get(sig) {
+                    assert!(c >= pc, "{name}.{sig} committed monotonic");
+                    assert!(i >= pi, "{name}.{sig} indexed monotonic");
+                }
+                prev.insert(sig, (c, i));
+            }
+        }
+    }
+
+    // Deterministic "never borrow later evidence" check (R1). While the sink
+    // holds 104's reply (105 not yet dispatched), committed is already 5 but the
+    // sampler's OWN delivered snapshot for that moment contains only 101..103 —
+    // never 104 or 105, which the sink had not answered yet.
+    let hold = beta
+        .iter()
+        .find(|s| {
+            s.json["signals"]["logs"]["committed"].as_i64() == Some(5)
+                && !s.delivered.iter().any(|&x| x == 104 || x == 105)
+        })
+        .expect("sampler never observed the held-back committed-but-undelivered prefix");
+    let hold_delivered: HashSet<u64> = hold
+        .delivered
+        .iter()
+        .copied()
+        .filter(|&s| s > 100)
+        .collect();
+    assert!(
+        hold_delivered.contains(&101)
+            && hold_delivered.contains(&102)
+            && hold_delivered.contains(&103),
+        "hold-window sample lacks evidence for the settled prefix: {hold_delivered:?}"
+    );
+    assert!(
+        !hold_delivered.contains(&104) && !hold_delivered.contains(&105),
+        "hold-window sample borrowed later evidence (104/105 not yet delivered): {hold_delivered:?}"
+    );
+    // The sampler also observed the committed-but-unindexed prefix on the
+    // declared signal: committed 5 with indexed 3 while 104 is held. (This is a
+    // real overclaim detector; a declared `indexed = committed` mutant never
+    // produces an indexed-3 sample.)
+    assert!(
+        beta.iter().any(|s| {
+            s.json["signals"]["logs"]["committed"].as_i64() == Some(5)
+                && s.json["signals"]["logs"]["indexed"].as_i64() == Some(3)
+        }),
+        "sampler never observed the committed-but-unindexed beta prefix (committed 5, indexed 3)"
+    );
+
+    // Final authoritative snapshots (after the consumer has fully stopped).
+    let afinal = json_value(&request(
+        port,
+        "GET",
+        "/v1/status",
+        b"",
+        &[("authorization", bearer(&p.token))],
+    ));
+    let bfinal = json_value(&request(
+        port,
+        "GET",
+        "/v1/status",
+        b"",
+        &[("authorization", bearer(&b1.token))],
+    ));
+
+    // Final reconciliation: alpha (partial quarantine is a terminal settle).
+    let al = &afinal["signals"]["logs"];
+    assert_eq!(al["committed"].as_i64().unwrap(), 4);
+    assert_eq!(al["indexed"].as_i64().unwrap(), 4);
+    assert_eq!(al["completeness"].as_str().unwrap(), "partial");
+    assert_eq!(al["quarantined"]["partial"].as_i64().unwrap(), 1);
+    assert_eq!(al["rejected"].as_i64().unwrap(), 0);
+    assert_eq!(al["held"]["count"].as_i64().unwrap(), 0);
+    assert!(!al["faulted"].as_bool().unwrap());
+
+    // Final reconciliation: beta fully settled, held window released.
+    let bl = &bfinal["signals"]["logs"];
+    assert_eq!(bl["committed"].as_i64().unwrap(), 5);
+    assert_eq!(bl["indexed"].as_i64().unwrap(), 5);
+    assert_eq!(bl["completeness"].as_str().unwrap(), "complete");
+    assert_eq!(bl["held"]["count"].as_i64().unwrap(), 0);
+    assert_eq!(bl["quarantined"]["partial"].as_i64().unwrap(), 0);
+
+    // Spans final: gap closed, indexed jumps to 4; undeclared -> queryable null.
+    let spans = &afinal["signals"]["spans"];
+    assert_eq!(spans["committed"].as_i64().unwrap(), 4);
+    assert_eq!(spans["indexed"].as_i64().unwrap(), 4);
+    assert_eq!(spans["queryable"], serde_json::Value::Null);
+    assert_eq!(spans["queryable_basis"].as_str().unwrap(), "unknown");
+}
+
+/// Negative control: the verification helper must catch a wrong max-settled
+/// index, the `indexed = queryable = committed` overclaim with missing
+/// evidence, and tenant mixing (R1). Pure JSON mutation, no server.
+#[test]
+fn status_verifier_rejects_max_settled_and_tenant_mixing() {
+    let id = |t: u64| t;
+    let declared = VisibilityContract::AdapterDeclaredSyncVisible;
+
+    // A declared-logs sample with the given positions and an ack count equal to
+    // committed, so only the per-seq/tenant/visibility checks are exercised.
+    let mk = |tenant: u64, committed: i64, indexed: i64| StatusSample {
+        json: serde_json::json!({
+            "tenant": tenant,
+            "signals": {"logs": {
+                "committed": committed, "indexed": indexed,
+                "queryable": indexed, "queryable_basis": "adapter_declared_sync_visible"
+            }},
+        }),
+        delivered: HashSet::new(),
+        acked_before: committed as u64,
+        acked_after: committed as u64,
+        spans_settled: false,
+    };
+
+    // Valid: indexed=3, all three explained, tenant correct.
+    let ok = mk(7, 3, 3);
+    assert!(verify_sample(
+        &ok,
+        7,
+        "logs",
+        declared,
+        Some(&HashSet::from([1u64, 2, 3])),
+        &id,
+        3
+    )
+    .is_ok());
+
+    // Wrong max-settled index: indexed=4 but seq 4 has no sink evidence.
+    let max_settled = mk(7, 4, 4);
+    assert!(verify_sample(
+        &max_settled,
+        7,
+        "logs",
+        declared,
+        Some(&HashSet::from([1u64, 2, 3])),
+        &id,
+        4
+    )
+    .unwrap_err()
+    .contains("unjustified"));
+
+    // R1 overclaim: `indexed = queryable = committed` with *no* evidence at
+    // all (the declared-signal mutant that slipped through the old
+    // final-evidence comparison).
+    let indexed_equals_committed = mk(7, 3, 3);
+    assert!(verify_sample(
+        &indexed_equals_committed,
+        7,
+        "logs",
+        declared,
+        Some(&HashSet::new()),
+        &id,
+        3
+    )
+    .unwrap_err()
+    .contains("unjustified"));
+
+    // Tenant mixing: the body claims a different tenant.
+    let mixed = mk(8, 3, 3);
+    assert!(verify_sample(
+        &mixed,
+        7,
+        "logs",
+        declared,
+        Some(&HashSet::from([1u64, 2, 3])),
+        &id,
+        3
+    )
+    .unwrap_err()
+    .contains("tenant"));
+
+    // Undeclared visibility must report null, not a number.
+    let undeclared_number = StatusSample {
+        json: serde_json::json!({
+            "tenant": 7u64,
+            "signals": {"logs": {
+                "committed": 3i64, "indexed": 3i64,
+                "queryable": 3i64, "queryable_basis": "unknown"
+            }},
+        }),
+        delivered: HashSet::new(),
+        acked_before: 3,
+        acked_after: 3,
+        spans_settled: false,
+    };
+    assert!(verify_sample(
+        &undeclared_number,
+        7,
+        "logs",
+        VisibilityContract::Unknown,
+        None,
+        &id,
+        3
+    )
+    .unwrap_err()
+    .contains("null"));
+}
+
+/// Negative control (R1): one false reading in an otherwise valid series
+/// reliably fails. The one-shot mutant reports `indexed = queryable = committed`
+/// on the first declared-signal call where `committed > indexed`, leaving the
+/// rest of the sequence monotonic and correct. Monotonicity alone cannot see it
+/// (committed 3,3,4,5 and indexed 0,3,3,5 are both nondecreasing); only the
+/// per-sample sink-evidence check catches the overclaim. Pure JSON, no server.
+#[test]
+fn status_verifier_rejects_single_false_reading_in_valid_series() {
+    let declared = VisibilityContract::AdapterDeclaredSyncVisible;
+    let beta_map = |t: u64| 100 + t; // tenant_seq -> body seq 101..=105
+    let mk = |committed: i64, indexed: i64, delivered: HashSet<u64>| StatusSample {
+        json: serde_json::json!({
+            "tenant": 9u64,
+            "signals": {"logs": {
+                "committed": committed, "indexed": indexed,
+                "queryable": indexed, "queryable_basis": "adapter_declared_sync_visible"
+            }},
+        }),
+        delivered,
+        acked_before: committed as u64,
+        acked_after: committed as u64,
+        spans_settled: false,
+    };
+
+    // Valid series around one injected false reading.
+    let s0 = mk(3, 0, HashSet::new()); // nothing settled yet
+    let bad = mk(3, 3, HashSet::new()); // mutant: indexed overclaimed to committed
+    let s2 = mk(4, 3, HashSet::from([101u64, 102, 103])); // seq 4 in flight
+    let s3 = mk(5, 5, HashSet::from([101u64, 102, 103, 104, 105])); // settled
+
+    for (s, max) in [(&s0, 3), (&s2, 4), (&s3, 5)] {
+        assert!(
+            verify_sample(s, 9, "logs", declared, Some(&s.delivered), &beta_map, max).is_ok(),
+            "surrounding sample must be valid"
+        );
+    }
+
+    // The one false reading fails: the evidence check cites the first sequence
+    // the sink never delivered.
+    let err = verify_sample(
+        &bad,
+        9,
+        "logs",
+        declared,
+        Some(&bad.delivered),
+        &beta_map,
+        3,
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("unjustified"),
+        "one false reading must fail, got: {err}"
+    );
 }
