@@ -1304,18 +1304,33 @@ mod failpoint_tests {
     /// Bounded shutdown during a settle retry never re-sends; a real reopen
     /// then replays the still-unsettled row exactly once (crash/restart
     /// ambiguity, distinguished from in-process retry).
+    ///
+    /// F1: the refusal is sustained (never recovers in-process), so the row
+    /// provably cannot be settled before shutdown — the earlier `first_n(1)`
+    /// only passed by racing the immediate, backoff-free retry. The observation
+    /// window below asserts, over several backoff cycles, that the settle
+    /// retries are actually running (settle-only, sink still at 1) rather than
+    /// re-dispatching.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn shutdown_during_settle_retry_then_reopen_replays() {
         let dir = TempDir::new();
         let p = provision(&dir.0, Capture::Full);
-        let fp = Some(FailpointConfig::first_n(Failpoint::SettleRejectOnce, 1));
+        // Sustain the refusal until shutdown: the settle can never succeed
+        // in-process, so the row stays pending (never deleted) however long we
+        // wait before shutting down.
+        let fp = Some(FailpointConfig::first_n(
+            Failpoint::SettleRejectOnce,
+            u64::MAX,
+        ));
         let (port, app, serve_handle) = spawn_controlled_fp(&dir.0, fp, None).await;
         let sink = spawn_sink().await;
         ingest_logs(port, &p.token, 1);
 
+        // Short bounded backoff so several settle-only retries complete within
+        // the observation window below.
         let mut cfg = settle_cfg();
-        cfg.backoff_min = Duration::from_millis(1000);
-        cfg.backoff_max = Duration::from_millis(1000);
+        cfg.backoff_min = Duration::from_millis(10);
+        cfg.backoff_max = Duration::from_millis(20);
 
         let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
         let (tx, rx) = watch::channel(false);
@@ -1328,35 +1343,91 @@ mod failpoint_tests {
             rx,
         ));
 
-        // Wait for the single dispatch; the settle is refused and the consumer
-        // is now backing off (1s) before retrying only the settle.
+        // One physical send before shutdown: the dispatch itself. Settle-only
+        // retries never touch the sink.
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while sink.requests.load(Ordering::SeqCst) < 1 && std::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        assert_eq!(sink.requests.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            sink.requests.load(Ordering::SeqCst),
+            1,
+            "one physical send before shutdown"
+        );
+
+        // Bounded observable wait: across several backoff cycles the consumer
+        // must keep settling only (the sink stays at exactly 1) while the row
+        // stays unsettled. This proves the retry is actually pending rather
+        // than re-dispatching, and does not depend on a single sleep.
+        let observe = std::time::Instant::now() + Duration::from_millis(250);
+        let mut retried = false;
+        while std::time::Instant::now() < observe {
+            let batches = app.logs().read(0, usize::MAX).unwrap();
+            assert_eq!(batches.len(), 1, "the row must not be retired in-process");
+            assert_eq!(
+                batches[0].outcome, None,
+                "the settle must stay refused in-process"
+            );
+            assert_eq!(
+                sink.requests.load(Ordering::SeqCst),
+                1,
+                "no in-process redispatch while the settle retries"
+            );
+            retried = true;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(retried, "the observation window must actually run");
+
+        // Capture the durable identity and payload of the unsettled row.
+        let before = app.logs().read(0, usize::MAX).unwrap();
+        let (batch_id, payload) = (before[0].batch_id, before[0].payload.clone());
 
         // Bounded shutdown during the retry: exits promptly, never re-sends.
+        let t0 = std::time::Instant::now();
         let _ = tx.send(true);
-        handle.await.unwrap();
+        let stats = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("shutdown must be bounded")
+            .unwrap();
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "shutdown must exit promptly"
+        );
         assert_eq!(
             sink.requests.load(Ordering::SeqCst),
             1,
             "no redispatch on shutdown"
         );
-        // The batch is still unsettled (the settle was refused and not retried
-        // to completion before shutdown).
+        assert_eq!(stats.dispatched, 1);
+        // The retry loop really ran: both the immediate settle and at least one
+        // backed-off retry were refused before shutdown.
+        assert!(
+            stats.settle_retries >= 2,
+            "expected >= 2 settle refusals before shutdown, got {stats:?}"
+        );
+
+        // The original row is retained, still unsettled, with the same durable
+        // identity and payload.
         let batches = app.logs().read(0, usize::MAX).unwrap();
         assert_eq!(batches.len(), 1);
         assert_eq!(batches[0].outcome, None);
+        assert_eq!(batches[0].batch_id, batch_id);
+        assert_eq!(batches[0].payload, payload);
 
         // Reopen without the failpoint: restart replay re-dispatches the
-        // unsettled batch once (crash/restart ambiguity — the only safe path
-        // after an in-process settle was interrupted by shutdown).
+        // unsettled batch exactly once (crash/restart ambiguity — the only safe
+        // path after an in-process settle was interrupted by shutdown).
         serve_handle.abort();
         let _ = serve_handle.await; // drop the serve task's Arc
         drop(app);
         let app2 = Arc::new(App::open(&dir.0, Config::default()).unwrap());
+
+        // The same stable identity and payload survive the reopen.
+        let reopened = app2.logs().read(0, usize::MAX).unwrap();
+        assert_eq!(reopened.len(), 1);
+        assert_eq!(reopened[0].batch_id, batch_id);
+        assert_eq!(reopened[0].payload, payload);
+
         let sink2 = spawn_sink().await;
         let url2 = format!("http://127.0.0.1:{}/v1/logs", sink2.port);
         let stats2 = run_to_drain(&app2, url2).await;
@@ -1366,7 +1437,7 @@ mod failpoint_tests {
             "restart replays the unsettled batch once"
         );
         assert_eq!(stats2.dispatched, 1);
-        assert_eq!(stats2.retired, 1);
+        assert_eq!(stats2.retired, 1, "the replayed batch is retired");
         assert!(drained(app2.logs().as_ref()));
     }
 }
