@@ -28,7 +28,8 @@ use http_body_util::Full;
 use hyper::{body::Incoming, client::conn::http1, header, Method, Request, Response, Uri};
 use hyper_util::rt::TokioIo;
 use observer_ingest_log::{
-    BatchState, IngestLog, Position, Settled, Settlement, SqliteLog, StoredBatch,
+    BatchState, Error as LogError, ErrorKind as LogErrorKind, IngestLog, Position, Settled,
+    Settlement, SqliteLog, StoredBatch,
 };
 use opentelemetry_proto::tonic::collector::{
     logs::v1::ExportLogsServiceRequest, trace::v1::ExportTraceServiceRequest,
@@ -37,6 +38,7 @@ use opentelemetry_proto::tonic::common::v1::{
     any_value::Value as AnyValueKind, AnyValue, KeyValue,
 };
 use prost::Message;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
@@ -89,6 +91,10 @@ pub struct ConsumerConfig {
     pub stamp_identity: bool,
     /// Maximum sink response body bytes collected for classification.
     pub max_response_bytes: usize,
+    /// Bounded in-memory capacity of known-outcome settlements awaiting a
+    /// successful local settle (`pending_settle`, C11). When full, the consumer
+    /// stops dispatching new batches but never drops a known outcome.
+    pub pending_settle_max: usize,
 }
 
 impl Default for ConsumerConfig {
@@ -101,6 +107,7 @@ impl Default for ConsumerConfig {
             request_timeout: Duration::from_secs(5),
             stamp_identity: false,
             max_response_bytes: 64 * 1024,
+            pending_settle_max: 64,
         }
     }
 }
@@ -153,6 +160,12 @@ pub struct ConsumerStats {
     pub corrupt: u64,
     pub authority_errors: u64,
     pub log_errors: u64,
+    /// The partition faulted (commit ambiguous) during a settle: this signal
+    /// parked until restart.
+    pub faulted: u64,
+    /// A non-faulting settle refusal was retried (settle-only, never a
+    /// redispatch).
+    pub settle_retries: u64,
 }
 
 /// Drain one signal's log into its sink until `shutdown` flips true.
@@ -170,10 +183,49 @@ pub async fn run(
     let mut stats = ConsumerStats::default();
     let mut from: Position = 0;
     let mut backoff = cfg.backoff_min;
+    let mut settle_backoff = cfg.backoff_min;
+    let mut pending = PendingSet::new(cfg.pending_settle_max);
     loop {
         if *shutdown.borrow() {
             break;
         }
+
+        // Settle-only retry (C11): drain known outcomes whose local settle was
+        // refused non-faultingly, before any new dispatch. A known outcome is
+        // never re-read for dispatch and never dropped.
+        match drain_pending(
+            &log,
+            &mut pending,
+            signal,
+            &mut stats,
+            &cfg,
+            &mut settle_backoff,
+        )
+        .await
+        {
+            Drain::Cleared => {}
+            Drain::Retry(wait) => {
+                sleep(wait, &mut shutdown).await;
+                continue;
+            }
+            Drain::Faulted => {
+                stats.faulted += 1;
+                eprintln!(
+                    "observe consumer {}: partition faulted; parking until restart",
+                    signal.name()
+                );
+                return stats;
+            }
+            Drain::TerminalSettled => return stats,
+        }
+
+        // Never dispatch while the settle backlog is at its bound: known
+        // outcomes are retained, not dropped.
+        if pending.is_full() {
+            sleep(cfg.poll_interval, &mut shutdown).await;
+            continue;
+        }
+
         let page = match read_page(&log, from, cfg.read_page_bytes).await {
             Ok(page) => page,
             Err(e) => {
@@ -206,7 +258,24 @@ pub async fn run(
                     blocked_retry = Some(retry_after);
                     break;
                 }
+                Step::Defer(entry) => {
+                    // Known outcome, settle refused non-faultingly: advance past
+                    // the row (it is never re-read for dispatch) and retry only
+                    // the settle at the top of the loop.
+                    pending.insert(entry);
+                    from = entry.position + 1;
+                    backoff = cfg.backoff_min;
+                    break;
+                }
                 Step::Stop => return stats,
+                Step::Park => {
+                    stats.faulted += 1;
+                    eprintln!(
+                        "observe consumer {}: partition faulted; parking until restart",
+                        signal.name()
+                    );
+                    return stats;
+                }
             }
         }
         if let Some(retry_after) = blocked_retry {
@@ -247,9 +316,152 @@ enum Step {
     /// Retryable or ambiguous: keep the cursor and retry later. `Some(d)`
     /// carries a sink-provided `Retry-After` delay.
     Block(Option<Duration>),
+    /// A known outcome whose local settle was refused non-faultingly: defer the
+    /// settle to the bounded pending set and advance past the row, so it is
+    /// never re-read for dispatch (C11: no redispatch after a known outcome).
+    Defer(PendingSettle),
     /// Fail closed: a partial/permanent/corrupt batch was preserved (held) and
     /// this signal's consumer stops, so nothing is blindly replayed.
     Stop,
+    /// The partition faulted (commit ambiguous) during a settle: park this
+    /// signal until restart. The other signal's consumer is unaffected.
+    Park,
+}
+
+/// One known sink outcome whose local settle was refused non-faultingly. Held
+/// in the bounded in-memory `pending_settle` set so the batch is never re-read
+/// for dispatch while its settle is outstanding.
+#[derive(Debug, Clone, Copy)]
+struct PendingSettle {
+    position: Position,
+    batch_id: [u8; 16],
+    settlement: Settlement,
+    /// Terminal outcomes (partial/permanent/corrupt) still fail closed in S2
+    /// once settled; S3 replaces the stop with quarantine-and-continue.
+    terminal: bool,
+}
+
+/// Bounded FIFO of known outcomes awaiting a successful settle.
+#[derive(Debug)]
+struct PendingSet {
+    entries: VecDeque<PendingSettle>,
+    max: usize,
+}
+
+impl PendingSet {
+    fn new(max: usize) -> Self {
+        Self {
+            entries: VecDeque::new(),
+            max: max.max(1),
+        }
+    }
+
+    fn insert(&mut self, e: PendingSettle) {
+        // The dispatch phase only runs when the set is not full, and it defers
+        // at most one batch before draining, so an insert never overflows.
+        debug_assert!(
+            !self.is_full(),
+            "pending_settle overflow: known outcome dropped"
+        );
+        self.entries.push_back(e);
+    }
+
+    fn front(&self) -> Option<&PendingSettle> {
+        self.entries.front()
+    }
+
+    fn pop(&mut self) {
+        self.entries.pop_front();
+    }
+
+    fn is_full(&self) -> bool {
+        self.entries.len() >= self.max
+    }
+}
+
+/// Outcome of draining the pending-settle set before any new dispatch.
+enum Drain {
+    /// All pending settles succeeded; safe to dispatch again.
+    Cleared,
+    /// A settle is still refused non-faultingly: retry only the settle after
+    /// the given backoff.
+    Retry(Duration),
+    /// A settle faulted the partition (commit ambiguous): park the signal.
+    Faulted,
+    /// A terminal (partial/permanent/corrupt) settle completed: fail closed.
+    TerminalSettled,
+}
+
+/// Non-faulting settle refusals (the partition stays live): retry only the
+/// settle with bounded exponential backoff, never re-dispatch (C11).
+fn is_non_faulting(kind: LogErrorKind) -> bool {
+    matches!(
+        kind,
+        LogErrorKind::Full | LogErrorKind::Overloaded | LogErrorKind::Closed
+    )
+}
+
+/// Count a completed settlement. `retired` only for an accepted batch whose
+/// row was deleted; every other (quarantine) outcome is a preserved terminal
+/// batch.
+fn record_settle(stats: &mut ConsumerStats, result: Settled, settlement: Settlement) {
+    if settlement.outcome.is_quarantine() {
+        stats.terminal_held += 1;
+    } else if result == Settled::Deleted {
+        stats.retired += 1;
+    }
+}
+
+/// Retry only the settle for known outcomes whose settle was refused, in order,
+/// with bounded exponential backoff. Never re-dispatches.
+async fn drain_pending(
+    log: &Arc<SqliteLog>,
+    pending: &mut PendingSet,
+    signal: Signal,
+    stats: &mut ConsumerStats,
+    cfg: &ConsumerConfig,
+    settle_backoff: &mut Duration,
+) -> Drain {
+    while let Some(entry) = pending.front() {
+        let (position, batch_id, settlement, terminal) = (
+            entry.position,
+            entry.batch_id,
+            entry.settlement,
+            entry.terminal,
+        );
+        match settle(log, position, batch_id, settlement).await {
+            Ok(result) => {
+                record_settle(stats, result, settlement);
+                pending.pop();
+                *settle_backoff = cfg.backoff_min;
+                if terminal {
+                    return Drain::TerminalSettled;
+                }
+            }
+            Err(e) if is_non_faulting(e.kind) => {
+                stats.settle_retries += 1;
+                eprintln!(
+                    "observe consumer {}: settle refused ({:?}); retrying only the settle",
+                    signal.name(),
+                    e.kind
+                );
+                let wait = *settle_backoff;
+                *settle_backoff = (*settle_backoff * 2).min(cfg.backoff_max);
+                return Drain::Retry(wait);
+            }
+            Err(e) => {
+                stats.log_errors += 1;
+                eprintln!(
+                    "observe consumer {}: settle faulted ({:?}); parking until restart",
+                    signal.name(),
+                    e.kind
+                );
+                return Drain::Faulted;
+            }
+        }
+    }
+    *settle_backoff = cfg.backoff_min;
+    Drain::Cleared
 }
 
 async fn read_page(
@@ -327,8 +539,9 @@ async fn process(
                 batch.position
             );
             // Preserve and fail closed: settle the corrupt batch so it is
-            // never re-dispatched, never retired.
-            return settle_terminal(log, batch, stats, signal, Settlement::corrupt()).await;
+            // never re-dispatched, never retired. A corrupt batch is never
+            // sent downstream.
+            return settle_known(log, batch, Settlement::corrupt(), true, signal, stats).await;
         }
     };
 
@@ -364,25 +577,7 @@ async fn process(
     {
         Outcome::Success => {
             stats.dispatched += 1;
-            match settle(log, batch, Settlement::accepted()).await {
-                Ok(Settled::Deleted) => {
-                    stats.retired += 1;
-                    Step::Advance(batch.position + 1)
-                }
-                Ok(Settled::Recorded) | Ok(Settled::AlreadySettled) | Ok(Settled::Absent) => {
-                    // Recorded = accepted but authority-held (retained). The
-                    // others mean the row was already handled. Never
-                    // re-dispatch; advance past it.
-                    Step::Advance(batch.position + 1)
-                }
-                Err(e) => {
-                    // Delivered but not settled: keep the cursor so the settle
-                    // is retried rather than silently dropping the row.
-                    stats.log_errors += 1;
-                    eprintln!("observe consumer {}: settle failed: {e:?}", signal.name());
-                    Step::Block(None)
-                }
-            }
+            settle_known(log, batch, Settlement::accepted(), false, signal, stats).await
         }
         Outcome::Partial { rejected } => {
             // Terminal: never retried. The rejected count is surfaced.
@@ -394,12 +589,13 @@ async fn process(
                 batch.position,
                 rejected
             );
-            settle_terminal(
+            settle_known(
                 log,
                 batch,
-                stats,
-                signal,
                 Settlement::partial(rejected as u64),
+                true,
+                signal,
+                stats,
             )
             .await
         }
@@ -410,7 +606,15 @@ async fn process(
                 signal.name(),
                 batch.position
             );
-            settle_terminal(log, batch, stats, signal, Settlement::rejected(status)).await
+            settle_known(
+                log,
+                batch,
+                Settlement::rejected(status),
+                true,
+                signal,
+                stats,
+            )
+            .await
         }
         Outcome::Retryable {
             status,
@@ -436,31 +640,55 @@ async fn process(
     }
 }
 
-/// Preserve a terminal non-success batch (partial, permanent or corrupt) and
-/// fail closed. Settles the batch so it is retained, never re-dispatched and
-/// never erased; then stops the consumer (S3 replaces this stop with
-/// quarantine-and-continue). A failed settle keeps the cursor put (retry the
-/// settle) rather than dropping the row.
-async fn settle_terminal(
+/// Settle one known outcome (accepted or terminal) scoped to
+/// `(position, batch_id)`. On success it advances past the row (and, for a
+/// terminal outcome, fails closed — S3 replaces the stop with
+/// quarantine-and-continue). A non-faulting refusal defers the settle so it is
+/// retried alone (never a redispatch); a fault parks the signal.
+async fn settle_known(
     log: &Arc<SqliteLog>,
     batch: &StoredBatch,
-    stats: &mut ConsumerStats,
-    signal: Signal,
     settlement: Settlement,
+    terminal: bool,
+    signal: Signal,
+    stats: &mut ConsumerStats,
 ) -> Step {
-    match settle(log, batch, settlement).await {
-        Ok(_) => {
-            stats.terminal_held += 1;
-            Step::Stop
+    match settle(log, batch.position, batch.batch_id, settlement).await {
+        Ok(result) => {
+            record_settle(stats, result, settlement);
+            if terminal {
+                Step::Stop
+            } else {
+                Step::Advance(batch.position + 1)
+            }
+        }
+        Err(e) if is_non_faulting(e.kind) => {
+            // Delivered but not settled: defer the settle (bounded pending
+            // set), advance past the row so it is never re-read for dispatch,
+            // and retry only the settle with backoff.
+            stats.settle_retries += 1;
+            eprintln!(
+                "observe consumer {}: settle refused for batch {} ({:?}); retrying only the settle",
+                signal.name(),
+                batch.position,
+                e.kind
+            );
+            Step::Defer(PendingSettle {
+                position: batch.position,
+                batch_id: batch.batch_id,
+                settlement,
+                terminal,
+            })
         }
         Err(e) => {
             stats.log_errors += 1;
             eprintln!(
-                "observe consumer {}: terminal settle failed for batch {}: {e:?}",
+                "observe consumer {}: settle faulted for batch {} ({:?}); parking until restart",
                 signal.name(),
-                batch.position
+                batch.position,
+                e.kind
             );
-            Step::Block(None)
+            Step::Park
         }
     }
 }
@@ -531,18 +759,19 @@ fn set_attr(attrs: &mut Vec<KeyValue>, key: &str, value: &str) {
 }
 
 /// Settle one batch's known outcome, scoped to `(position, batch_id)`.
+///
+/// Returns the raw ingest-log error so the caller can distinguish a
+/// non-faulting refusal (retry only the settle) from a fault (park the signal).
 async fn settle(
     log: &Arc<SqliteLog>,
-    batch: &StoredBatch,
+    position: Position,
+    batch_id: [u8; 16],
     settlement: Settlement,
-) -> Result<Settled> {
+) -> std::result::Result<Settled, LogError> {
     let log = log.clone();
-    let position = batch.position;
-    let batch_id = batch.batch_id;
     tokio::task::spawn_blocking(move || log.settle(position, &batch_id, settlement))
         .await
-        .map_err(|_| Error::Internal)?
-        .map_err(|_| Error::Internal)
+        .map_err(|_| LogError::new(LogErrorKind::Closed, "settle task join failed"))?
 }
 
 /// Authority-hold one credential (position-free); see [`IngestLog::hold_authority`].

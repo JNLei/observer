@@ -19,6 +19,10 @@ cargo build --locked --workspace
 # commit/sync faults).
 cargo clippy --locked -p observer-ingest-log --all-targets --features failpoints -- -D warnings
 cargo test --locked -p observer-ingest-log --features failpoints
+# S2 sink-consumer settle-retry and fault regressions (failpoints forwarded to
+# the ingest log; off by default).
+cargo clippy --locked -p observer-observe --all-targets --features failpoints -- -D warnings
+cargo test --locked -p observer-observe --features failpoints
 
 # Go 1.27.4, exactly. PATH first (the standard/CI install), then the isolated
 # workspace-local toolchain; otherwise fail closed (Go checks are not optional).

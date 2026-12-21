@@ -1406,7 +1406,18 @@ fn commit_progress(conn: &mut Connection, group: Vec<Command>, inner: &Arc<Inner
                 batch_id,
                 settlement,
                 ..
-            } => settle_row(&tx, *position, batch_id, *settlement, now).map(Prep::OkSettle),
+            } => {
+                // S2: a non-faulting settle refusal injected once (or the first
+                // N times) per open. It returns `Full` before any row change,
+                // so the transaction rolls back and the partition stays live;
+                // the consumer retries only the settle and never re-dispatches.
+                match failpoint::maybe_trigger(&inner.failpoint, Failpoint::SettleRejectOnce) {
+                    Ok(()) => {
+                        settle_row(&tx, *position, batch_id, *settlement, now).map(Prep::OkSettle)
+                    }
+                    Err(e) => Err(e),
+                }
+            }
             Command::HoldAuthority {
                 tenant, credential, ..
             } => tx

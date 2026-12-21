@@ -10,7 +10,8 @@ use std::time::Duration;
 
 use observer_ingest_log::failpoint::{Failpoint, FailpointConfig};
 use observer_ingest_log::{
-    test_payload, Appended, ErrorKind, IngestLog, OpenOptions, Result, SqliteLog,
+    test_payload, Appended, ErrorKind, IngestLog, OpenOptions, Result, Settled, Settlement,
+    SqliteLog,
 };
 
 fn concurrent_appends(log: &Arc<SqliteLog>, n: usize, seed: u64) -> Vec<Result<Appended>> {
@@ -228,5 +229,56 @@ fn multiwaiter_sync_error_durable_but_unacknowledged() {
         16,
         "group survives reopen"
     );
+    common::cleanup(&dir);
+}
+
+#[test]
+fn settle_reject_once_is_non_faulting_and_stays_live() {
+    // S2: a settle refusal is a non-faulting `Full` (not a fault). The first N
+    // settles are refused, the row is never deleted, the partition stays live,
+    // and the (N+1)-th settle succeeds and deletes the accepted row.
+    let dir = common::temp_dir("settle-reject");
+    let path = common::db_path(&dir, "s");
+    let opts = OpenOptions {
+        failpoint: Some(FailpointConfig::first_n(Failpoint::SettleRejectOnce, 3)),
+        ..OpenOptions::default()
+    };
+    let log = SqliteLog::open(&path, &opts).unwrap();
+    let a = log.append(common::batch(1, test_payload(1, 1))).unwrap();
+
+    for _ in 0..3 {
+        let err = log
+            .settle(a.position, &a.batch_id, Settlement::accepted())
+            .unwrap_err();
+        assert_eq!(
+            err.kind,
+            ErrorKind::Full,
+            "a settle refusal must be the non-faulting Full kind"
+        );
+        assert!(
+            !log.stats().faulted,
+            "a settle refusal must never fault the partition"
+        );
+        assert_eq!(
+            log.read(0, usize::MAX).unwrap().len(),
+            1,
+            "the refused row must remain unsettled"
+        );
+    }
+
+    // The (N+1)-th settle succeeds and deletes the accepted row.
+    let settled = log
+        .settle(a.position, &a.batch_id, Settlement::accepted())
+        .unwrap();
+    assert_eq!(settled, Settled::Deleted);
+    assert!(!log.stats().faulted);
+    assert!(
+        log.read(0, usize::MAX).unwrap().is_empty(),
+        "the accepted row is deleted once settled"
+    );
+
+    drop(log);
+    let log2 = SqliteLog::open(&path, &OpenOptions::default()).unwrap();
+    assert!(!log2.stats().faulted, "reopen stays healthy");
     common::cleanup(&dir);
 }

@@ -82,6 +82,19 @@ impl App {
     /// Open the authority (already provisioned) and both signal logs, wiring
     /// the authority as the pre-commit revocation guard for both.
     pub fn open(dir: &Path, cfg: Config) -> Result<Self> {
+        Self::open_with_failpoint(dir, cfg, None, None)
+    }
+
+    /// Test-only open with per-signal failpoints injected into the ingest log
+    /// (see `observer_ingest_log::failpoint`). A failpoint is a no-op unless
+    /// the `failpoints` feature is enabled, which is off by default, in release
+    /// and in benchmark builds — so failpoints can never reach production.
+    pub fn open_with_failpoint(
+        dir: &Path,
+        cfg: Config,
+        logs_failpoint: Option<observer_ingest_log::failpoint::FailpointConfig>,
+        spans_failpoint: Option<observer_ingest_log::failpoint::FailpointConfig>,
+    ) -> Result<Self> {
         let authority = Arc::new(crate::authority::Authority::open(dir, false)?);
         // A batch payload is the sanitized envelope: bounded by the decoded
         // limit plus a small sidecar margin.
@@ -92,23 +105,32 @@ impl App {
         // The ingest-log core has no authority knowledge, so the classifier is
         // supplied here.
         let classifier_authority = authority.clone();
-        let log_opts = observer_ingest_log::OpenOptions {
-            commit_guard: authority.clone(),
-            legacy_hold_class: Arc::new(move |tenant, credential| {
-                match classifier_authority.credential_active(tenant, credential) {
-                    Ok(true) => observer_ingest_log::LegacyClass::Active,
-                    Ok(false) | Err(_) => observer_ingest_log::LegacyClass::RevokedOrMissing,
-                }
-            }),
-            global_byte_quota: cfg.global_byte_quota,
-            tenant_byte_quota: cfg.tenant_byte_quota,
-            max_batch_bytes: cfg.limits.decompressed_bytes + (1 << 20),
-            ..Default::default()
+        let make_opts = |failpoint| {
+            let classifier = classifier_authority.clone();
+            let authority = authority.clone();
+            observer_ingest_log::OpenOptions {
+                commit_guard: authority,
+                legacy_hold_class: Arc::new(move |tenant, credential| {
+                    match classifier.credential_active(tenant, credential) {
+                        Ok(true) => observer_ingest_log::LegacyClass::Active,
+                        Ok(false) | Err(_) => observer_ingest_log::LegacyClass::RevokedOrMissing,
+                    }
+                }),
+                global_byte_quota: cfg.global_byte_quota,
+                tenant_byte_quota: cfg.tenant_byte_quota,
+                max_batch_bytes: cfg.limits.decompressed_bytes + (1 << 20),
+                failpoint,
+                ..Default::default()
+            }
         };
-        let logs =
-            Arc::new(SqliteLog::open(&dir.join("logs.sqlite"), &log_opts).map_err(log_open)?);
-        let spans =
-            Arc::new(SqliteLog::open(&dir.join("spans.sqlite"), &log_opts).map_err(log_open)?);
+        let logs = Arc::new(
+            SqliteLog::open(&dir.join("logs.sqlite"), &make_opts(logs_failpoint))
+                .map_err(log_open)?,
+        );
+        let spans = Arc::new(
+            SqliteLog::open(&dir.join("spans.sqlite"), &make_opts(spans_failpoint))
+                .map_err(log_open)?,
+        );
         let admission = Lane::new(
             cfg.admission_global_requests,
             cfg.admission_global_bytes,

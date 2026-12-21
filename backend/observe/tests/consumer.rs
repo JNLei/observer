@@ -947,3 +947,426 @@ async fn quarantine_restart_deliver_then_reopen() {
     assert_eq!(batches[0].http_status, Some(400));
     assert!(!batches[0].auth_hold);
 }
+
+// ---------------------------------------------------------------------------
+// S2: settle-only retry (C11). Feature-gated failure injection. These prove
+// the consumer never re-dispatches after a known sink outcome while a local
+// settle is refused, retries only the settle with bounded backoff, parks on a
+// commit fault, and replays (crash ambiguity) only across a real restart.
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "failpoints")]
+mod failpoint_tests {
+    use super::*;
+    use observer_ingest_log::failpoint::{Failpoint, FailpointConfig};
+    use observer_ingest_log::{Batch, FLAG_REVOKED_AFTER_DISPATCH};
+
+    /// A consumer config with a short backoff floor so settle retries complete
+    /// within the test deadline.
+    fn settle_cfg() -> ConsumerConfig {
+        ConsumerConfig {
+            poll_interval: Duration::from_millis(2),
+            backoff_min: Duration::from_millis(20),
+            backoff_max: Duration::from_millis(40),
+            request_timeout: Duration::from_millis(300),
+            ..Default::default()
+        }
+    }
+
+    async fn spawn_with_failpoint(
+        dir: &std::path::Path,
+        logs_fp: Option<FailpointConfig>,
+        spans_fp: Option<FailpointConfig>,
+    ) -> (u16, Arc<App>) {
+        let (port, app, _) = spawn_controlled_fp(dir, logs_fp, spans_fp).await;
+        (port, app)
+    }
+
+    /// Like [`spawn_with_failpoint`] but returns the serve task handle so the
+    /// App's last `Arc` can be dropped for a clean, real reopen.
+    async fn spawn_controlled_fp(
+        dir: &std::path::Path,
+        logs_fp: Option<FailpointConfig>,
+        spans_fp: Option<FailpointConfig>,
+    ) -> (u16, Arc<App>, tokio::task::JoinHandle<()>) {
+        let app =
+            Arc::new(App::open_with_failpoint(dir, Config::default(), logs_fp, spans_fp).unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app2 = app.clone();
+        let handle = tokio::spawn(async move {
+            let _ = observer_observe::ingest::serve(listener, app2).await;
+        });
+        (port, app, handle)
+    }
+
+    /// Run the logs consumer with `cfg` until it drains (or the deadline).
+    async fn run_to_drain_cfg(app: &Arc<App>, url: String, cfg: ConsumerConfig) -> ConsumerStats {
+        let (tx, rx) = watch::channel(false);
+        let handle = tokio::spawn(consumer::run(
+            Signal::Logs,
+            app.logs().clone(),
+            app.authority().clone(),
+            url,
+            cfg,
+            rx,
+        ));
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !drained(app.logs().as_ref()) && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let _ = tx.send(true);
+        handle.await.unwrap()
+    }
+
+    /// Run the logs consumer with `cfg` until it stops (fail-closed terminal
+    /// outcome), then return its stats.
+    async fn run_until_stopped_cfg(
+        app: &Arc<App>,
+        url: String,
+        cfg: ConsumerConfig,
+    ) -> ConsumerStats {
+        let (tx, rx) = watch::channel(false);
+        let handle = tokio::spawn(consumer::run(
+            Signal::Logs,
+            app.logs().clone(),
+            app.authority().clone(),
+            url,
+            cfg,
+            rx,
+        ));
+        let stats = tokio::time::timeout(Duration::from_secs(10), handle)
+            .await
+            .expect("consumer did not stop within deadline")
+            .unwrap();
+        let _ = tx.send(true);
+        stats
+    }
+
+    /// N local settle refusals, then recovery, for an accepted outcome: the
+    /// consumer sends exactly once and retries only the settle (C11).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn settle_retry_accepted_one_send() {
+        let dir = TempDir::new();
+        let p = provision(&dir.0, Capture::Full);
+        let fp = Some(FailpointConfig::first_n(Failpoint::SettleRejectOnce, 4));
+        let (port, app) = spawn_with_failpoint(&dir.0, fp, None).await;
+        let sink = spawn_sink().await;
+        ingest_logs(port, &p.token, 1);
+
+        let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
+        let stats = run_to_drain_cfg(&app, url, settle_cfg()).await;
+
+        // Exactly one sink send despite N local settle refusals: no redispatch
+        // after a known outcome.
+        assert_eq!(sink.requests.load(Ordering::SeqCst), 1);
+        assert_eq!(stats.dispatched, 1);
+        assert_eq!(
+            stats.retired, 1,
+            "the accepted batch is retired once settled"
+        );
+        assert!(
+            stats.settle_retries >= 4,
+            "expected >= N settle refusals, got {stats:?}"
+        );
+        assert_eq!(stats.faulted, 0);
+        assert!(drained(app.logs().as_ref()));
+    }
+
+    /// A partial outcome with N settle refusals: one send, preserved once
+    /// settled, and the consumer still fails closed (S2 keeps the stop).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn settle_retry_partial_one_send() {
+        let dir = TempDir::new();
+        let p = provision(&dir.0, Capture::Full);
+        let fp = Some(FailpointConfig::first_n(Failpoint::SettleRejectOnce, 2));
+        let (port, app) = spawn_with_failpoint(&dir.0, fp, None).await;
+        let sink = spawn_sink().await;
+        ingest_logs(port, &p.token, 1);
+        *sink.mode.lock().await = SinkMode::Partial(1);
+
+        let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
+        let stats = run_until_stopped_cfg(&app, url, settle_cfg()).await;
+
+        assert_eq!(sink.requests.load(Ordering::SeqCst), 1);
+        assert_eq!(stats.partial, 1);
+        assert_eq!(stats.terminal_held, 1);
+        assert!(stats.settle_retries >= 2);
+        let batches = app.logs().read(0, usize::MAX).unwrap();
+        assert_eq!(batches[0].outcome, Some(Outcome::Partial));
+        assert_eq!(batches[0].rejected_count, Some(1));
+        assert!(!batches[0].auth_hold);
+    }
+
+    /// A permanent rejection with N settle refusals: one send, preserved with
+    /// the sink's HTTP status.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn settle_retry_permanent_one_send() {
+        let dir = TempDir::new();
+        let p = provision(&dir.0, Capture::Full);
+        let fp = Some(FailpointConfig::first_n(Failpoint::SettleRejectOnce, 2));
+        let (port, app) = spawn_with_failpoint(&dir.0, fp, None).await;
+        let sink = spawn_sink().await;
+        ingest_logs(port, &p.token, 1);
+        *sink.mode.lock().await = SinkMode::Serve400;
+
+        let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
+        let stats = run_until_stopped_cfg(&app, url, settle_cfg()).await;
+
+        assert_eq!(sink.requests.load(Ordering::SeqCst), 1);
+        assert_eq!(stats.permanent, 1);
+        assert_eq!(stats.terminal_held, 1);
+        assert!(stats.settle_retries >= 2);
+        let batches = app.logs().read(0, usize::MAX).unwrap();
+        assert_eq!(batches[0].outcome, Some(Outcome::Rejected));
+        assert_eq!(batches[0].http_status, Some(400));
+    }
+
+    /// A corrupt batch is never dispatched (zero sends), settles with N
+    /// refusals, and is preserved.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn corrupt_batch_never_dispatched() {
+        let dir = TempDir::new();
+        let p = provision(&dir.0, Capture::Full);
+        let fp = Some(FailpointConfig::first_n(Failpoint::SettleRejectOnce, 2));
+        let (_port, app) = spawn_with_failpoint(&dir.0, fp, None).await;
+        let sink = spawn_sink().await;
+
+        // Append a non-decodable batch directly (the HTTP intake would refuse
+        // it); the consumer must settle it corrupt and never send it.
+        let (tenant_id, credential_id) = app
+            .authority()
+            .resolve(&p.tenant, &p.credential_id)
+            .unwrap();
+        app.logs()
+            .append(Batch {
+                tenant: tenant_id,
+                credential: credential_id,
+                policy_version: 1,
+                n: 1,
+                payload: vec![0xDE, 0xAD, 0xBE, 0xEF],
+            })
+            .unwrap();
+
+        let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
+        let stats = run_until_stopped_cfg(&app, url, settle_cfg()).await;
+
+        assert_eq!(
+            sink.requests.load(Ordering::SeqCst),
+            0,
+            "corrupt data is never dispatched"
+        );
+        assert_eq!(stats.corrupt, 1);
+        assert_eq!(stats.terminal_held, 1);
+        assert!(stats.settle_retries >= 2);
+        let batches = app.logs().read(0, usize::MAX).unwrap();
+        assert_eq!(batches[0].outcome, Some(Outcome::Corrupt));
+        assert_eq!(batches[0].state, BatchState::Pending);
+    }
+
+    /// A revoke landing during the settle retry: the accepted outcome is
+    /// recorded with an authority hold (row retained, never re-sent), and the
+    /// sink still saw exactly one send.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn revocation_during_settle_retry() {
+        let dir = TempDir::new();
+        let p = provision(&dir.0, Capture::Full);
+        let fp = Some(FailpointConfig::first_n(Failpoint::SettleRejectOnce, 4));
+        let (port, app) = spawn_with_failpoint(&dir.0, fp, None).await;
+        let sink = spawn_sink().await;
+        ingest_logs(port, &p.token, 1);
+
+        let mut cfg = settle_cfg();
+        cfg.backoff_min = Duration::from_millis(50);
+        cfg.backoff_max = Duration::from_millis(100);
+
+        let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
+        let (tx, rx) = watch::channel(false);
+        let handle = tokio::spawn(consumer::run(
+            Signal::Logs,
+            app.logs().clone(),
+            app.authority().clone(),
+            url,
+            cfg,
+            rx,
+        ));
+
+        // Wait for the single dispatch; the settle is now being refused.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while sink.requests.load(Ordering::SeqCst) < 1 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(sink.requests.load(Ordering::SeqCst), 1);
+
+        // Revoke + hold while the settle retry is still backing off.
+        let owner = Key::from_token(&p.owner_token).unwrap();
+        app.revoke_and_hold(&owner, &p.tenant, &p.credential_id)
+            .unwrap();
+
+        // The settle eventually records `accepted` with the authority hold and
+        // the revoked-after-dispatch flag; the row is retained, never re-sent.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let batches = app.logs().read(0, usize::MAX).unwrap();
+            if batches.len() == 1
+                && batches[0].outcome == Some(Outcome::Accepted)
+                && batches[0].auth_hold
+            {
+                assert_eq!(
+                    batches[0].flags & FLAG_REVOKED_AFTER_DISPATCH,
+                    FLAG_REVOKED_AFTER_DISPATCH
+                );
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "settle did not record accepted+hold"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let _ = tx.send(true);
+        let stats = handle.await.unwrap();
+        assert_eq!(
+            sink.requests.load(Ordering::SeqCst),
+            1,
+            "no redispatch during settle retry"
+        );
+        assert_eq!(stats.dispatched, 1);
+        assert_eq!(stats.retired, 0, "held accepted row is not retired");
+        assert!(stats.settle_retries >= 4);
+    }
+
+    /// A commit fault during the logs settle parks the logs consumer while the
+    /// spans consumer keeps draining independently.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn fault_parking_logs_spans_independent() {
+        let dir = TempDir::new();
+        let p = provision(&dir.0, Capture::Full);
+        let logs_fp = Some(FailpointConfig::at(Failpoint::ProgressCommitError, 1));
+        let (port, app) = spawn_with_failpoint(&dir.0, logs_fp, None).await;
+        let logs_sink = spawn_sink().await;
+        let spans_sink = spawn_sink().await;
+
+        ingest_logs(port, &p.token, 1);
+        assert_eq!(
+            post_spans(port, &p.token, traces_request(vec![make_span(1)], vec![])).status,
+            200
+        );
+
+        let (tx, rx) = watch::channel(false);
+        let logs_handle = tokio::spawn(consumer::run(
+            Signal::Logs,
+            app.logs().clone(),
+            app.authority().clone(),
+            format!("http://127.0.0.1:{}/v1/logs", logs_sink.port),
+            fast_cfg(),
+            rx.clone(),
+        ));
+        let spans_handle = tokio::spawn(consumer::run(
+            Signal::Spans,
+            app.spans().clone(),
+            app.authority().clone(),
+            format!("http://127.0.0.1:{}/v1/traces", spans_sink.port),
+            fast_cfg(),
+            rx.clone(),
+        ));
+
+        // Logs consumer parks on the fault; spans drains independently.
+        let logs_stats = tokio::time::timeout(Duration::from_secs(5), logs_handle)
+            .await
+            .expect("logs consumer should park on the fault")
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !drained(app.spans().as_ref()) && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let _ = tx.send(true);
+        let spans_stats = spans_handle.await.unwrap();
+
+        assert_eq!(
+            logs_stats.faulted, 1,
+            "logs consumer parks on the fault: {logs_stats:?}"
+        );
+        assert_eq!(logs_stats.retired, 0);
+        assert!(app.logs().stats().faulted, "logs partition latched faulted");
+        assert_eq!(
+            logs_sink.requests.load(Ordering::SeqCst),
+            1,
+            "one logs dispatch before the fault"
+        );
+
+        assert_eq!(spans_stats.faulted, 0, "spans signal is unaffected");
+        assert_eq!(spans_stats.retired, 1);
+        assert_eq!(spans_sink.requests.load(Ordering::SeqCst), 1);
+        assert!(drained(app.spans().as_ref()));
+    }
+
+    /// Bounded shutdown during a settle retry never re-sends; a real reopen
+    /// then replays the still-unsettled row exactly once (crash/restart
+    /// ambiguity, distinguished from in-process retry).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn shutdown_during_settle_retry_then_reopen_replays() {
+        let dir = TempDir::new();
+        let p = provision(&dir.0, Capture::Full);
+        let fp = Some(FailpointConfig::first_n(Failpoint::SettleRejectOnce, 1));
+        let (port, app, serve_handle) = spawn_controlled_fp(&dir.0, fp, None).await;
+        let sink = spawn_sink().await;
+        ingest_logs(port, &p.token, 1);
+
+        let mut cfg = settle_cfg();
+        cfg.backoff_min = Duration::from_millis(1000);
+        cfg.backoff_max = Duration::from_millis(1000);
+
+        let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
+        let (tx, rx) = watch::channel(false);
+        let handle = tokio::spawn(consumer::run(
+            Signal::Logs,
+            app.logs().clone(),
+            app.authority().clone(),
+            url,
+            cfg,
+            rx,
+        ));
+
+        // Wait for the single dispatch; the settle is refused and the consumer
+        // is now backing off (1s) before retrying only the settle.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while sink.requests.load(Ordering::SeqCst) < 1 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(sink.requests.load(Ordering::SeqCst), 1);
+
+        // Bounded shutdown during the retry: exits promptly, never re-sends.
+        let _ = tx.send(true);
+        handle.await.unwrap();
+        assert_eq!(
+            sink.requests.load(Ordering::SeqCst),
+            1,
+            "no redispatch on shutdown"
+        );
+        // The batch is still unsettled (the settle was refused and not retried
+        // to completion before shutdown).
+        let batches = app.logs().read(0, usize::MAX).unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].outcome, None);
+
+        // Reopen without the failpoint: restart replay re-dispatches the
+        // unsettled batch once (crash/restart ambiguity — the only safe path
+        // after an in-process settle was interrupted by shutdown).
+        serve_handle.abort();
+        let _ = serve_handle.await; // drop the serve task's Arc
+        drop(app);
+        let app2 = Arc::new(App::open(&dir.0, Config::default()).unwrap());
+        let sink2 = spawn_sink().await;
+        let url2 = format!("http://127.0.0.1:{}/v1/logs", sink2.port);
+        let stats2 = run_to_drain(&app2, url2).await;
+        assert_eq!(
+            sink2.requests.load(Ordering::SeqCst),
+            1,
+            "restart replays the unsettled batch once"
+        );
+        assert_eq!(stats2.dispatched, 1);
+        assert_eq!(stats2.retired, 1);
+        assert!(drained(app2.logs().as_ref()));
+    }
+}
