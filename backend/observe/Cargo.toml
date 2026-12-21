@@ -25,6 +25,14 @@ serde_json = { version = "1", features = ["arbitrary_precision"] }
 sha2 = "0.10"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 
+[features]
+default = []
+# Enables deterministic process failpoints for the sink-consumer settle-retry
+# and fault tests (S2), forwarded to the ingest log. Off by default and in
+# release and benchmark builds; the ingest-log crate refuses a release build
+# with failpoints enabled.
+failpoints = ["observer-ingest-log/failpoints"]
+
 [dev-dependencies]
 flate2 = "1"
 observer-ingest-log = { path = "../ingest-log" }

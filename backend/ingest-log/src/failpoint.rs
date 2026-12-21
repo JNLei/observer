@@ -49,6 +49,11 @@ pub enum Failpoint {
     /// Inject a commit failure in the progress (retire/hold/checkpoint) path:
     /// the writer withholds success, rolls back and faults the partition.
     ProgressCommitError,
+    /// Inject a non-faulting settle refusal (`Full`) exactly once (or the
+    /// first N times with [`FailpointConfig::first_n`]). The partition stays
+    /// live, so the S2 consumer retries only the settle and never re-dispatches
+    /// after a known sink outcome.
+    SettleRejectOnce,
     /// Pause between the v1→v2 migration's classification and its COMMIT (kill
     /// window: either the whole migration is rolled back or it is complete).
     MigrateBeforeCommit,
@@ -68,6 +73,7 @@ impl Failpoint {
             "commit_error" => Failpoint::CommitError,
             "sync_error" => Failpoint::SyncError,
             "progress_commit_error" => Failpoint::ProgressCommitError,
+            "settle_reject_once" => Failpoint::SettleRejectOnce,
             "migrate_before_commit" => Failpoint::MigrateBeforeCommit,
             "migrate_after_commit" => Failpoint::MigrateAfterCommit,
             _ => return None,
@@ -84,6 +90,7 @@ impl Failpoint {
             Failpoint::CommitError => "commit_error",
             Failpoint::SyncError => "sync_error",
             Failpoint::ProgressCommitError => "progress_commit_error",
+            Failpoint::SettleRejectOnce => "settle_reject_once",
             Failpoint::MigrateBeforeCommit => "migrate_before_commit",
             Failpoint::MigrateAfterCommit => "migrate_after_commit",
         }
@@ -92,7 +99,10 @@ impl Failpoint {
     pub fn is_pause(self) -> bool {
         !matches!(
             self,
-            Failpoint::CommitError | Failpoint::SyncError | Failpoint::ProgressCommitError
+            Failpoint::CommitError
+                | Failpoint::SyncError
+                | Failpoint::ProgressCommitError
+                | Failpoint::SettleRejectOnce
         )
     }
 }
@@ -105,6 +115,11 @@ impl Failpoint {
 pub struct FailpointConfig {
     point: Failpoint,
     trigger_at: u64,
+    /// When > 0, error-class failpoints fire on occurrences 1..=reject_n
+    /// (repeatedly) instead of a single `trigger_at` occurrence. Pause
+    /// failpoints are unaffected in practice (the first trigger blocks until
+    /// SIGKILL).
+    reject_n: u64,
     barrier_dir: Option<PathBuf>,
     counter: Arc<AtomicU64>,
 }
@@ -115,6 +130,21 @@ impl FailpointConfig {
         Self {
             point,
             trigger_at,
+            reject_n: 0,
+            barrier_dir: None,
+            counter: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Trigger an error-class `point` on each of its first `n` occurrences,
+    /// then stop (deterministic "N refusals then recovery" for S2 settle
+    /// retry). For pause failpoints the first trigger already blocks, so this
+    /// is only meaningful for error failpoints.
+    pub fn first_n(point: Failpoint, n: u64) -> Self {
+        Self {
+            point,
+            trigger_at: 1,
+            reject_n: n,
             barrier_dir: None,
             counter: Arc::new(AtomicU64::new(0)),
         }
@@ -136,7 +166,12 @@ pub(crate) fn maybe_trigger(cfg: &Option<FailpointConfig>, point: Failpoint) -> 
         return Ok(());
     }
     let n = cfg.counter.fetch_add(1, Ordering::SeqCst) + 1;
-    if n != cfg.trigger_at {
+    let fire = if cfg.reject_n > 0 {
+        n <= cfg.reject_n
+    } else {
+        n == cfg.trigger_at
+    };
+    if !fire {
         return Ok(());
     }
     #[cfg(feature = "failpoints")]
@@ -163,6 +198,10 @@ fn trigger(cfg: &FailpointConfig, point: Failpoint) -> Result<()> {
         Failpoint::ProgressCommitError => Err(Error::new(
             ErrorKind::CommitFailed,
             "failpoint: injected progress commit failure",
+        )),
+        Failpoint::SettleRejectOnce => Err(Error::new(
+            ErrorKind::Full,
+            "failpoint: injected settle refusal",
         )),
         _ => {
             if let Some(dir) = &cfg.barrier_dir {
