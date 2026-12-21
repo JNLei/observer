@@ -3,6 +3,8 @@
 
 #![allow(dead_code)]
 
+pub mod attempt_sink;
+
 use observer_observe::{
     authority::{Action, Authority, Capture, CredentialConfig, Key, TenantConfig},
     ingest::App,

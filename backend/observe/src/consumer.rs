@@ -40,9 +40,9 @@ use http_body_util::Full;
 use hyper::{body::Incoming, client::conn::http1, header, Method, Request, Response, Uri};
 use hyper_util::rt::TokioIo;
 use observer_ingest_log::{
-    BatchState, Error as LogError, ErrorKind as LogErrorKind, IngestLog, Position, Settled,
-    Settlement, SqliteLog, StoredBatch, TenantId, TenantSeq, FLAG_AMBIGUOUS_ATTEMPT,
-    FLAG_POSSIBLY_IN_SINK,
+    AttemptId, AttemptIntent, BatchState, Error as LogError, ErrorKind as LogErrorKind, IngestLog,
+    Position, RegistryBinding, Settled, Settlement, SqliteLog, StoredAttempt, StoredBatch,
+    TenantId, TenantSeq, FLAG_AMBIGUOUS_ATTEMPT, FLAG_POSSIBLY_IN_SINK,
 };
 use opentelemetry_proto::tonic::collector::{
     logs::v1::ExportLogsServiceRequest, trace::v1::ExportTraceServiceRequest,
@@ -52,9 +52,18 @@ use opentelemetry_proto::tonic::common::v1::{
 };
 use prost::Message;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
+
+// Test-only consumer mutations for the S6b negative controls. Refuse to
+// compile a release build with the feature enabled, so a mutant can never reach
+// production (mirrors the ingest-log `failpoints` guard).
+#[cfg(all(feature = "test-mutants", not(debug_assertions)))]
+compile_error!(
+    "the `test-mutants` feature is for tests only and cannot be enabled in release builds"
+);
 
 /// Reserved record-attribute keys stamped by the I3b consumer (benchmark
 /// opt-in). The client can claim these, so the consumer always overwrites
@@ -84,6 +93,60 @@ impl Signal {
             Signal::Spans => "/v1/traces",
         }
     }
+}
+
+/// How a consumer accounts for sink delivery attempts (C16′, S6b).
+///
+/// `Legacy` is the default and preserves the pre-S6b behaviour byte-for-byte:
+/// no attempt header, no write-ahead intents, no orphan budget, no probe. A
+/// timeout frees the in-flight slot while sink work may continue (the S03
+/// non-conformance) — unchanged so existing defaults and owner-open policy are
+/// not disturbed (§8 P1).
+///
+/// `Probe` is opt-in and enables attempt identity, the write-ahead intent
+/// group, the orphan budget and the loopback control-socket probe. It is never
+/// selected by the production CLI; tests (and later S6e/S7) set it directly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AttemptAccounting {
+    /// Pre-S6b behaviour: no attempt identity, no intents, no probe.
+    #[default]
+    Legacy,
+    /// Attempt identity + intents + orphan budget, probed over the sink's
+    /// loopback-only control socket (`probe_addr`), same loopback trust domain
+    /// as the sink URL itself.
+    Probe {
+        /// The sink's control-socket address (`hello` / `resolve`).
+        probe_addr: SocketAddr,
+    },
+}
+
+/// Test-only consumer mutation for the S6b negative controls (§7). Only
+/// [`Mutant::None`] exists unless the `test-mutants` feature is enabled, so a
+/// normal (and release) build has no mutant branch; the feature is also
+/// compile-refused in release builds (mirrors `failpoints`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Mutant {
+    #[default]
+    None,
+    /// Never release an orphan, even on authoritative terminal evidence: the
+    /// charge is kept forever (`capacity_not_returned`).
+    #[cfg(feature = "test-mutants")]
+    NeverRelease,
+    /// Release an orphan on timeout without probe evidence
+    /// (`released_before_evidence`, possibly `concurrent_attempt`).
+    #[cfg(feature = "test-mutants")]
+    ReleaseOnTimeout,
+    /// Treat an `unknown` probe answer as terminal (`processed_after_release`).
+    #[cfg(feature = "test-mutants")]
+    UnknownAsTerminal,
+}
+
+/// The effective mutant in force. Without the `test-mutants` feature this is
+/// always [`Mutant::None`], so no mutant branch is compiled into a normal
+/// (including release) build.
+#[cfg(feature = "test-mutants")]
+fn cfg_mutant(cfg: &ConsumerConfig) -> Mutant {
+    cfg.mutant
 }
 
 /// Consumer tuning. Local-only; the defaults are the plan §4 starting bounds.
@@ -129,6 +192,24 @@ pub struct ConsumerConfig {
     /// narrow same-tick window the pending-settle filter guards (B2). Zero in
     /// production; never affects correctness, only test determinism.
     pub loop_latency: Duration,
+    /// Attempt-accounting mode (C16′, S6b). `Legacy` (default) keeps the
+    /// pre-S6b behaviour; `Probe` enables attempt identity, write-ahead
+    /// intents and the orphan budget.
+    pub attempt_accounting: AttemptAccounting,
+    /// Per-signal orphan budget (C16′). Bounds how many lost-reply attempts a
+    /// signal tracks beyond its in-flight slots before overflow stays charged
+    /// as in-flight.
+    pub orphan_max: usize,
+    /// Per-tenant orphan budget (C16′): one lost-reply attempt per lane, so a
+    /// hanging tenant cannot starve the other tenants.
+    pub orphan_per_tenant_max: usize,
+    /// Deadline for one probe (control-socket) call in `Probe` mode.
+    pub probe_timeout: Duration,
+    /// Test-only mutation (S6b negative controls). Present only under the
+    /// `test-mutants` feature; the effective mutant is `Mutant::None` in every
+    /// other build (see [`cfg_mutant`]).
+    #[cfg(feature = "test-mutants")]
+    pub mutant: Mutant,
 }
 
 impl Default for ConsumerConfig {
@@ -146,6 +227,12 @@ impl Default for ConsumerConfig {
             max_in_flight: 4,
             live_share_den: 4,
             loop_latency: Duration::ZERO,
+            attempt_accounting: AttemptAccounting::Legacy,
+            orphan_max: 8,
+            orphan_per_tenant_max: 2,
+            probe_timeout: Duration::from_secs(1),
+            #[cfg(feature = "test-mutants")]
+            mutant: Mutant::None,
         }
     }
 }
@@ -218,6 +305,20 @@ pub struct ConsumerStats {
     /// redispatch, never a cursor skip). The mark is durably retried before the
     /// ambiguous batch can be re-dispatched (S4b).
     pub mark_retries: u64,
+    /// Peak number of lost-reply attempts held in the orphan budget at once
+    /// (`Probe` mode). Updated on every admission; `None`-equivalent `0` in
+    /// `Legacy` mode.
+    pub orphan_peak: u64,
+    /// Peak `in_flight + orphans` (total outstanding attempts) at once
+    /// (`Probe` mode).
+    pub outstanding_peak: u64,
+    /// Peak per-tenant orphan count across all tenants (`Probe` mode).
+    pub tenant_orphan_peak: u64,
+    /// Peak concurrent in-flight dispatches (the `max_in_flight` cap), `Probe`
+    /// mode.
+    pub in_flight_peak: u64,
+    /// Peak overflow orphans still charged as in-flight, `Probe` mode.
+    pub overflow_peak: u64,
 }
 
 /// Drain one signal's log into its sink until `shutdown` flips true.
@@ -244,6 +345,56 @@ pub async fn run(
         cfg: &cfg,
         signal,
     };
+
+    // C16′: no mode may silently ignore prior outstanding attempts. Any durable
+    // intent here is from a prior epoch (this run draws a fresh one); full
+    // restart reconciliation is S6c, so fail closed rather than re-dispatch or
+    // ignore. This also covers a legacy run over a log a prior Probe run left
+    // intents in, and a probe run whose grouped `begin_attempts` commit was
+    // hidden by a fault (read back durable state after uncertainty, never retry
+    // blindly).
+    let stored = match load_attempts(&log).await {
+        Ok(stored) => stored,
+        Err(e) => {
+            run.stats.log_errors += 1;
+            run.stats.faulted += 1;
+            eprintln!(
+                "observe consumer {}: reading prior attempts faulted ({:?}); parking",
+                signal.name(),
+                e.kind
+            );
+            park_diagnostic(signal);
+            return run.stats;
+        }
+    };
+    if !stored.is_empty() {
+        run.stats.log_errors += 1;
+        run.stats.faulted += 1;
+        eprintln!(
+            "observe consumer {}: {} prior attempt intents on start; restart reconciliation (S6c) required — parking",
+            signal.name(),
+            stored.len()
+        );
+        park_diagnostic(signal);
+        return run.stats;
+    }
+    if let AttemptAccounting::Probe { probe_addr } = cfg.attempt_accounting {
+        // The probe shares the sink's loopback-only trust domain (§2): refuse a
+        // non-loopback probe address up front, before any connection.
+        if !probe_addr.ip().is_loopback() {
+            run.stats.log_errors += 1;
+            run.stats.faulted += 1;
+            eprintln!(
+                "observe consumer {}: non-loopback probe address {}; parking",
+                signal.name(),
+                probe_addr
+            );
+            park_diagnostic(signal);
+            return run.stats;
+        }
+        // Draw a fresh epoch (re-drawn on collision with a stored intent).
+        sched.sequencer = Some(AttemptSequencer::new(&stored));
+    }
 
     loop {
         if *shutdown.borrow() {
@@ -366,6 +517,15 @@ pub async fn run(
             run.stats.log_errors += 1;
         }
 
+        // Attempt probe (Probe mode): apply any completed reply, then fire the
+        // next call (hello or resolve) when due. Never blocks the loop.
+        if drive_probe(&ctx, &mut run, &mut sched).await == Flow::Park {
+            run.stats.faulted += 1;
+            park_diagnostic(signal);
+            sched.in_flight.abort_all();
+            return run.stats;
+        }
+
         // Wait for the next event: a result, shutdown, or the earliest timer.
         // The timer tick re-runs `sync_tenants` + `fill`, so newly ingested
         // batches (and tenants leaving backoff) are discovered even while
@@ -404,6 +564,17 @@ pub async fn run(
         }
     }
     sched.in_flight.abort_all();
+    finish(run, &sched)
+}
+
+/// Copy the peak accounting into the returned stats (Probe-mode bounds
+/// evidence), then return.
+fn finish(mut run: Run, sched: &Sched) -> ConsumerStats {
+    run.stats.orphan_peak = sched.orphan_peak as u64;
+    run.stats.outstanding_peak = sched.outstanding_peak as u64;
+    run.stats.tenant_orphan_peak = sched.tenant_orphan_peak as u64;
+    run.stats.in_flight_peak = sched.in_flight_peak as u64;
+    run.stats.overflow_peak = sched.overflow_peak as u64;
     run.stats
 }
 
@@ -701,6 +872,8 @@ struct DispatchResult {
     batch_id: [u8; 16],
     /// The lane (`LANE_OLD`/`LANE_LIVE`) this batch was dispatched from.
     lane: usize,
+    /// Attempt identity under which this dispatch ran; `None` in `Legacy` mode.
+    attempt: Option<AttemptId>,
     outcome: Outcome,
 }
 
@@ -713,6 +886,179 @@ struct BatchRef {
     batch_id: [u8; 16],
     /// The lane (`LANE_OLD`/`LANE_LIVE`) this batch was dispatched from.
     lane: usize,
+}
+
+/// Attempt-identity header name. The consumer sets this itself; the sink reads
+/// attempt identity **only** from it, never from telemetry attributes.
+pub const ATTEMPT_HEADER: &str = "x-observer-attempt";
+
+/// Wire form of an [`AttemptId`]: `<epoch:016x>-<counter>`.
+pub fn attempt_wire(id: AttemptId) -> String {
+    format!("{:016x}-{}", id.epoch, id.counter)
+}
+
+/// Parse the wire form back into an [`AttemptId`] (used by the test double to
+/// key its registry). `None` on a malformed or mismatched token.
+pub fn parse_attempt_wire(s: &str) -> Option<AttemptId> {
+    let (epoch, counter) = s.split_once('-')?;
+    let epoch = u64::from_str_radix(epoch, 16).ok()?;
+    let counter = counter.parse::<u64>().ok()?;
+    Some(AttemptId { epoch, counter })
+}
+
+/// Per-run attempt identity (C16′). `epoch` is random per consumer start and
+/// per signal, re-drawn when it collides with a stored intent; `counter` is
+/// monotonic in memory within the epoch. The pair is globally unique for the
+/// lifetime of the log.
+struct AttemptSequencer {
+    epoch: u64,
+    counter: u64,
+}
+
+impl AttemptSequencer {
+    /// Draw a fresh epoch that matches no stored intent epoch (re-draw on
+    /// collision, so a restarted consumer can never reuse a prior attempt id).
+    fn new(stored: &[StoredAttempt]) -> AttemptSequencer {
+        loop {
+            let mut bytes = [0u8; 8];
+            // A failure to draw randomness must not silently reuse an epoch:
+            // fall back to `now_ns` mixed with the pid, which is still unique
+            // enough in practice but never an attacker-controllable repeat.
+            if getrandom::fill(&mut bytes).is_err() {
+                let mixed = crate::now_ns() as u64 ^ std::process::id() as u64;
+                bytes = mixed.to_le_bytes();
+            }
+            let epoch = u64::from_le_bytes(bytes);
+            if !stored.iter().any(|a| a.attempt.epoch == epoch) {
+                return AttemptSequencer { epoch, counter: 0 };
+            }
+        }
+    }
+
+    fn next(&mut self) -> AttemptId {
+        let id = AttemptId {
+            epoch: self.epoch,
+            counter: self.counter,
+        };
+        self.counter += 1;
+        id
+    }
+}
+
+/// One probe (control-socket) answer for a single attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbeAnswer {
+    /// Still processing at the sink: keep the charge, never redispatch.
+    Open,
+    /// The sink committed (a lost reply after commit): settle locally with the
+    /// reported rejected count, zero redispatch.
+    Committed { rejected: u64 },
+    /// Terminated without effect (`--max-handle-ms` aborted): release the
+    /// charge, eligible for redispatch after tenant backoff.
+    Aborted,
+    /// Never reached / fenced: release the charge, eligible for redispatch.
+    Refused,
+    /// The registry does not recognise this id and it could not be trusted
+    /// (mismatch): keep the charge, do not release, do not redispatch.
+    Unknown,
+}
+
+/// Result of one probe (control-socket) call.
+struct ProbeReply {
+    /// `hello` outcome, when a `hello` was requested. `Ok(id)` is the sink's
+    /// registry id; `Err(())` is an unreachable/malformed/mismatched hello.
+    hello: Option<std::result::Result<[u8; 16], ()>>,
+    /// Per-attempt answers for the `resolve` carried by the call.
+    answers: HashMap<AttemptId, ProbeAnswer>,
+    /// The socket was unreachable (connect/read/write failed): back off and
+    /// retry; nothing here is evidence.
+    unreachable: bool,
+}
+
+/// One lost-reply attempt tracked by the orphan set (C16′).
+#[derive(Clone, Copy)]
+struct OrphanEntry {
+    b: BatchRef,
+    /// The probe has confirmed this attempt is still `open` at the sink.
+    seen_open: bool,
+    /// Overflow: the orphan budget (signal or per-tenant) was full when this
+    /// attempt went ambiguous, so it stays charged as in-flight (tenant slot
+    /// and the global in-flight count remain occupied).
+    charged_in_flight: bool,
+}
+
+/// The orphan set (C16′): every outstanding lost-reply attempt, bounded by the
+/// per-signal and per-tenant caps. `per_tenant` counts only the attempts that
+/// fit the orphan budget (not overflow), so the per-tenant cap of
+/// [`ConsumerConfig::orphan_per_tenant_max`] is enforced against real orphans.
+struct Orphans {
+    by_attempt: HashMap<AttemptId, OrphanEntry>,
+}
+
+impl Orphans {
+    fn new() -> Self {
+        Self {
+            by_attempt: HashMap::new(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.by_attempt.len()
+    }
+
+    /// Number of attempts occupying the orphan budget (not overflow).
+    fn orphaned_count(&self) -> usize {
+        self.by_attempt
+            .values()
+            .filter(|e| !e.charged_in_flight)
+            .count()
+    }
+
+    /// Number of overflow attempts still charged as in-flight.
+    fn overflow_count(&self) -> usize {
+        self.by_attempt
+            .values()
+            .filter(|e| e.charged_in_flight)
+            .count()
+    }
+
+    /// Non-overflow orphan count for one tenant (the per-tenant cap).
+    fn tenant_orphaned(&self, tenant: TenantId) -> usize {
+        self.by_attempt
+            .values()
+            .filter(|e| !e.charged_in_flight && e.b.tenant == tenant)
+            .count()
+    }
+
+    /// Whether `position` is an outstanding orphan for `tenant`, identified by
+    /// its **position**, not by the lane it was dispatched from (N2). After an
+    /// outage re-floor a live-lane orphan's row moves into the old-lane range,
+    /// so the blocked head must be found by position; a lane-label check would
+    /// leave the former lane reading the orphan as a fresh candidate and
+    /// `begin_attempts` would then refuse the whole tick with `Conflict`.
+    fn position_orphaned(&self, tenant: TenantId, position: Position) -> bool {
+        self.by_attempt
+            .values()
+            .any(|e| e.b.tenant == tenant && e.b.position == position)
+    }
+
+    fn get(&self, id: &AttemptId) -> Option<&OrphanEntry> {
+        self.by_attempt.get(id)
+    }
+
+    fn insert(&mut self, id: AttemptId, e: OrphanEntry) {
+        self.by_attempt.insert(id, e);
+    }
+
+    fn remove(&mut self, id: &AttemptId) -> Option<OrphanEntry> {
+        self.by_attempt.remove(id)
+    }
+
+    fn mark_seen_open(&mut self, id: &AttemptId) {
+        if let Some(e) = self.by_attempt.get_mut(id) {
+            e.seen_open = true;
+        }
+    }
 }
 
 /// Immutable per-run dispatch context, bundled so the helpers stay under the
@@ -949,6 +1295,26 @@ struct Sched {
     mark_backoff: Duration,
     /// The S1 re-floor gate (E1-E7).
     gate: RefloorGate,
+    /// Attempt identity in `Probe` mode; `None` in `Legacy` mode (no intents,
+    /// no header, no orphan budget).
+    sequencer: Option<AttemptSequencer>,
+    /// Lost-reply attempts still outstanding at the sink (C16′).
+    orphans: Orphans,
+    /// A successful `hello` bound this epoch's registry (`true` once done).
+    /// Cleared on a registry-id mismatch, which blocks fresh dispatch.
+    hello_done: bool,
+    /// The in-flight probe (control-socket) call, if any; at most one.
+    probe_in_flight: Option<oneshot::Receiver<ProbeReply>>,
+    /// Earliest instant the next probe may fire.
+    probe_until: Instant,
+    /// Backoff between probe calls, growing while the probe is unavailable.
+    probe_backoff: Duration,
+    /// Peak accounting (Probe mode), exposed on shutdown for the bounds tests.
+    orphan_peak: usize,
+    outstanding_peak: usize,
+    tenant_orphan_peak: usize,
+    in_flight_peak: usize,
+    overflow_peak: usize,
 }
 
 impl Sched {
@@ -964,16 +1330,53 @@ impl Sched {
             settle_backoff: cfg.backoff_min,
             mark_backoff: cfg.backoff_min,
             gate: RefloorGate::default(),
+            sequencer: None,
+            orphans: Orphans::new(),
+            hello_done: false,
+            probe_in_flight: None,
+            probe_until: Instant::now(),
+            probe_backoff: cfg.backoff_min,
+            orphan_peak: 0,
+            outstanding_peak: 0,
+            tenant_orphan_peak: 0,
+            in_flight_peak: 0,
+            overflow_peak: 0,
         }
     }
 
-    fn in_flight_len(&self) -> usize {
-        self.in_flight.len()
+    /// Record the current orphan/outstanding accounting against the peaks
+    /// (Probe mode bounds evidence). Call after any admission/release.
+    fn note_peaks(&mut self) {
+        self.outstanding_peak = self.outstanding_peak.max(self.outstanding_len());
+        self.orphan_peak = self.orphan_peak.max(self.orphans.orphaned_count());
+        self.in_flight_peak = self.in_flight_peak.max(self.in_flight.len());
+        self.overflow_peak = self.overflow_peak.max(self.orphans.overflow_count());
+        let mut counts: HashMap<TenantId, usize> = HashMap::new();
+        for e in self.orphans.by_attempt.values() {
+            if !e.charged_in_flight {
+                *counts.entry(e.b.tenant).or_insert(0) += 1;
+            }
+        }
+        self.tenant_orphan_peak = self
+            .tenant_orphan_peak
+            .max(counts.values().copied().max().unwrap_or(0));
+    }
+
+    /// In-flight accounting in `Probe` mode: running dispatch tasks plus the
+    /// overflow orphans that stay charged as in-flight. In `Legacy` mode this
+    /// is just the running tasks (no orphans exist).
+    fn charged_in_flight_len(&self) -> usize {
+        self.in_flight.len() + self.orphans.overflow_count()
+    }
+
+    /// Total outstanding attempts (`in_flight + orphans == |attempts|`).
+    fn outstanding_len(&self) -> usize {
+        self.in_flight.len() + self.orphans.len()
     }
 
     /// The earliest instant the loop must wake: the poll interval, an outage
-    /// timer, or a tenant's backoff deadline. Never in the past (a past
-    /// deadline would spin).
+    /// timer, a tenant's backoff deadline, or the next probe time. Never in
+    /// the past (a past deadline would spin).
     fn earliest_wake(&self, poll: Duration) -> Instant {
         let now = Instant::now();
         let mut wake = now + poll;
@@ -984,6 +1387,9 @@ impl Sched {
             if t.backoff_until > now {
                 wake = wake.min(t.backoff_until);
             }
+        }
+        if self.probe_until > now {
+            wake = wake.min(self.probe_until);
         }
         wake.max(now)
     }
@@ -1028,10 +1434,13 @@ impl Sched {
         Ok(())
     }
 
-    /// Whether dispatching a new batch would overflow the reserved pending
-    /// capacity (C11): every in-flight result must have room in `pending_settle`.
-    fn pending_room(&self, cfg: &ConsumerConfig) -> bool {
-        self.pending.len() + self.in_flight_len() < cfg.pending_settle_max
+    /// Whether dispatching `extra` more batches would overflow the reserved
+    /// pending capacity (C11): every in-flight result must have room in
+    /// `pending_settle`. In `Probe` mode orphans are charged too (C16′): a
+    /// probe-found `committed` settles and needs reserved room, so
+    /// `pending + in_flight + orphans + extra` must stay below the bound.
+    fn pending_room(&self, cfg: &ConsumerConfig, extra: usize) -> bool {
+        self.pending.len() + self.outstanding_len() + extra < cfg.pending_settle_max
     }
 
     /// Capture every tenant's current high-water mark (its `tenant_usage.seq`)
@@ -1395,6 +1804,18 @@ async fn prepare(
     Prepare::Dispatch { request }
 }
 
+/// One batch ready to dispatch this tick (identity + prepared request, without
+/// an attempt id yet). Collected first so `Probe` mode can commit the whole
+/// tick's write-ahead intents in one `begin_attempts` before any send.
+struct Candidate {
+    tenant: TenantId,
+    lane: usize,
+    position: Position,
+    tenant_seq: TenantSeq,
+    batch_id: [u8; 16],
+    request: Vec<u8>,
+}
+
 /// Dispatch up to `limit` batches, round-robin over eligible tenants (S4d).
 /// Each tenant keeps strict FIFO *within* each of its two lanes and has at most
 /// one batch in flight across both; the total in-flight never exceeds
@@ -1402,17 +1823,31 @@ async fn prepare(
 /// known outcome is never dropped (C11). When both lanes have a ready head the
 /// tenant alternates `old, old, old, live` (live share 1/`live_share_den`);
 /// a single ready lane is taken regardless (work-conserving).
+///
+/// In `Probe` mode the tick's intents are committed durably **before any send**
+/// (one `begin_attempts` for the whole tick — S6a), so a crash can never leave
+/// a send whose intent was not already durable.
 async fn fill(ctx: &Ctx<'_>, run: &mut Run, sched: &mut Sched, limit: usize) -> Flow {
+    let probe = matches!(ctx.cfg.attempt_accounting, AttemptAccounting::Probe { .. });
+    // Probe mode: no dispatch before the registry `hello` succeeded this epoch.
+    if probe && !sched.hello_done {
+        return Flow::Continue;
+    }
+
     let n = sched.rr.len();
-    let mut dispatched = 0usize;
+    let mut candidates: Vec<Candidate> = Vec::new();
+    let budget = ctx.cfg.max_in_flight.max(1);
     for _ in 0..n {
-        if dispatched >= limit {
+        if candidates.len() >= limit {
             break;
         }
-        if sched.in_flight_len() >= ctx.cfg.max_in_flight.max(1) {
+        // The in-flight cap and the settle-room reservation must account for
+        // the candidates already collected but not yet spawned (spawning is
+        // deferred until after the durable `begin_attempts` group).
+        if sched.charged_in_flight_len() + candidates.len() >= budget {
             break;
         }
-        if !sched.pending_room(ctx.cfg) {
+        if !sched.pending_room(ctx.cfg, candidates.len()) {
             break;
         }
         let tenant = match sched.rr.pop_front() {
@@ -1455,16 +1890,21 @@ async fn fill(ctx: &Ctx<'_>, run: &mut Run, sched: &mut Sched, limit: usize) -> 
                 continue;
             }
         };
-        // Exclude any head whose known outcome is still pending a local settle
-        // (B2): after a re-floor a deferred live-lane row can fall into the old
-        // lane's range, and it must never be re-read for dispatch while its
-        // settle is outstanding (drain_pending settles it next tick).
-        let old_batch = old_head
-            .into_iter()
-            .find(|b| b.tenant_seq <= floor && !sched.pending.contains(b.position));
-        let live_batch = live_head
-            .into_iter()
-            .find(|b| !sched.pending.contains(b.position));
+        // Exclude, without advancing the cursor, any head whose position is an
+        // outstanding orphan (B2/N2): an orphan blocks only its own head row,
+        // found by position so a re-floored live-lane orphan blocks the old
+        // lane's head without freezing the former lane, and the other lane
+        // proceeds. Also exclude any head whose known outcome is still pending
+        // a local settle (drain_pending settles it next tick).
+        let old_batch = old_head.into_iter().find(|b| {
+            b.tenant_seq <= floor
+                && !sched.pending.contains(b.position)
+                && !sched.orphans.position_orphaned(tenant, b.position)
+        });
+        let live_batch = live_head.into_iter().find(|b| {
+            !sched.pending.contains(b.position)
+                && !sched.orphans.position_orphaned(tenant, b.position)
+        });
 
         let (batch, lane) = match (old_batch, live_batch) {
             (Some(o), Some(l)) => {
@@ -1485,27 +1925,14 @@ async fn fill(ctx: &Ctx<'_>, run: &mut Run, sched: &mut Sched, limit: usize) -> 
 
         match prepare(ctx.signal, ctx.log, ctx.authority, ctx.cfg, &batch, run).await {
             Prepare::Dispatch { request } => {
-                let url = ctx.sink_url.to_string();
-                let timeout = ctx.cfg.request_timeout;
-                let max_bytes = ctx.cfg.max_response_bytes;
-                let pos = batch.position;
-                let seq = batch.tenant_seq;
-                let bid = batch.batch_id;
-                sched.in_flight.spawn(async move {
-                    let outcome = dispatch_once(&url, &request, timeout, max_bytes).await;
-                    DispatchResult {
-                        tenant,
-                        position: pos,
-                        tenant_seq: seq,
-                        batch_id: bid,
-                        lane,
-                        outcome,
-                    }
+                candidates.push(Candidate {
+                    tenant,
+                    lane,
+                    position: batch.position,
+                    tenant_seq: batch.tenant_seq,
+                    batch_id: batch.batch_id,
+                    request,
                 });
-                if let Some(s) = sched.tenants.get_mut(&tenant) {
-                    s.in_flight = Some(pos);
-                }
-                dispatched += 1;
             }
             Prepare::Skip => {
                 // E5: a held or revoked head (or one settled in a prior run)
@@ -1535,12 +1962,432 @@ async fn fill(ctx: &Ctx<'_>, run: &mut Run, sched: &mut Sched, limit: usize) -> 
             }
         }
     }
+
+    // Probe mode: commit the whole tick's intents durably before any send.
+    let mut ready: Vec<(Candidate, AttemptId)> = Vec::with_capacity(candidates.len());
+    if probe {
+        let max_outstanding = ctx.cfg.orphan_max + ctx.cfg.max_in_flight;
+        for c in candidates {
+            let id = sched
+                .sequencer
+                .as_mut()
+                .expect("sequencer set in Probe mode")
+                .next();
+            ready.push((c, id));
+        }
+        let intents: Vec<AttemptIntent> = ready
+            .iter()
+            .map(|(c, id)| AttemptIntent {
+                attempt: *id,
+                position: c.position,
+                batch_id: c.batch_id,
+                tenant: c.tenant,
+            })
+            .collect();
+        match begin_attempts(ctx.log, &intents, max_outstanding).await {
+            Ok(()) => {}
+            // Non-faulting refusal: nothing was written (all-or-nothing). The
+            // batch stays at its lane head and is re-read next tick; never send
+            // without a durable intent, never retry blindly.
+            Err(e) if matches!(e.kind, LogErrorKind::AttemptBudget | LogErrorKind::Conflict) => {
+                run.stats.log_errors += 1;
+                eprintln!(
+                    "observe consumer {}: begin_attempts refused ({:?}); re-reading next tick",
+                    ctx.signal.name(),
+                    e.kind
+                );
+                return Flow::Continue;
+            }
+            Err(e) => {
+                run.stats.log_errors += 1;
+                eprintln!(
+                    "observe consumer {}: begin_attempts faulted ({:?}); parking until restart",
+                    ctx.signal.name(),
+                    e.kind
+                );
+                return Flow::Park;
+            }
+        }
+    } else {
+        for c in candidates {
+            ready.push((
+                c,
+                AttemptId {
+                    epoch: 0,
+                    counter: 0,
+                },
+            ));
+        }
+    }
+
+    for (c, attempt) in ready {
+        let url = ctx.sink_url.to_string();
+        let timeout = ctx.cfg.request_timeout;
+        let max_bytes = ctx.cfg.max_response_bytes;
+        let attempt = if probe { Some(attempt) } else { None };
+        let pos = c.position;
+        let seq = c.tenant_seq;
+        let bid = c.batch_id;
+        let lane = c.lane;
+        let tenant = c.tenant;
+        sched.in_flight.spawn(async move {
+            let outcome = dispatch_once(&url, &c.request, timeout, max_bytes, attempt).await;
+            DispatchResult {
+                tenant,
+                position: pos,
+                tenant_seq: seq,
+                batch_id: bid,
+                lane,
+                attempt,
+                outcome,
+            }
+        });
+        if let Some(s) = sched.tenants.get_mut(&tenant) {
+            s.in_flight = Some(pos);
+        }
+    }
+    sched.note_peaks();
+    Flow::Continue
+}
+
+/// Clear one tenant's in-flight slot (its attempt is no longer outstanding).
+fn clear_slot(sched: &mut Sched, tenant: TenantId) {
+    if let Some(s) = sched.tenants.get_mut(&tenant) {
+        s.in_flight = None;
+    }
+}
+
+/// Remove a resolved orphan and free its tenant slot **only if it was still
+/// charged as in-flight** (overflow). A non-overflow orphan freed the tenant's
+/// active-dispatch slot at admission (the tenant's other lane may be actively
+/// dispatching), so clearing it here would wipe a concurrent dispatch.
+fn remove_orphan(sched: &mut Sched, id: &AttemptId) {
+    if let Some(e) = sched.orphans.remove(id) {
+        if e.charged_in_flight {
+            clear_slot(sched, e.b.tenant);
+        }
+    }
+}
+
+/// Admit a lost-reply attempt into the orphan set (C16′). If the per-signal or
+/// per-tenant orphan budget is full, the attempt stays charged as in-flight
+/// (overflow): the tenant slot and the global in-flight count stay occupied.
+/// Otherwise the orphan blocks only its own lane head, so the tenant's active
+/// dispatch slot is freed and its other lane can proceed (work-conserving).
+/// Idempotent: an already-tracked id is left unchanged (a re-admission during
+/// a deferred release must not re-count it).
+fn admit_orphan(sched: &mut Sched, cfg: &ConsumerConfig, id: AttemptId, b: BatchRef) {
+    if sched.orphans.get(&id).is_some() {
+        return;
+    }
+    let overflow = sched.orphans.orphaned_count() >= cfg.orphan_max
+        || sched.orphans.tenant_orphaned(b.tenant) >= cfg.orphan_per_tenant_max;
+    sched.orphans.insert(
+        id,
+        OrphanEntry {
+            b,
+            seen_open: false,
+            charged_in_flight: overflow,
+        },
+    );
+    if !overflow {
+        clear_slot(sched, b.tenant);
+    }
+    sched.note_peaks();
+}
+
+/// Result of a durable attempt release ([`end_attempts`]).
+enum Release {
+    /// The intent is gone; the tenant slot was freed.
+    Released,
+    /// A non-faulting refusal kept the intent: the charge is kept and the
+    /// attempt re-admitted so the probe re-resolves it (never re-dispatch
+    /// while the intent is durable, never release without evidence).
+    Deferred,
+    /// The partition faulted: park.
+    Fault,
+}
+
+/// Durably release one attempt on terminal-without-commit evidence (`aborted`
+/// or `refused`, or a live non-commit reply). On success the intent is gone and
+/// the tenant slot is freed; on a non-faulting refusal the charge is kept and
+/// the attempt re-admitted to the orphan set.
+async fn release_attempt(
+    ctx: &Ctx<'_>,
+    run: &mut Run,
+    sched: &mut Sched,
+    id: AttemptId,
+    b: BatchRef,
+) -> Release {
+    // A live attempt (no orphan entry yet) and an overflow orphan both occupy
+    // the tenant's active-dispatch slot; a non-overflow orphan does not (it
+    // freed the slot at admission), so it must not be cleared here or it would
+    // wipe a concurrent dispatch on the tenant's other lane.
+    let charged = sched
+        .orphans
+        .get(&id)
+        .map(|e| e.charged_in_flight)
+        .unwrap_or(true);
+    match end_attempts(ctx.log, &[id]).await {
+        Ok(_) => {
+            sched.orphans.remove(&id);
+            if charged {
+                clear_slot(sched, b.tenant);
+            }
+            sched.note_peaks();
+            Release::Released
+        }
+        Err(e) if is_non_faulting(e.kind) => {
+            run.stats.settle_retries += 1;
+            eprintln!(
+                "observe consumer {}: attempt release refused ({:?}); keeping the charge",
+                ctx.signal.name(),
+                e.kind
+            );
+            admit_orphan(sched, ctx.cfg, id, b);
+            Release::Deferred
+        }
+        Err(e) => {
+            run.stats.log_errors += 1;
+            eprintln!(
+                "observe consumer {}: attempt release faulted ({:?}); parking until restart",
+                ctx.signal.name(),
+                e.kind
+            );
+            Release::Fault
+        }
+    }
+}
+
+/// Apply one probe answer to an outstanding orphan (C16′). Only matching,
+/// still-outstanding attempt ids are acted on; stale answers are ignored.
+/// Returns [`Flow::Park`] only on a settle/release fault.
+async fn apply_evidence(
+    ctx: &Ctx<'_>,
+    run: &mut Run,
+    sched: &mut Sched,
+    id: AttemptId,
+    ans: ProbeAnswer,
+) -> Flow {
+    let entry = match sched.orphans.get(&id) {
+        Some(&e) => e,
+        None => return Flow::Continue, // stale answer: attempt already resolved
+    };
+    match ans {
+        ProbeAnswer::Open => {
+            // Still processing: keep the charge, never redispatch.
+            sched.orphans.mark_seen_open(&id);
+            Flow::Continue
+        }
+        ProbeAnswer::Committed { rejected } => {
+            #[cfg(feature = "test-mutants")]
+            if cfg_mutant(ctx.cfg) == Mutant::NeverRelease {
+                // Mutant: never release, even on authoritative commit evidence.
+                sched.orphans.mark_seen_open(&id);
+                return Flow::Continue;
+            }
+            // Authoritative terminal evidence: settle locally exactly once,
+            // zero redispatch. A committed attempt is never retried.
+            let b = entry.b;
+            let flags = if rejected == 0 {
+                run.retry.record_success(b.tenant, b.position)
+            } else {
+                run.retry.record_terminal_non_success(b.position)
+            };
+            if rejected != 0 {
+                quarantine_diagnostic(ctx.signal, b.tenant, b.position, "partial", Some(rejected));
+            }
+            // E5: a committed partial head discards any deferral it witnesses.
+            sched.gate.resolved_non_success(b.position);
+            remove_orphan(sched, &id);
+            sched.note_peaks();
+            let settlement = if rejected == 0 {
+                Settlement::accepted()
+            } else {
+                Settlement::partial(rejected)
+            }
+            .with_flags(flags)
+            .with_attempt(id);
+            let so = apply_settle(
+                ctx.log,
+                b.position,
+                b.batch_id,
+                b.tenant_seq,
+                settlement,
+                ctx.signal,
+                run,
+            )
+            .await;
+            apply_settle_outcome(sched, b.tenant, b.lane, so)
+        }
+        ProbeAnswer::Aborted | ProbeAnswer::Refused => {
+            #[cfg(feature = "test-mutants")]
+            if cfg_mutant(ctx.cfg) == Mutant::NeverRelease {
+                // Mutant: keep the charge forever.
+                return Flow::Continue;
+            }
+            // Terminated without effect: release the charge, eligible again
+            // (same record IDs) after tenant backoff. FIFO is preserved (the
+            // head is never skipped) and flags are never cleared.
+            let b = entry.b;
+            match release_attempt(ctx, run, sched, id, b).await {
+                Release::Released => {
+                    if let Some(s) = sched.tenants.get_mut(&b.tenant) {
+                        s.backoff_for(ctx.cfg, Instant::now(), None);
+                    }
+                    Flow::Continue
+                }
+                Release::Deferred => Flow::Continue,
+                Release::Fault => Flow::Park,
+            }
+        }
+        ProbeAnswer::Unknown => {
+            #[cfg(feature = "test-mutants")]
+            if cfg_mutant(ctx.cfg) == Mutant::UnknownAsTerminal {
+                // Mutant: treat an untrusted `unknown` as terminal — release
+                // and redispatch, which lets a late arrival be processed after
+                // release.
+                let b = entry.b;
+                return match release_attempt(ctx, run, sched, id, b).await {
+                    Release::Released => {
+                        if let Some(s) = sched.tenants.get_mut(&b.tenant) {
+                            s.backoff_for(ctx.cfg, Instant::now(), None);
+                        }
+                        Flow::Continue
+                    }
+                    Release::Deferred => Flow::Continue,
+                    Release::Fault => Flow::Park,
+                };
+            }
+            // Untrusted (registry mismatch / never recognised): keep the charge
+            // (§8 P3); never release and never redispatch.
+            Flow::Continue
+        }
+    }
+}
+
+/// Apply a completed probe reply: verify the registry from the `hello` carried
+/// on the **same connection** as this reply's `resolve` (B1), then act on each
+/// `resolve` answer. Every probe call re-verifies the registry, so a wiped or
+/// replaced sink database makes that call's answers untrusted — the charges are
+/// kept and dispatch stops (no release, retry or fresh dispatch on mismatch).
+async fn apply_probe_reply(
+    ctx: &Ctx<'_>,
+    run: &mut Run,
+    sched: &mut Sched,
+    reply: ProbeReply,
+) -> Flow {
+    if reply.unreachable {
+        run.stats.log_errors += 1;
+        sched.probe_backoff = grow_backoff(sched.probe_backoff, ctx.cfg.backoff_max);
+        sched.probe_until = Instant::now() + sched.probe_backoff;
+        return Flow::Continue;
+    }
+    // `probe_sink` always sends `hello` first, so a non-unreachable reply must
+    // carry a registry id. Malformed or mismatched: keep all charges, back off,
+    // and never trust the accompanying `resolve` answers.
+    let id = match reply.hello {
+        Some(Ok(id)) => id,
+        Some(Err(())) | None => {
+            run.stats.log_errors += 1;
+            sched.probe_backoff = grow_backoff(sched.probe_backoff, ctx.cfg.backoff_max);
+            sched.probe_until = Instant::now() + sched.probe_backoff;
+            return Flow::Continue;
+        }
+    };
+    match bind_attempt_registry(ctx.log, id).await {
+        Ok(RegistryBinding::Bound | RegistryBinding::Matches) => {
+            sched.hello_done = true;
+        }
+        Ok(RegistryBinding::Mismatch) => {
+            // A wiped/changed sink database. "Never seen" no longer implies
+            // "never processed", so this reply's answers are untrusted: keep
+            // every charge, block fresh dispatch (fail closed, P3), and back
+            // off. Only an operator release or a matching registry resumes.
+            sched.hello_done = false;
+            run.stats.log_errors += 1;
+            eprintln!(
+                "observe consumer {}: sink registry id mismatch; keeping attempt charges and stopping dispatch",
+                ctx.signal.name()
+            );
+            sched.probe_backoff = grow_backoff(sched.probe_backoff, ctx.cfg.backoff_max);
+            sched.probe_until = Instant::now() + sched.probe_backoff;
+            return Flow::Continue;
+        }
+        Err(_) => {
+            run.stats.log_errors += 1;
+            sched.probe_backoff = grow_backoff(sched.probe_backoff, ctx.cfg.backoff_max);
+            sched.probe_until = Instant::now() + sched.probe_backoff;
+            return Flow::Continue;
+        }
+    }
+    for (id, ans) in reply.answers {
+        if let Flow::Park = apply_evidence(ctx, run, sched, id, ans).await {
+            return Flow::Park;
+        }
+    }
+    // Successful probe: reset backoff; keep probing while orphans remain.
+    sched.probe_backoff = ctx.cfg.backoff_min;
+    sched.probe_until = Instant::now() + ctx.cfg.backoff_min;
+    Flow::Continue
+}
+
+/// Fire the next probe call when due, and apply any completed reply. At most
+/// one probe call is in flight per signal. Every call carries `hello` plus any
+/// outstanding `resolve` ids on the same connection (B1).
+async fn drive_probe(ctx: &Ctx<'_>, run: &mut Run, sched: &mut Sched) -> Flow {
+    // Apply a completed reply, if any.
+    if let Some(mut rx) = sched.probe_in_flight.take() {
+        match rx.try_recv() {
+            Ok(reply) => {
+                if let Flow::Park = apply_probe_reply(ctx, run, sched, reply).await {
+                    return Flow::Park;
+                }
+            }
+            Err(oneshot::error::TryRecvError::Empty) => {
+                sched.probe_in_flight = Some(rx);
+                return Flow::Continue;
+            }
+            Err(oneshot::error::TryRecvError::Closed) => {
+                // The probe task dropped (should not happen): treat as
+                // unreachable and back off.
+                run.stats.log_errors += 1;
+                sched.probe_backoff = grow_backoff(sched.probe_backoff, ctx.cfg.backoff_max);
+                sched.probe_until = Instant::now() + sched.probe_backoff;
+                return Flow::Continue;
+            }
+        }
+    }
+    if sched.probe_in_flight.is_some() {
+        return Flow::Continue;
+    }
+    let probe_addr = match ctx.cfg.attempt_accounting {
+        AttemptAccounting::Probe { probe_addr } => probe_addr,
+        AttemptAccounting::Legacy => return Flow::Continue,
+    };
+    let now = Instant::now();
+    if now < sched.probe_until {
+        return Flow::Continue;
+    }
+    let ids: Vec<AttemptId> = sched.orphans.by_attempt.keys().copied().collect();
+    if sched.hello_done && ids.is_empty() {
+        return Flow::Continue; // nothing outstanding to resolve
+    }
+    let (tx, rx) = oneshot::channel();
+    let timeout = ctx.cfg.probe_timeout;
+    tokio::spawn(async move {
+        let reply = probe_sink(probe_addr, timeout, &ids).await;
+        let _ = tx.send(reply);
+    });
+    sched.probe_in_flight = Some(rx);
+    // Do not re-fire while in flight; the reply resets the interval.
+    sched.probe_until = now + timeout + ctx.cfg.backoff_min;
     Flow::Continue
 }
 
 /// Handle one completed in-flight dispatch (terminal outcomes, per-tenant
 /// backoff, and the outage half-open probe). Returns [`Flow::Park`] only on a
-/// settle fault; a signal fault stops dispatch and parks until restart.
+/// settle/release fault; a signal fault stops dispatch and parks until restart.
 async fn handle_result(
     ctx: &Ctx<'_>,
     res: DispatchResult,
@@ -1553,6 +2400,7 @@ async fn handle_result(
         tenant_seq,
         batch_id,
         lane,
+        attempt,
         outcome,
     } = res;
     let b = BatchRef {
@@ -1562,29 +2410,67 @@ async fn handle_result(
         batch_id,
         lane,
     };
-    if let Some(s) = sched.tenants.get_mut(&tenant) {
-        s.in_flight = None;
-    }
+    let probe = matches!(ctx.cfg.attempt_accounting, AttemptAccounting::Probe { .. });
 
-    // Probe path: the store is up iff the sink produced a terminal reply.
+    // Probe path (the outage half-open HTTP probe): the store is up iff the
+    // sink produced a terminal reply.
     if let SignalState::Probing { backoff } = sched.signal {
         if !outcome.is_terminal() {
-            // Still down: back to Outage with grown backoff. Never quarantine
-            // and never accrue poison during an outage (C13′).
+            // Still down: release/orphan the attempt (Probe mode), then back to
+            // Outage with grown backoff. Never quarantine and never accrue
+            // poison during an outage (C13′).
             match outcome {
                 Outcome::Retryable { .. } => run.stats.retryable += 1,
                 Outcome::Ambiguous { .. } => run.stats.ambiguous += 1,
                 _ => {}
+            }
+            if probe {
+                if let Some(id) = attempt {
+                    match outcome {
+                        Outcome::Retryable { .. } => {
+                            if let Release::Fault = release_attempt(ctx, run, sched, id, b).await {
+                                return Flow::Park;
+                            }
+                        }
+                        Outcome::Ambiguous { connect } => {
+                            // First ambiguity during the outage probe: durably
+                            // mark the batch (S4b) before it is released
+                            // (connect refusal) or re-admitted as an orphan
+                            // (lost reply), identical to the normal path, so a
+                            // later revoke or crash keeps the flags (C17/G1).
+                            let (first, _exhausted) = run.retry.record_ambiguous(position);
+                            if first {
+                                let s = sched
+                                    .tenants
+                                    .entry(tenant)
+                                    .or_insert_with(|| TenantSched::new(0));
+                                s.pending_mark = Some(PendingMark { position, batch_id });
+                            }
+                            if connect {
+                                if let Release::Fault =
+                                    release_attempt(ctx, run, sched, id, b).await
+                                {
+                                    return Flow::Park;
+                                }
+                            } else {
+                                admit_orphan(sched, ctx.cfg, id, b);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            } else {
+                clear_slot(sched, tenant);
             }
             let backoff = grow_backoff(backoff, ctx.cfg.backoff_max);
             sched.signal = SignalState::Outage {
                 until: Instant::now() + backoff,
                 backoff,
             };
-            if matches!(outcome, Outcome::Ambiguous { .. }) {
-                // The tenant may have been held out of the open set while this
-                // probe was in flight; recreate (or reuse) its state so the
-                // held row is still marked (C17/G1).
+            // Legacy mode has no attempt identity; still mark a held row that
+            // went ambiguous during the probe so the flags survive (C17/G1).
+            // Probe mode marked the first ambiguity inline above.
+            if !probe && matches!(outcome, Outcome::Ambiguous { .. }) {
                 let s = sched
                     .tenants
                     .entry(tenant)
@@ -1594,6 +2480,7 @@ async fn handle_result(
             return Flow::Continue;
         }
         // Recovered without a restart; fall through to settle the terminal reply.
+        clear_slot(sched, tenant);
         sched.signal = SignalState::Normal;
         sched.failed_tenants.clear();
         sched.failed_lanes.clear();
@@ -1615,6 +2502,8 @@ async fn handle_result(
         {
             sched.apply_floors(&f);
         }
+    } else if !probe {
+        clear_slot(sched, tenant);
     }
 
     match outcome {
@@ -1632,14 +2521,13 @@ async fn handle_result(
             if let Some(floors) = sched.gate.apply_if_witness(position) {
                 sched.apply_floors(&floors);
             }
+            clear_slot(sched, tenant);
+            let mut settlement = Settlement::accepted().with_flags(flags);
+            if let Some(a) = attempt {
+                settlement = settlement.with_attempt(a);
+            }
             let so = apply_settle(
-                ctx.log,
-                position,
-                batch_id,
-                tenant_seq,
-                Settlement::accepted().with_flags(flags),
-                ctx.signal,
-                run,
+                ctx.log, position, batch_id, tenant_seq, settlement, ctx.signal, run,
             )
             .await;
             apply_settle_outcome(sched, tenant, lane, so)
@@ -1657,14 +2545,13 @@ async fn handle_result(
             );
             // E5: a partial head discards any deferral it witnesses.
             sched.gate.resolved_non_success(position);
+            clear_slot(sched, tenant);
+            let mut settlement = Settlement::partial(rejected as u64).with_flags(flags);
+            if let Some(a) = attempt {
+                settlement = settlement.with_attempt(a);
+            }
             let so = apply_settle(
-                ctx.log,
-                position,
-                batch_id,
-                tenant_seq,
-                Settlement::partial(rejected as u64).with_flags(flags),
-                ctx.signal,
-                run,
+                ctx.log, position, batch_id, tenant_seq, settlement, ctx.signal, run,
             )
             .await;
             apply_settle_outcome(sched, tenant, lane, so)
@@ -1676,14 +2563,13 @@ async fn handle_result(
             quarantine_diagnostic(ctx.signal, tenant, position, "invalid_partial", None);
             // E5: an invalid-partial head discards any deferral it witnesses.
             sched.gate.resolved_non_success(position);
+            clear_slot(sched, tenant);
+            let mut settlement = Settlement::invalid_partial().with_flags(flags);
+            if let Some(a) = attempt {
+                settlement = settlement.with_attempt(a);
+            }
             let so = apply_settle(
-                ctx.log,
-                position,
-                batch_id,
-                tenant_seq,
-                Settlement::invalid_partial().with_flags(flags),
-                ctx.signal,
-                run,
+                ctx.log, position, batch_id, tenant_seq, settlement, ctx.signal, run,
             )
             .await;
             apply_settle_outcome(sched, tenant, lane, so)
@@ -1694,14 +2580,13 @@ async fn handle_result(
             quarantine_diagnostic(ctx.signal, tenant, position, "rejected", None);
             // E5: a rejected head discards any deferral it witnesses.
             sched.gate.resolved_non_success(position);
+            clear_slot(sched, tenant);
+            let mut settlement = Settlement::rejected(status).with_flags(flags);
+            if let Some(a) = attempt {
+                settlement = settlement.with_attempt(a);
+            }
             let so = apply_settle(
-                ctx.log,
-                position,
-                batch_id,
-                tenant_seq,
-                Settlement::rejected(status).with_flags(flags),
-                ctx.signal,
-                run,
+                ctx.log, position, batch_id, tenant_seq, settlement, ctx.signal, run,
             )
             .await;
             apply_settle_outcome(sched, tenant, lane, so)
@@ -1716,6 +2601,21 @@ async fn handle_result(
                 ctx.signal.name(),
                 position
             );
+            if probe {
+                if let Some(id) = attempt {
+                    match release_attempt(ctx, run, sched, id, b).await {
+                        Release::Released => {}
+                        // The intent is still durable: keep the charge, never
+                        // re-dispatch; the probe re-resolves the attempt.
+                        Release::Deferred => return Flow::Continue,
+                        Release::Fault => return Flow::Park,
+                    }
+                } else {
+                    clear_slot(sched, tenant);
+                }
+            } else {
+                clear_slot(sched, tenant);
+            }
             handle_retryable(ctx, run, sched, b, status, retry_after).await
         }
         Outcome::Ambiguous { connect } => {
@@ -1725,7 +2625,59 @@ async fn handle_result(
                 ctx.signal.name(),
                 position
             );
-            handle_ambiguous(ctx, run, sched, b, connect).await
+            if probe {
+                if let Some(id) = attempt {
+                    if connect {
+                        // No request bytes were written (H3): no orphan. Release
+                        // the intent, then the existing connect-refusal logic.
+                        match release_attempt(ctx, run, sched, id, b).await {
+                            Release::Released => {}
+                            Release::Deferred => return Flow::Continue,
+                            Release::Fault => return Flow::Park,
+                        }
+                        handle_ambiguous(ctx, run, sched, b, connect).await
+                    } else {
+                        #[cfg(feature = "test-mutants")]
+                        if cfg_mutant(ctx.cfg) == Mutant::ReleaseOnTimeout {
+                            // Mutant: release on timeout without probe evidence.
+                            // The sink may still be running the attempt, so a
+                            // re-dispatch can overlap it (released_before_evidence,
+                            // possibly concurrent_attempt).
+                            return match release_attempt(ctx, run, sched, id, b).await {
+                                Release::Released => {
+                                    if let Some(s) = sched.tenants.get_mut(&b.tenant) {
+                                        s.backoff_for(ctx.cfg, Instant::now(), None);
+                                    }
+                                    Flow::Continue
+                                }
+                                Release::Deferred => Flow::Continue,
+                                Release::Fault => Flow::Park,
+                            };
+                        }
+                        // Lost reply: the attempt may still be running at the
+                        // sink. Keep the charge as an orphan (or overflow);
+                        // never re-dispatch while it is outstanding. A first
+                        // ambiguity is durably marked (S4b) before the orphan
+                        // is ever released or redispatched.
+                        let (first, _exhausted) = run.retry.record_ambiguous(position);
+                        if first {
+                            let s = sched
+                                .tenants
+                                .entry(tenant)
+                                .or_insert_with(|| TenantSched::new(0));
+                            s.pending_mark = Some(PendingMark { position, batch_id });
+                        }
+                        admit_orphan(sched, ctx.cfg, id, b);
+                        Flow::Continue
+                    }
+                } else {
+                    clear_slot(sched, tenant);
+                    handle_ambiguous(ctx, run, sched, b, connect).await
+                }
+            } else {
+                clear_slot(sched, tenant);
+                handle_ambiguous(ctx, run, sched, b, connect).await
+            }
         }
     }
 }
@@ -2103,10 +3055,187 @@ async fn hold_authority(log: &Arc<SqliteLog>, tenant: u64, credential: u64) -> R
     Ok(())
 }
 
+/// Durably record a group of write-ahead attempt intents (S6a). Returns the
+/// raw error so the caller can distinguish non-faulting refusals
+/// (`AttemptBudget`/`Conflict`) from a fault (park).
+async fn begin_attempts(
+    log: &Arc<SqliteLog>,
+    intents: &[AttemptIntent],
+    max_outstanding: usize,
+) -> std::result::Result<(), LogError> {
+    let log = log.clone();
+    let intents = intents.to_vec();
+    tokio::task::spawn_blocking(move || log.begin_attempts(&intents, max_outstanding))
+        .await
+        .map_err(|_| LogError::new(LogErrorKind::Closed, "begin_attempts task join failed"))?
+}
+
+/// Durably release intents on terminal-without-commit evidence (S6a).
+async fn end_attempts(
+    log: &Arc<SqliteLog>,
+    attempts: &[AttemptId],
+) -> std::result::Result<u64, LogError> {
+    let log = log.clone();
+    let attempts = attempts.to_vec();
+    tokio::task::spawn_blocking(move || log.end_attempts(&attempts))
+        .await
+        .map_err(|_| LogError::new(LogErrorKind::Closed, "end_attempts task join failed"))?
+}
+
+/// Durably bind (or compare) the sink registry id (S6a).
+async fn bind_attempt_registry(
+    log: &Arc<SqliteLog>,
+    id: [u8; 16],
+) -> std::result::Result<RegistryBinding, LogError> {
+    let log = log.clone();
+    tokio::task::spawn_blocking(move || log.bind_attempt_registry(id))
+        .await
+        .map_err(|_| {
+            LogError::new(
+                LogErrorKind::Closed,
+                "bind_attempt_registry task join failed",
+            )
+        })?
+}
+
+/// Read every durable intent (S6a), on the blocking pool.
+async fn load_attempts(log: &Arc<SqliteLog>) -> std::result::Result<Vec<StoredAttempt>, LogError> {
+    let log = log.clone();
+    tokio::task::spawn_blocking(move || log.attempts())
+        .await
+        .map_err(|_| LogError::new(LogErrorKind::Closed, "attempts task join failed"))?
+}
+
 async fn sleep(d: Duration, shutdown: &mut watch::Receiver<bool>) {
     tokio::select! {
         _ = tokio::time::sleep(d) => {}
         _ = shutdown.changed() => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Attempt probe (loopback control socket, line protocol)
+// ---------------------------------------------------------------------------
+
+/// Read one `\n`-terminated line from the probe socket.
+async fn read_probe_line(stream: &mut tokio::net::TcpStream) -> std::io::Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 512];
+    loop {
+        let n = stream.read(&mut tmp).await?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "probe closed",
+            ));
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if buf.contains(&b'\n') {
+            return Ok(buf);
+        }
+        if buf.len() > 1 << 16 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "probe line too long",
+            ));
+        }
+    }
+}
+
+/// Parse a `hello` reply line (`{"registry":"<32 hex>"}`) into 16 bytes.
+fn parse_hello(line: &[u8]) -> std::result::Result<[u8; 16], ()> {
+    let v: serde_json::Value = serde_json::from_slice(line).map_err(|_| ())?;
+    let hex = v.get("registry").and_then(|r| r.as_str()).ok_or(())?;
+    if hex.len() != 32 {
+        return Err(());
+    }
+    let mut id = [0u8; 16];
+    for (i, byte) in id.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).map_err(|_| ())?;
+    }
+    Ok(id)
+}
+
+/// Parse a `resolve` reply line (`{"<id>":"open|committed:<k>|aborted|refused"}`).
+fn parse_resolve(line: &[u8]) -> std::result::Result<HashMap<AttemptId, ProbeAnswer>, ()> {
+    let v: serde_json::Value = serde_json::from_slice(line).map_err(|_| ())?;
+    let obj = v.as_object().ok_or(())?;
+    let mut out = HashMap::with_capacity(obj.len());
+    for (k, val) in obj {
+        let id = parse_attempt_wire(k).ok_or(())?;
+        let s = val.as_str().ok_or(())?;
+        let ans = if s == "open" {
+            ProbeAnswer::Open
+        } else if let Some(k) = s.strip_prefix("committed:") {
+            ProbeAnswer::Committed {
+                rejected: k.parse::<u64>().map_err(|_| ())?,
+            }
+        } else if s == "aborted" {
+            ProbeAnswer::Aborted
+        } else if s == "refused" {
+            ProbeAnswer::Refused
+        } else if s == "unknown" {
+            ProbeAnswer::Unknown
+        } else {
+            return Err(());
+        };
+        out.insert(id, ans);
+    }
+    Ok(out)
+}
+
+/// One probe (control-socket) call: optionally `hello`, then `resolve` for the
+/// given ids. Runs as its own task and never blocks the loop. On any connect,
+/// read, write, timeout or malformed reply the whole call is `unreachable`
+/// (nothing in it is evidence).
+/// One probe (control-socket) call: `hello`, then `resolve` for the given ids,
+/// on the **same connection** so the registry id can be verified before any
+/// `resolve` answer is trusted (B1). Runs as its own task and never blocks the
+/// loop. On any connect, read, write, timeout, malformed reply, or a
+/// non-loopback address the whole call is `unreachable` (nothing in it is
+/// evidence).
+async fn probe_sink(addr: SocketAddr, timeout: Duration, ids: &[AttemptId]) -> ProbeReply {
+    // The probe shares the sink's loopback-only trust domain (§2): a
+    // non-loopback address is never dialled.
+    if !addr.ip().is_loopback() {
+        return ProbeReply {
+            hello: None,
+            answers: HashMap::new(),
+            unreachable: true,
+        };
+    }
+    use tokio::io::AsyncWriteExt;
+    let work = async {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.map_err(|_| ())?;
+        stream.write_all(b"hello\n").await.map_err(|_| ())?;
+        let line = read_probe_line(&mut stream).await.map_err(|_| ())?;
+        let hello = parse_hello(&line);
+        let mut answers = HashMap::new();
+        if !ids.is_empty() {
+            let mut line = String::from("resolve");
+            for id in ids {
+                line.push(' ');
+                line.push_str(&attempt_wire(*id));
+            }
+            line.push('\n');
+            stream.write_all(line.as_bytes()).await.map_err(|_| ())?;
+            let buf = read_probe_line(&mut stream).await.map_err(|_| ())?;
+            answers = parse_resolve(&buf).map_err(|_| ())?;
+        }
+        Ok::<_, ()>((hello, answers))
+    };
+    match tokio::time::timeout(timeout, work).await {
+        Ok(Ok((hello, answers))) => ProbeReply {
+            hello: Some(hello),
+            answers,
+            unreachable: false,
+        },
+        _ => ProbeReply {
+            hello: None,
+            answers: HashMap::new(),
+            unreachable: true,
+        },
     }
 }
 
@@ -2119,8 +3248,14 @@ async fn dispatch_once(
     body: &[u8],
     timeout: Duration,
     max_response_bytes: usize,
+    attempt: Option<AttemptId>,
 ) -> Outcome {
-    match tokio::time::timeout(timeout, dispatch_inner(url, body, max_response_bytes)).await {
+    match tokio::time::timeout(
+        timeout,
+        dispatch_inner(url, body, max_response_bytes, attempt),
+    )
+    .await
+    {
         // A timeout is ambiguous: the request may have been sent and the reply
         // lost, so it is not evidence of a store-wide failure.
         Err(_) => Outcome::Ambiguous { connect: false },
@@ -2128,7 +3263,12 @@ async fn dispatch_once(
     }
 }
 
-async fn dispatch_inner(url: &str, body: &[u8], max_response_bytes: usize) -> Outcome {
+async fn dispatch_inner(
+    url: &str,
+    body: &[u8],
+    max_response_bytes: usize,
+    attempt: Option<AttemptId>,
+) -> Outcome {
     let uri: Uri = match url.parse() {
         Ok(u) => u,
         // A malformed URL is a config error; no HTTP exchange happened.
@@ -2163,13 +3303,18 @@ async fn dispatch_inner(url: &str, body: &[u8], max_response_bytes: usize) -> Ou
         let _ = connection.await;
     });
 
-    let req = match Request::builder()
+    let mut builder = Request::builder()
         .method(Method::POST)
         .uri(path)
         .header(header::HOST, "localhost")
-        .header(header::CONTENT_TYPE, "application/x-protobuf")
-        .body(Full::new(Bytes::copy_from_slice(body)))
-    {
+        .header(header::CONTENT_TYPE, "application/x-protobuf");
+    // The attempt header is the sink's only source of attempt identity (C16′).
+    // It is set by the consumer, never derived from the body, and present only
+    // in `Probe` mode.
+    if let Some(id) = attempt {
+        builder = builder.header(ATTEMPT_HEADER, attempt_wire(id));
+    }
+    let req = match builder.body(Full::new(Bytes::copy_from_slice(body))) {
         Ok(r) => r,
         Err(_) => {
             transport.abort_all();

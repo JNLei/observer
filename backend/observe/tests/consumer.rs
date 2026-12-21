@@ -2123,10 +2123,13 @@ async fn c2_tenant_429_isolated() {
         "alpha never quarantined"
     );
 
-    // Clear alpha: it drains without restart.
+    // Clear alpha: it drains without restart. Wait for durable retirement, not
+    // merely the sink's 200: the sink acks before the consumer commits the
+    // settle, so shutting down on `ok("alpha") == 5` races that settle and can
+    // leave `retired` short (retired 9 vs 10).
     sink.set_mode("alpha", SinkMode::Ok).await;
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while sink.ok("alpha").await < 5 && std::time::Instant::now() < deadline {
+    while !drained(app.logs().as_ref()) && std::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     let _ = tx.send(true);
