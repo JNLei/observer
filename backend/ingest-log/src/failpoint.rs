@@ -49,6 +49,12 @@ pub enum Failpoint {
     /// Inject a commit failure in the progress (retire/hold/checkpoint) path:
     /// the writer withholds success, rolls back and faults the partition.
     ProgressCommitError,
+    /// Pause between the v1→v2 migration's classification and its COMMIT (kill
+    /// window: either the whole migration is rolled back or it is complete).
+    MigrateBeforeCommit,
+    /// Pause after the v1→v2 migration's COMMIT (kill window: the migration is
+    /// durable and complete, but the open has not yet finished).
+    MigrateAfterCommit,
 }
 
 impl Failpoint {
@@ -62,6 +68,8 @@ impl Failpoint {
             "commit_error" => Failpoint::CommitError,
             "sync_error" => Failpoint::SyncError,
             "progress_commit_error" => Failpoint::ProgressCommitError,
+            "migrate_before_commit" => Failpoint::MigrateBeforeCommit,
+            "migrate_after_commit" => Failpoint::MigrateAfterCommit,
             _ => return None,
         })
     }
@@ -76,6 +84,8 @@ impl Failpoint {
             Failpoint::CommitError => "commit_error",
             Failpoint::SyncError => "sync_error",
             Failpoint::ProgressCommitError => "progress_commit_error",
+            Failpoint::MigrateBeforeCommit => "migrate_before_commit",
+            Failpoint::MigrateAfterCommit => "migrate_after_commit",
         }
     }
 

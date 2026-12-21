@@ -15,7 +15,8 @@ use sha2::{Digest, Sha256};
 
 use observer_ingest_log::{
     test_payload, Appended, Batch, BatchState, DurabilityClass, Error, ErrorKind, IngestLog,
-    Position, Result, Stats, StoredBatch, TenantId, TenantSeq, TenantStats,
+    Outcome, Position, Result, Settled, Settlement, Stats, StoredBatch, TenantId, TenantSeq,
+    TenantStats, FLAG_INVALID_PARTIAL,
 };
 
 // ---------------------------------------------------------------------------
@@ -84,6 +85,11 @@ impl IngestLog for MemLog {
             n: batch.n,
             sha256,
             state: BatchState::Pending,
+            auth_hold: false,
+            outcome: None,
+            rejected_count: None,
+            http_status: None,
+            flags: 0,
             payload: batch.payload,
         });
         s.syncs += 1;
@@ -120,9 +126,96 @@ impl IngestLog for MemLog {
     fn retire(&self, position: Position) -> Result<u64> {
         let mut s = self.inner.lock().unwrap();
         let before = s.batches.len();
-        s.batches
-            .retain(|b| b.position > position || b.state == BatchState::Held);
+        s.batches.retain(|b| {
+            b.position > position
+                || b.state == BatchState::Held
+                || b.auth_hold
+                || b.outcome.is_some()
+        });
         Ok((before - s.batches.len()) as u64)
+    }
+
+    fn settle(
+        &self,
+        position: Position,
+        batch_id: &[u8; 16],
+        settlement: Settlement,
+    ) -> Result<Settled> {
+        let mut s = self.inner.lock().unwrap();
+        let Some(idx) = s
+            .batches
+            .iter()
+            .position(|b| b.position == position && &b.batch_id == batch_id)
+        else {
+            return Ok(Settled::Absent);
+        };
+        if s.batches[idx].outcome.is_some() {
+            return Ok(Settled::AlreadySettled);
+        }
+        let mut flags = settlement.flags;
+        if settlement.outcome == Outcome::Partial {
+            if let Some(r) = settlement.rejected_count {
+                if r > s.batches[idx].n {
+                    flags |= FLAG_INVALID_PARTIAL;
+                }
+            }
+        }
+        let accepted = settlement.outcome == Outcome::Accepted && !s.batches[idx].auth_hold;
+        {
+            let b = &mut s.batches[idx];
+            b.outcome = Some(settlement.outcome);
+            b.rejected_count = settlement.rejected_count;
+            b.http_status = settlement.http_status;
+            b.flags = flags;
+        }
+        if accepted {
+            let b = s.batches.remove(idx);
+            let bytes = b.payload.len() as u64;
+            let e = s.tenant_bytes.entry(b.tenant).or_insert(0);
+            *e = e.saturating_sub(bytes);
+            Ok(Settled::Deleted)
+        } else {
+            Ok(Settled::Recorded)
+        }
+    }
+
+    fn hold_authority(&self, tenant: TenantId, credential: u64) -> Result<u64> {
+        let mut s = self.inner.lock().unwrap();
+        let mut n = 0u64;
+        for b in &mut s.batches {
+            if b.tenant == tenant && b.credential == credential && !b.auth_hold {
+                b.auth_hold = true;
+                b.state = BatchState::Held;
+                n += 1;
+            }
+        }
+        Ok(n)
+    }
+
+    fn read_open(
+        &self,
+        tenant: TenantId,
+        after_seq: TenantSeq,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Result<Vec<StoredBatch>> {
+        let s = self.inner.lock().unwrap();
+        let mut out = Vec::new();
+        let mut bytes = 0usize;
+        for b in &s.batches {
+            if b.tenant == tenant && b.tenant_seq > after_seq && b.outcome.is_none() && !b.auth_hold
+            {
+                if out.len() >= limit {
+                    break;
+                }
+                bytes += b.payload.len();
+                out.push(b.clone());
+                if bytes >= max_bytes {
+                    break;
+                }
+            }
+        }
+        Ok(out)
     }
 
     fn stats(&self) -> Stats {

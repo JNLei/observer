@@ -14,18 +14,22 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{params, Connection, ErrorCode, Transaction, TransactionBehavior};
+use rusqlite::{
+    params, Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior,
+};
 use sha2::{Digest, Sha256};
 
 use crate::failpoint::{self, Failpoint, FailpointConfig};
 use crate::{
     Appended, Batch, BatchState, CommitGuard, CredentialId, DurabilityClass, Error, ErrorKind,
-    IngestLog, Position, Result, Stats, StoredBatch, TenantId, TenantStats,
+    IngestLog, LegacyClass, LegacyHoldClass, Outcome, Position, Result, Settled, Settlement, Stats,
+    StoredBatch, TenantId, TenantSeq, TenantStats, FLAG_INVALID_PARTIAL, FLAG_POSSIBLY_IN_SINK,
+    FLAG_REVOKED_AFTER_DISPATCH,
 };
 
 /// Minimum linked SQLite version (WAL-reset fix and the WAL contract used here).
 const MIN_SUPPORTED_SQLITE: &str = "3.51.3";
-const FORMAT_VERSION: i64 = 1;
+const FORMAT_VERSION: i64 = 2;
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 const SCHEMA_SQL: &str = r#"
@@ -45,6 +49,13 @@ CREATE TABLE IF NOT EXISTS batches (
     sha256 BLOB NOT NULL,
     payload BLOB NOT NULL,
     state INTEGER NOT NULL DEFAULT 0,
+    auth_hold INTEGER NOT NULL DEFAULT 0,
+    auth_hold_ns INTEGER,
+    outcome INTEGER,
+    outcome_ns INTEGER,
+    http_status INTEGER,
+    rejected_count INTEGER,
+    delivery_flags INTEGER NOT NULL DEFAULT 0,
     UNIQUE(tenant, tenant_seq)
 );
 CREATE TABLE IF NOT EXISTS dispositions (
@@ -67,14 +78,49 @@ CREATE TABLE IF NOT EXISTS tenant_usage (
 );
 "#;
 
-const RETIRE_SQL: &str =
-    "DELETE FROM batches WHERE pos <= ?1 AND state != 1 RETURNING tenant, length(payload)";
-const HOLD_SQL: &str = "UPDATE batches SET state = 1 \
-    WHERE pos <= ?1 AND tenant = ?2 AND credential = ?3 AND state != 1";
+const RETIRE_SQL: &str = "DELETE FROM batches WHERE pos <= ?1 AND state = 0 AND auth_hold = 0 \
+    AND outcome IS NULL RETURNING tenant, length(payload)";
+/// Position-scoped I3 hold (`auth_hold=1`, keeping the `state` column as a
+/// read-only legacy flag). Test-only seam: the consumer path and the
+/// production authority hold use the position-free `hold_authority`.
+const HOLD_SQL: &str = "UPDATE batches SET auth_hold = 1, auth_hold_ns = ?1 \
+    WHERE pos <= ?2 AND tenant = ?3 AND credential = ?4 AND auth_hold = 0";
+/// Position-free authority hold (C10): sets `auth_hold` on every not-yet-held
+/// row of one credential, whatever its outcome.
+const HOLD_AUTHORITY_SQL: &str = "UPDATE batches SET auth_hold = 1, auth_hold_ns = ?1 \
+    WHERE tenant = ?2 AND credential = ?3 AND auth_hold = 0";
 const CHECKPOINT_SQL: &str = "INSERT INTO checkpoints(consumer, pos, updated_ns) VALUES (?1, ?2, ?3) \
     ON CONFLICT(consumer) DO UPDATE SET pos = MAX(pos, excluded.pos), updated_ns = excluded.updated_ns";
+/// Partial index backing [`read_open`] and the fair scheduler (S4).
+const OPEN_INDEX_SQL: &str = "CREATE INDEX IF NOT EXISTS idx_batches_open \
+    ON batches(tenant, tenant_seq) WHERE outcome IS NULL AND auth_hold = 0";
 const READ_SQL: &str = "SELECT pos, tenant, tenant_seq, batch_id, credential, policy_version, \
-    ingested_ns, n, sha256, state, payload FROM batches WHERE pos >= ?1 ORDER BY pos ASC";
+    ingested_ns, n, sha256, state, auth_hold, auth_hold_ns, outcome, outcome_ns, http_status, \
+    rejected_count, delivery_flags, payload FROM batches WHERE pos >= ?1 ORDER BY pos ASC";
+const READ_OPEN_SQL: &str =
+    "SELECT pos, tenant, tenant_seq, batch_id, credential, policy_version, \
+    ingested_ns, n, sha256, state, auth_hold, auth_hold_ns, outcome, outcome_ns, http_status, \
+    rejected_count, delivery_flags, payload FROM batches \
+    WHERE tenant = ?1 AND tenant_seq > ?2 AND outcome IS NULL AND auth_hold = 0 \
+    ORDER BY tenant_seq ASC LIMIT ?3";
+const SETTLE_SELECT_SQL: &str =
+    "SELECT outcome, auth_hold, tenant, n, length(payload) FROM batches \
+     WHERE pos = ?1 AND batch_id = ?2";
+const SETTLE_UPDATE_SQL: &str = "UPDATE batches SET outcome = ?1, outcome_ns = ?2, \
+    http_status = ?3, rejected_count = ?4, delivery_flags = delivery_flags | ?5 \
+    WHERE pos = ?6 AND batch_id = ?7 AND outcome IS NULL";
+const SETTLE_DELETE_SQL: &str = "DELETE FROM batches WHERE pos = ?1 AND batch_id = ?2";
+const SETTLE_RECLAIM_SQL: &str =
+    "UPDATE tenant_usage SET bytes = MAX(0, bytes - ?1) WHERE tenant = ?2";
+const MIGRATE_V1_V2_SQL: &str = r#"
+ALTER TABLE batches ADD COLUMN auth_hold INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE batches ADD COLUMN auth_hold_ns INTEGER;
+ALTER TABLE batches ADD COLUMN outcome INTEGER;
+ALTER TABLE batches ADD COLUMN outcome_ns INTEGER;
+ALTER TABLE batches ADD COLUMN http_status INTEGER;
+ALTER TABLE batches ADD COLUMN rejected_count INTEGER;
+ALTER TABLE batches ADD COLUMN delivery_flags INTEGER NOT NULL DEFAULT 0;
+"#;
 
 /// Options for [`SqliteLog::open`].
 pub struct OpenOptions {
@@ -123,6 +169,11 @@ pub struct OpenOptions {
     pub queue_max_bytes: usize,
     /// Pre-commit credential recheck (I3 revocation seam).
     pub commit_guard: Arc<dyn CommitGuard>,
+    /// Classifier for legacy I3 `state=1` rows during the v1→v2 migration.
+    /// The default treats every legacy row as revoked or missing (the most
+    /// conservative choice); the observe app supplies one backed by the
+    /// authority.
+    pub legacy_hold_class: LegacyHoldClass,
     /// Failpoint configuration (test only; no-op unless `failpoints` enabled).
     #[doc(hidden)]
     pub failpoint: Option<FailpointConfig>,
@@ -147,6 +198,7 @@ impl Default for OpenOptions {
             queue_max_requests: 4096,
             queue_max_bytes: 256 * 1024 * 1024,
             commit_guard: Arc::new(crate::AllowAll),
+            legacy_hold_class: Arc::new(|_, _| LegacyClass::RevokedOrMissing),
             failpoint: None,
         }
     }
@@ -162,6 +214,17 @@ enum Command {
         tenant: TenantId,
         credential: CredentialId,
         position: Position,
+        reply: mpsc::Sender<Result<u64>>,
+    },
+    Settle {
+        position: Position,
+        batch_id: [u8; 16],
+        settlement: Settlement,
+        reply: mpsc::Sender<Result<Settled>>,
+    },
+    HoldAuthority {
+        tenant: TenantId,
+        credential: CredentialId,
         reply: mpsc::Sender<Result<u64>>,
     },
     Checkpoint {
@@ -190,6 +253,8 @@ enum Prep {
     Reject(Error),
     OkRetire(u64),
     OkHold(u64),
+    OkSettle(Settled),
+    OkHoldAuthority(u64),
     OkCheckpoint,
 }
 
@@ -298,7 +363,7 @@ impl SqliteLog {
         }
         validate_file(&path, options)?;
 
-        let conn = Connection::open(&path).map_err(Error::from_sqlite)?;
+        let mut conn = Connection::open(&path).map_err(Error::from_sqlite)?;
         // The single writer never contends for the write lock. Keep the
         // writer busy_timeout at zero so a WAL TRUNCATE checkpoint returns
         // SQLITE_BUSY immediately when a long reader pins the WAL, rather
@@ -403,19 +468,50 @@ impl SqliteLog {
             .map(|s| s.parse().unwrap_or(-1));
         match existing {
             None => {
-                conn.execute(
-                    "INSERT INTO meta(key, value) VALUES('format_version', ?1)",
-                    params![FORMAT_VERSION.to_string()],
-                )
-                .map_err(Error::from_sqlite)?;
+                // No `format_version` row: either a fresh v2 file or a v1 file
+                // that crashed after creating its schema but before writing the
+                // meta row. Distinguish by the v2 `outcome` column rather than
+                // stamping a version that the index then contradicts (which
+                // would leave a v1-schema file permanently unopenable by both).
+                let has_outcome: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM pragma_table_info('batches') \
+                         WHERE name = 'outcome'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(Error::from_sqlite)?;
+                if has_outcome == 0 {
+                    // v1 schema with missing meta: migrate (atomic, adds the
+                    // columns and stamps the version) instead of partial
+                    // stamping.
+                    migrate_v1_v2(&mut conn, options)?;
+                } else {
+                    conn.execute(
+                        "INSERT INTO meta(key, value) VALUES('format_version', ?1)",
+                        params![FORMAT_VERSION.to_string()],
+                    )
+                    .map_err(Error::from_sqlite)?;
+                    conn.execute_batch(OPEN_INDEX_SQL)
+                        .map_err(Error::from_sqlite)?;
+                }
             }
-            Some(v) if v != FORMAT_VERSION => {
+            Some(1) => {
+                // v1 → v2 migration: one IMMEDIATE transaction covering the
+                // new columns, the partial index, the legacy-row
+                // classification and the format-version bump.
+                migrate_v1_v2(&mut conn, options)?;
+            }
+            Some(v) if v == FORMAT_VERSION => {
+                conn.execute_batch(OPEN_INDEX_SQL)
+                    .map_err(Error::from_sqlite)?;
+            }
+            Some(v) => {
                 return Err(Error::new(
                     ErrorKind::InvalidStartup,
                     format!("unsupported format_version {v}, expected {FORMAT_VERSION}"),
                 ));
             }
-            Some(_) => {}
         }
 
         // Verify integrity of every retained row (digest, field lengths, IDs)
@@ -542,7 +638,11 @@ impl SqliteLog {
     }
 
     /// Shared side of the commit/revoke lock. I3 holds this across its
-    /// recheck-and-commit and [`SqliteLog::revoke_barrier`] across revocation.
+    /// recheck-and-commit. Production revocation no longer takes the barrier:
+    /// writes are serialized on one writer thread and the commit guard is
+    /// re-read inside the group transaction, so an append either commits before
+    /// [`SqliteLog::hold_authority`] and is then held, or is guard-rejected.
+    /// Both seams remain for the I3 revocation tests.
     pub fn commit_barrier(&self) -> RwLockReadGuard<'_, ()> {
         self.inner
             .barrier
@@ -550,7 +650,9 @@ impl SqliteLog {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Exclusive side of the commit/revoke lock (I3 revocation).
+    /// Exclusive side of the commit/revoke lock. **Test-only I3 seam** (see
+    /// [`SqliteLog::commit_barrier`]): production revocation does not use it.
+    /// Delete in S7.
     pub fn revoke_barrier(&self) -> RwLockWriteGuard<'_, ()> {
         self.inner
             .barrier
@@ -558,9 +660,13 @@ impl SqliteLog {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Mark batches for one credential up to `position` as held (retained,
-    /// never retired). Scoped to `(tenant, credential)` so I3 can revoke a
-    /// single credential without holding every tenant's rows.
+    /// Mark batches for one credential up to `position` as held (`auth_hold =
+    /// 1`, retained, never retired). Scoped to `(tenant, credential)`.
+    ///
+    /// **Test-only I3 seam**: the production revocation path uses
+    /// [`SqliteLog::hold_authority`] (position-free), because a prefix hold is
+    /// only correct in order and would mislabel earlier pending batches
+    /// otherwise.
     pub fn hold(
         &self,
         tenant: TenantId,
@@ -572,6 +678,37 @@ impl SqliteLog {
             tenant,
             credential,
             position,
+            reply,
+        })?;
+        rx.recv()
+            .map_err(|_| Error::new(ErrorKind::Closed, "writer closed"))?
+    }
+
+    /// Settle one batch's outcome, scoped to `(position, batch_id)`.
+    pub fn settle(
+        &self,
+        position: Position,
+        batch_id: &[u8; 16],
+        settlement: Settlement,
+    ) -> Result<Settled> {
+        let (reply, rx) = mpsc::channel();
+        self.send(Command::Settle {
+            position,
+            batch_id: *batch_id,
+            settlement,
+            reply,
+        })?;
+        rx.recv()
+            .map_err(|_| Error::new(ErrorKind::Closed, "writer closed"))?
+    }
+
+    /// Authority hold for one credential (position-free). See
+    /// [`IngestLog::hold_authority`].
+    pub fn hold_authority(&self, tenant: TenantId, credential: CredentialId) -> Result<u64> {
+        let (reply, rx) = mpsc::channel();
+        self.send(Command::HoldAuthority {
+            tenant,
+            credential,
             reply,
         })?;
         rx.recv()
@@ -660,6 +797,44 @@ impl IngestLog for SqliteLog {
             .map_err(|_| Error::new(ErrorKind::Closed, "writer closed"))?
     }
 
+    fn settle(
+        &self,
+        position: Position,
+        batch_id: &[u8; 16],
+        settlement: Settlement,
+    ) -> Result<Settled> {
+        self.settle(position, batch_id, settlement)
+    }
+
+    fn hold_authority(&self, tenant: TenantId, credential: CredentialId) -> Result<u64> {
+        self.hold_authority(tenant, credential)
+    }
+
+    fn read_open(
+        &self,
+        tenant: TenantId,
+        after_seq: TenantSeq,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Result<Vec<StoredBatch>> {
+        let conn = self.read_connection()?;
+        let mut stmt = conn.prepare(READ_OPEN_SQL).map_err(Error::from_sqlite)?;
+        let mut rows = stmt
+            .query(params![tenant as i64, after_seq, limit as i64])
+            .map_err(Error::from_sqlite)?;
+        let mut out = Vec::new();
+        let mut bytes = 0usize;
+        while let Some(row) = rows.next().map_err(Error::from_sqlite)? {
+            let b = stored_batch_from_row(row)?;
+            bytes += b.payload.len();
+            out.push(b);
+            if bytes >= max_bytes {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
     fn stats(&self) -> Stats {
         let committed = self.inner.committed.load(Ordering::SeqCst) as i64;
         let syncs = self.inner.syncs.load(Ordering::SeqCst);
@@ -726,7 +901,12 @@ fn stored_batch_from_row(row: &rusqlite::Row<'_>) -> Result<StoredBatch> {
     let tenant_seq: i64 = row.get(2).map_err(Error::from_sqlite)?;
     let n: i64 = row.get(7).map_err(Error::from_sqlite)?;
     let state: i64 = row.get(9).map_err(Error::from_sqlite)?;
-    let payload: Vec<u8> = row.get(10).map_err(Error::from_sqlite)?;
+    let auth_hold: i64 = row.get(10).map_err(Error::from_sqlite)?;
+    let outcome: Option<i64> = row.get(12).map_err(Error::from_sqlite)?;
+    let http_status: Option<i64> = row.get(14).map_err(Error::from_sqlite)?;
+    let rejected_count: Option<i64> = row.get(15).map_err(Error::from_sqlite)?;
+    let flags: i64 = row.get(16).map_err(Error::from_sqlite)?;
+    let payload: Vec<u8> = row.get(17).map_err(Error::from_sqlite)?;
 
     // Validate IDs, digests and retained-row shape; never hand back corrupt
     // bytes or zero-filled placeholders for malformed columns.
@@ -766,7 +946,42 @@ fn stored_batch_from_row(row: &rusqlite::Row<'_>) -> Result<StoredBatch> {
             format!("invalid batch state {state}"),
         ));
     }
-    let state = BatchState::from_i64(state);
+    if auth_hold != 0 && auth_hold != 1 {
+        return Err(Error::new(
+            ErrorKind::Corrupt,
+            format!("invalid auth_hold {auth_hold}"),
+        ));
+    }
+    let outcome =
+        match outcome {
+            None => None,
+            Some(v) => Some(Outcome::from_i64(v).ok_or_else(|| {
+                Error::new(ErrorKind::Corrupt, format!("unknown outcome code {v}"))
+            })?),
+        };
+    if let Some(rc) = rejected_count {
+        if rc < 0 {
+            return Err(Error::new(
+                ErrorKind::Corrupt,
+                format!("negative rejected_count {rc}"),
+            ));
+        }
+    }
+    if let Some(hs) = http_status {
+        if !(100..=599).contains(&hs) {
+            return Err(Error::new(
+                ErrorKind::Corrupt,
+                format!("invalid http_status {hs}"),
+            ));
+        }
+    }
+    // Derived state: a row is held if it carries the legacy I3 hold flag or an
+    // authority hold.
+    let state = if state == 1 || auth_hold == 1 {
+        BatchState::Held
+    } else {
+        BatchState::Pending
+    };
 
     Ok(StoredBatch {
         position,
@@ -779,6 +994,11 @@ fn stored_batch_from_row(row: &rusqlite::Row<'_>) -> Result<StoredBatch> {
         n: n as u64,
         sha256,
         state,
+        auth_hold: auth_hold == 1,
+        outcome,
+        rejected_count: rejected_count.map(|v| v as u64),
+        http_status: http_status.map(|v| v as u16),
+        flags: flags as u32,
         payload,
     })
 }
@@ -810,7 +1030,9 @@ fn verify_integrity(conn: &Connection) -> Result<()> {
     let mut stmt = conn
         .prepare(
             "SELECT pos, tenant, tenant_seq, batch_id, credential, policy_version, \
-                  ingested_ns, n, sha256, state, payload FROM batches ORDER BY pos ASC",
+                  ingested_ns, n, sha256, state, auth_hold, auth_hold_ns, outcome, \
+                  outcome_ns, http_status, rejected_count, delivery_flags, payload \
+                  FROM batches ORDER BY pos ASC",
         )
         .map_err(Error::from_sqlite)?;
     let mut rows = stmt.query([]).map_err(Error::from_sqlite)?;
@@ -828,7 +1050,12 @@ fn verify_integrity(conn: &Connection) -> Result<()> {
             bytes: 0,
         });
         e.seqs.push(b.tenant_seq);
-        if b.state == BatchState::Pending {
+        // Only genuinely unsettled rows (no recorded outcome) take part in the
+        // pending-continuity check. A settled row with `outcome != NULL` keeps
+        // its derived `Pending` state (quarantine: auth_hold=0, state=0) but is
+        // not pending for the purpose of this invariant: later rows may have
+        // been delivered and deleted while it stays quarantined (B1).
+        if b.state == BatchState::Pending && b.outcome.is_none() {
             e.pending.push(b.tenant_seq);
         }
         e.bytes += b.payload.len() as i64;
@@ -872,6 +1099,12 @@ fn verify_integrity(conn: &Connection) -> Result<()> {
         // (3) Pending rows cover [first_pending, high_water] (they end at the
         // high-water mark; held rows may fill gaps in between or sit sparse
         // below). No pending rows (all retained are held) is legitimate.
+        //
+        // NOTE (S4, not reachable in S1): this invariant assumes in-order
+        // settlement. C10/C14 out-of-order settlement may delete a tenant's
+        // middle sequence numbers and leave an earlier row genuinely pending,
+        // which would falsely report a gap here. S4 must relax (3) to
+        // `pending ⊆ [1, high_water]` before concurrent dispatch is enabled.
         if let Some(&first_pending) = agg.pending.first() {
             // `agg.seqs` is sorted and unique; the retained suffix from
             // `first_pending` must be exactly the contiguous run up to
@@ -907,6 +1140,56 @@ fn verify_integrity(conn: &Connection) -> Result<()> {
                 format!("tenant {tenant} has no rows but {bytes} bytes retained"),
             ));
         }
+    }
+
+    // v2-aware settlement invariants (C9/C10). Outcome codes: 1=accepted,
+    // 6=legacy_unresolved (see [`Outcome`]).
+    //
+    // `accepted` without an authority hold must have been deleted by settle,
+    // so any surviving such row is a bug (or tampering).
+    let accepted_unheld: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM batches WHERE outcome = 1 AND auth_hold = 0",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(Error::from_sqlite)?;
+    if accepted_unheld != 0 {
+        return Err(Error::new(
+            ErrorKind::Corrupt,
+            format!("{accepted_unheld} accepted rows remain without an authority hold"),
+        ));
+    }
+    // Unknown outcome codes are refused, never served.
+    let unknown_outcome: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM batches WHERE outcome IS NOT NULL \
+             AND outcome NOT IN (1, 2, 3, 4, 5, 6)",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(Error::from_sqlite)?;
+    if unknown_outcome != 0 {
+        return Err(Error::new(
+            ErrorKind::Corrupt,
+            format!("{unknown_outcome} rows with an unknown outcome code"),
+        ));
+    }
+    // A legacy I3 hold (`state=1`) must have been classified to
+    // legacy_unresolved by migration; anything else is a bug.
+    let state_without_legacy: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM batches WHERE state = 1 \
+             AND (outcome IS NULL OR outcome != 6)",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(Error::from_sqlite)?;
+    if state_without_legacy != 0 {
+        return Err(Error::new(
+            ErrorKind::Corrupt,
+            format!("{state_without_legacy} legacy-held rows without outcome=legacy_unresolved"),
+        ));
     }
     Ok(())
 }
@@ -1114,9 +1397,24 @@ fn commit_progress(conn: &mut Connection, group: Vec<Command>, inner: &Arc<Inner
             } => tx
                 .execute(
                     HOLD_SQL,
-                    params![position, *tenant as i64, *credential as i64],
+                    params![now, *position, *tenant as i64, *credential as i64],
                 )
                 .map(|n| Prep::OkHold(n as u64))
+                .map_err(Error::from_sqlite),
+            Command::Settle {
+                position,
+                batch_id,
+                settlement,
+                ..
+            } => settle_row(&tx, *position, batch_id, *settlement, now).map(Prep::OkSettle),
+            Command::HoldAuthority {
+                tenant, credential, ..
+            } => tx
+                .execute(
+                    HOLD_AUTHORITY_SQL,
+                    params![now, *tenant as i64, *credential as i64],
+                )
+                .map(|n| Prep::OkHoldAuthority(n as u64))
                 .map_err(Error::from_sqlite),
             Command::Checkpoint {
                 consumer, position, ..
@@ -1316,6 +1614,82 @@ fn retire_rows(tx: &Transaction<'_>, position: Position) -> Result<u64> {
     Ok(count as u64)
 }
 
+/// Settle one batch scoped to `(position, batch_id)` (C10). Runs inside the
+/// caller's IMMEDIATE transaction on the writer thread. Wrong identity or a
+/// conflicting settlement never deletes, changes or counts as new progress.
+fn settle_row(
+    tx: &Transaction<'_>,
+    position: Position,
+    batch_id: &[u8; 16],
+    settlement: Settlement,
+    now: i64,
+) -> Result<Settled> {
+    let existing: Option<(Option<i64>, i64, i64, i64, i64)> = tx
+        .query_row(
+            SETTLE_SELECT_SQL,
+            params![position, batch_id.to_vec()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()
+        .map_err(Error::from_sqlite)?;
+    let Some((outcome, auth_hold, tenant, n, bytes)) = existing else {
+        // No row at (position, batch_id): a wrong identity or an already
+        // deleted row. Change nothing.
+        return Ok(Settled::Absent);
+    };
+    if outcome.is_some() {
+        // Already settled (any outcome): never change or delete it.
+        return Ok(Settled::AlreadySettled);
+    }
+
+    // A partial count greater than the batch's own record count cannot be a
+    // truthful per-record disposition; store it raw and flag it.
+    let mut flags = settlement.flags;
+    if settlement.outcome == Outcome::Partial {
+        if let Some(rejected) = settlement.rejected_count {
+            if rejected > n as u64 {
+                flags |= FLAG_INVALID_PARTIAL;
+            }
+        }
+    }
+    // The consumer never dispatches a row that is already authority-held, so a
+    // settle landing on a held row can only be the reply to an in-flight send
+    // that raced a revoke (C17): mark it revoked-after-dispatch.
+    if auth_hold == 1 {
+        flags |= FLAG_REVOKED_AFTER_DISPATCH;
+    }
+
+    let changed = tx
+        .execute(
+            SETTLE_UPDATE_SQL,
+            params![
+                settlement.outcome.to_i64(),
+                now,
+                settlement.http_status.map(|s| s as i64),
+                settlement.rejected_count.map(|c| c as i64),
+                flags as i64,
+                position,
+                batch_id.to_vec(),
+            ],
+        )
+        .map_err(Error::from_sqlite)?;
+    if changed == 0 {
+        // Unreachable in the same transaction (we checked `outcome IS NULL`
+        // above); treat defensively as already settled, never delete.
+        return Ok(Settled::AlreadySettled);
+    }
+
+    if settlement.outcome == Outcome::Accepted && auth_hold == 0 {
+        tx.execute(SETTLE_DELETE_SQL, params![position, batch_id.to_vec()])
+            .map_err(Error::from_sqlite)?;
+        tx.execute(SETTLE_RECLAIM_SQL, params![bytes, tenant])
+            .map_err(Error::from_sqlite)?;
+        Ok(Settled::Deleted)
+    } else {
+        Ok(Settled::Recorded)
+    }
+}
+
 /// Per-request admission checks (guard, tenant quota, global quota). Errors are
 /// per-request refusals, never a group or partition refusal.
 fn quota_check(tx: &Transaction<'_>, batch: &Batch, inner: &Inner) -> Result<()> {
@@ -1445,6 +1819,18 @@ fn reply_success(group: Vec<Command>, preps: Vec<Prep>) {
             (Command::Hold { reply, .. }, Prep::Reject(e)) => {
                 let _ = reply.send(Err(e));
             }
+            (Command::Settle { reply, .. }, Prep::OkSettle(s)) => {
+                let _ = reply.send(Ok(s));
+            }
+            (Command::Settle { reply, .. }, Prep::Reject(e)) => {
+                let _ = reply.send(Err(e));
+            }
+            (Command::HoldAuthority { reply, .. }, Prep::OkHoldAuthority(n)) => {
+                let _ = reply.send(Ok(n));
+            }
+            (Command::HoldAuthority { reply, .. }, Prep::Reject(e)) => {
+                let _ = reply.send(Err(e));
+            }
             (Command::Checkpoint { reply, .. }, Prep::OkCheckpoint) => {
                 let _ = reply.send(Ok(()));
             }
@@ -1469,6 +1855,12 @@ fn reply_all_err(group: Vec<Command>, e: Error) {
                 let _ = reply.send(Err(e.clone()));
             }
             Command::Hold { reply, .. } => {
+                let _ = reply.send(Err(e.clone()));
+            }
+            Command::Settle { reply, .. } => {
+                let _ = reply.send(Err(e.clone()));
+            }
+            Command::HoldAuthority { reply, .. } => {
                 let _ = reply.send(Err(e.clone()));
             }
             Command::Checkpoint { reply, .. } => {
@@ -1567,6 +1959,93 @@ fn now_ns() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos() as i64)
         .unwrap_or(0)
+}
+
+/// v1 → v2 migration in one IMMEDIATE transaction: add the disposition
+/// columns, create the partial index, classify every legacy `state=1` row via
+/// the caller's classifier, and bump `format_version` to 2. A crash before
+/// COMMIT rolls the whole transaction back (format 1 intact); after COMMIT the
+/// database is complete format 2 — never a mix.
+fn migrate_v1_v2(conn: &mut Connection, options: &OpenOptions) -> Result<()> {
+    // Refuse a downgrade attempt: a database labeled `format_version=1` that
+    // already carries the v2 columns is a v2 database with its version reset,
+    // not a genuine v1 database. Migrating it would corrupt it, so refuse.
+    let v2_columns: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('batches') WHERE name = 'outcome'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(Error::from_sqlite)?;
+    if v2_columns > 0 {
+        return Err(Error::new(
+            ErrorKind::InvalidStartup,
+            "unsupported format_version 1 (v2 columns already present; refusing downgrade)",
+        ));
+    }
+
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(Error::from_sqlite)?;
+    tx.execute_batch(MIGRATE_V1_V2_SQL)
+        .map_err(Error::from_sqlite)?;
+    tx.execute_batch(OPEN_INDEX_SQL)
+        .map_err(Error::from_sqlite)?;
+
+    // Classify every legacy held row before bumping the version.
+    let mut legacy: Vec<(i64, LegacyClass)> = Vec::new();
+    {
+        let mut stmt = tx
+            .prepare("SELECT pos, tenant, credential FROM batches WHERE state = 1")
+            .map_err(Error::from_sqlite)?;
+        let mut rows = stmt.query([]).map_err(Error::from_sqlite)?;
+        while let Some(row) = rows.next().map_err(Error::from_sqlite)? {
+            let pos: i64 = row.get(0).map_err(Error::from_sqlite)?;
+            let tenant: i64 = row.get(1).map_err(Error::from_sqlite)?;
+            let credential: i64 = row.get(2).map_err(Error::from_sqlite)?;
+            let class = (options.legacy_hold_class)(tenant as u64, credential as u64);
+            legacy.push((pos, class));
+        }
+    }
+    let legacy_code = Outcome::LegacyUnresolved.to_i64();
+    for (pos, class) in legacy {
+        match class {
+            LegacyClass::Active => {
+                tx.execute(
+                    "UPDATE batches SET outcome = ?1, \
+                     delivery_flags = delivery_flags | ?2 WHERE pos = ?3",
+                    params![legacy_code, FLAG_POSSIBLY_IN_SINK as i64, pos],
+                )
+                .map_err(Error::from_sqlite)?;
+            }
+            LegacyClass::RevokedOrMissing => {
+                tx.execute(
+                    "UPDATE batches SET outcome = ?1, auth_hold = 1, \
+                     delivery_flags = delivery_flags | ?2 WHERE pos = ?3",
+                    params![legacy_code, FLAG_POSSIBLY_IN_SINK as i64, pos],
+                )
+                .map_err(Error::from_sqlite)?;
+            }
+        }
+    }
+
+    tx.execute(
+        "INSERT INTO meta(key, value) VALUES('format_version', ?1) \
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![FORMAT_VERSION.to_string()],
+    )
+    .map_err(Error::from_sqlite)?;
+
+    // Kill window between classification and COMMIT (migration crash test).
+    let _ = failpoint::maybe_trigger(&options.failpoint, Failpoint::MigrateBeforeCommit);
+
+    tx.commit().map_err(Error::from_sqlite)?;
+
+    // Kill window after COMMIT (migration crash test): the migration is
+    // durable and complete here, but the open has not yet finished.
+    let _ = failpoint::maybe_trigger(&options.failpoint, Failpoint::MigrateAfterCommit);
+
+    Ok(())
 }
 
 fn parse_version(s: &str) -> Option<(u32, u32, u32)> {

@@ -27,7 +27,9 @@ use bytes::Bytes;
 use http_body_util::Full;
 use hyper::{body::Incoming, client::conn::http1, header, Method, Request, Response, Uri};
 use hyper_util::rt::TokioIo;
-use observer_ingest_log::{BatchState, IngestLog, Position, SqliteLog, StoredBatch};
+use observer_ingest_log::{
+    BatchState, IngestLog, Position, Settled, Settlement, SqliteLog, StoredBatch,
+};
 use opentelemetry_proto::tonic::collector::{
     logs::v1::ExportLogsServiceRequest, trace::v1::ExportTraceServiceRequest,
 };
@@ -278,16 +280,20 @@ async fn process(
         stats.held_skipped += 1;
         return Step::Advance(batch.position + 1);
     }
+    // A batch settled in a prior run (crash replay of a quarantine, or a
+    // retained accepted-with-hold row) is never re-dispatched.
+    if batch.outcome.is_some() {
+        return Step::Advance(batch.position + 1);
+    }
 
     // Recheck the credential before dispatch: a credential revoked after the
     // batch committed (and not yet reconciled into a hold) must never be sent.
     match authority.credential_active(batch.tenant, batch.credential) {
         Ok(true) => {}
         Ok(false) => {
-            // Hold idempotently, then skip. Never send revoked data. A failed
-            // hold must not advance the cursor (a later prefix retire would
-            // otherwise erase this still-pending revoked row).
-            match hold(log, batch.tenant, batch.credential, batch.position).await {
+            // Authority-hold idempotently, then skip. Never send revoked data.
+            // A failed hold must not advance the cursor.
+            match hold_authority(log, batch.tenant, batch.credential).await {
                 Ok(_) => {
                     stats.revoked_held += 1;
                     return Step::Advance(batch.position + 1);
@@ -320,9 +326,9 @@ async fn process(
                 signal.name(),
                 batch.position
             );
-            // Preserve and fail closed: hold the corrupt batch so it is never
-            // re-dispatched, never retired, and visible as Held.
-            return hold_terminal(log, batch, stats, signal).await;
+            // Preserve and fail closed: settle the corrupt batch so it is
+            // never re-dispatched, never retired.
+            return settle_terminal(log, batch, stats, signal, Settlement::corrupt()).await;
         }
     };
 
@@ -358,16 +364,22 @@ async fn process(
     {
         Outcome::Success => {
             stats.dispatched += 1;
-            match retire(log, batch.position).await {
-                Ok(_) => {
+            match settle(log, batch, Settlement::accepted()).await {
+                Ok(Settled::Deleted) => {
                     stats.retired += 1;
                     Step::Advance(batch.position + 1)
                 }
+                Ok(Settled::Recorded) | Ok(Settled::AlreadySettled) | Ok(Settled::Absent) => {
+                    // Recorded = accepted but authority-held (retained). The
+                    // others mean the row was already handled. Never
+                    // re-dispatch; advance past it.
+                    Step::Advance(batch.position + 1)
+                }
                 Err(e) => {
-                    // Delivered but not retired: keep the cursor so the retire
+                    // Delivered but not settled: keep the cursor so the settle
                     // is retried rather than silently dropping the row.
                     stats.log_errors += 1;
-                    eprintln!("observe consumer {}: retire failed: {e:?}", signal.name());
+                    eprintln!("observe consumer {}: settle failed: {e:?}", signal.name());
                     Step::Block(None)
                 }
             }
@@ -382,7 +394,14 @@ async fn process(
                 batch.position,
                 rejected
             );
-            hold_terminal(log, batch, stats, signal).await
+            settle_terminal(
+                log,
+                batch,
+                stats,
+                signal,
+                Settlement::partial(rejected as u64),
+            )
+            .await
         }
         Outcome::Permanent { status } => {
             stats.permanent += 1;
@@ -391,7 +410,7 @@ async fn process(
                 signal.name(),
                 batch.position
             );
-            hold_terminal(log, batch, stats, signal).await
+            settle_terminal(log, batch, stats, signal, Settlement::rejected(status)).await
         }
         Outcome::Retryable {
             status,
@@ -418,16 +437,18 @@ async fn process(
 }
 
 /// Preserve a terminal non-success batch (partial, permanent or corrupt) and
-/// fail closed. Holds the batch so it is retained, never re-dispatched and
-/// never erased by a later prefix retirement; then stops the consumer. A failed
-/// hold keeps the cursor put (retry the hold) rather than dropping the row.
-async fn hold_terminal(
+/// fail closed. Settles the batch so it is retained, never re-dispatched and
+/// never erased; then stops the consumer (S3 replaces this stop with
+/// quarantine-and-continue). A failed settle keeps the cursor put (retry the
+/// settle) rather than dropping the row.
+async fn settle_terminal(
     log: &Arc<SqliteLog>,
     batch: &StoredBatch,
     stats: &mut ConsumerStats,
     signal: Signal,
+    settlement: Settlement,
 ) -> Step {
-    match hold(log, batch.tenant, batch.credential, batch.position).await {
+    match settle(log, batch, settlement).await {
         Ok(_) => {
             stats.terminal_held += 1;
             Step::Stop
@@ -435,7 +456,7 @@ async fn hold_terminal(
         Err(e) => {
             stats.log_errors += 1;
             eprintln!(
-                "observe consumer {}: terminal hold failed for batch {}: {e:?}",
+                "observe consumer {}: terminal settle failed for batch {}: {e:?}",
                 signal.name(),
                 batch.position
             );
@@ -509,23 +530,25 @@ fn set_attr(attrs: &mut Vec<KeyValue>, key: &str, value: &str) {
     });
 }
 
-async fn retire(log: &Arc<SqliteLog>, position: Position) -> Result<()> {
+/// Settle one batch's known outcome, scoped to `(position, batch_id)`.
+async fn settle(
+    log: &Arc<SqliteLog>,
+    batch: &StoredBatch,
+    settlement: Settlement,
+) -> Result<Settled> {
     let log = log.clone();
-    tokio::task::spawn_blocking(move || log.retire(position))
+    let position = batch.position;
+    let batch_id = batch.batch_id;
+    tokio::task::spawn_blocking(move || log.settle(position, &batch_id, settlement))
         .await
         .map_err(|_| Error::Internal)?
-        .map_err(|_| Error::Internal)?;
-    Ok(())
+        .map_err(|_| Error::Internal)
 }
 
-async fn hold(
-    log: &Arc<SqliteLog>,
-    tenant: u64,
-    credential: u64,
-    position: Position,
-) -> Result<()> {
+/// Authority-hold one credential (position-free); see [`IngestLog::hold_authority`].
+async fn hold_authority(log: &Arc<SqliteLog>, tenant: u64, credential: u64) -> Result<()> {
     let log = log.clone();
-    tokio::task::spawn_blocking(move || log.hold(tenant, credential, position))
+    tokio::task::spawn_blocking(move || log.hold_authority(tenant, credential))
         .await
         .map_err(|_| Error::Internal)?
         .map_err(|_| Error::Internal)?;
