@@ -2185,14 +2185,23 @@ async fn c3_tenant_5xx_with_others_succeeding_never_exhausts() {
     );
 
     sink.set_mode("alpha", SinkMode::Ok).await;
+    // Wait for durable retirement, not merely the sink's 200: the sink acks
+    // before the consumer commits the settle, so shutting down on `ok(alpha)`
+    // raced that settle and could leave `retired` short (retired 5 vs 6).
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while sink.ok("alpha").await < 1 && std::time::Instant::now() < deadline {
+    while !drained(app.logs().as_ref()) && std::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     let _ = tx.send(true);
     let stats = handle.await.unwrap();
+    assert!(
+        sink.ok("alpha").await >= 1,
+        "alpha delivered after recovery"
+    );
+    assert_eq!(sink.ok("beta").await, 5, "beta drained independently");
     assert_eq!(stats.quarantined, 0, "alpha never quarantined: {stats:?}");
     assert_eq!(stats.retired, 6);
+    assert!(drained(app.logs().as_ref()), "all rows durably retired");
 }
 
 /// C4: every tenant 503 for a bounded window. The signal enters an outage,
