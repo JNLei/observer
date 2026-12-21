@@ -39,7 +39,7 @@
 //! a unit for durability — copy both, never the database alone, and never
 //! checkpoint a backup that omits the WAL.
 //!
-//! Two migration limitations are worth knowing before relying on the counter:
+//! Three migration limitations are worth knowing before relying on the counter:
 //!
 //! * **Conservation counts, it does not identify.** The v3 invariant proves no
 //!   assigned sequence was *lost* (count), but it cannot prove a retained row
@@ -53,6 +53,11 @@
 //!   the v1 → v2 transaction has already committed and is not rolled back.
 //!   The file remains openable by this release (which retries v2 → v3), but a
 //!   pre-S4a build would see it at v2 rather than v1.
+//! * **v2 can only detect a gap in its defined shape.** The strict v2 check
+//!   refuses a gap at or above the lowest pending row of a tenant, but a held
+//!   row below the first pending row, a quarantined row, a wholly lost tenant,
+//!   or a lost first pending row were never recorded by v2. Those are counted
+//!   as `retired` at the v2 → v3 backfill rather than refused.
 //!
 //! # Failure semantics
 //!

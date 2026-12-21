@@ -363,20 +363,72 @@ fn sparse_settle_crash_random() {
     eprintln!("sparse-settle crash suite: 20 seeded SIGKILLs passed (both windows)");
 }
 
+/// Negative control for the uncommitted accepted-in-flight presence check.
+/// Seed 0 kills in the pre-settle window with the one in-flight attempt at
+/// position 2 (accepted intent). We delete that row and reconcile the tenant's
+/// bytes and `retired` so BOTH the byte reconciliation and conservation still
+/// hold, then assert `reconcile_sparse` refuses the loss — proving the presence
+/// check catches it independently of accounting.
+#[test]
+fn sparse_settle_missing_row_uncommitted_accepted() {
+    let bin = env!("CARGO_BIN_EXE_crash-child");
+    let parent = common::temp_dir("sparse-settle-missing-row");
+    // Produces and validates the seed-0 crash state; returns Ok(false) for the
+    // uncommitted window.
+    assert!(
+        !run_sparse_settle(bin, &parent, 0).unwrap(),
+        "seed 0 must be the uncommitted window"
+    );
+
+    let run_dir = parent.join("seed-0");
+    let db = run_dir.join("db.sqlite");
+    let ledger = run_dir.join("ledger");
+
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let (tenant, payload_len): (i64, i64) = conn
+            .query_row(
+                "SELECT tenant, length(payload) FROM batches WHERE pos = 2",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        conn.execute("DELETE FROM batches WHERE pos = 2", [])
+            .unwrap();
+        conn.execute(
+            "UPDATE tenant_usage SET bytes = bytes - ?1, retired = retired + 1 WHERE tenant = ?2",
+            rusqlite::params![payload_len, tenant],
+        )
+        .unwrap();
+    }
+
+    let err = reconcile_sparse(&db, &ledger, 2, false).unwrap_err();
+    assert!(
+        err.contains("missing"),
+        "expected a missing-row error, got: {err}"
+    );
+    common::cleanup(&parent);
+}
+
 /// Wait for a marker file to appear, failing if the child exits first (early
 /// exit, e.g. a child that bails with no settles must fail, not pass).
 fn wait_marker_or_exit(child: &mut Child, marker: &Path) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_secs(30);
-    while Instant::now() < deadline {
+    loop {
         if marker.exists() {
             return Ok(());
         }
         if child.try_wait().map_err(|e| e.to_string())?.is_some() {
             return Err(format!("child exited before {}", marker.display()));
         }
+        if Instant::now() >= deadline {
+            // Reap our own child rather than leaving it blocked on a handshake.
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("timed out waiting for {}", marker.display()));
+        }
         std::thread::sleep(Duration::from_millis(2));
     }
-    Err(format!("timed out waiting for {}", marker.display()))
 }
 
 /// Returns `Ok(true)` when the in-flight attempt was killed after COMMIT
@@ -426,7 +478,11 @@ fn run_sparse_settle(bin: &str, parent: &Path, seed: u64) -> Result<bool, String
         // Drive the child into the post-COMMIT, pre-receipt window.
         wait_marker_or_exit(&mut child, &pre)
             .map_err(|e| format!("child did not reach the pre window: {e}"))?;
-        std::fs::write(&go, b"go").map_err(|e| e.to_string())?;
+        if let Err(e) = std::fs::write(&go, b"go") {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("write go marker: {e}"));
+        }
         wait_marker_or_exit(&mut child, &post)
             .map_err(|e| format!("child did not reach the post window: {e}"))?;
     } else {
@@ -608,7 +664,14 @@ fn reconcile_sparse(
                         if batch.is_some() {
                             return Err(format!("committed accepted pos {pos} still retained"));
                         }
-                    } else if let Some(b) = batch {
+                    } else {
+                        // The settle has not run in this window: the row must
+                        // still be present, pending and unheld. Requiring
+                        // presence (not merely "not settled") is what makes a
+                        // missing uncommitted row a loss even when the bytes
+                        // and counters have been reconciled.
+                        let b = batch
+                            .ok_or_else(|| format!("uncommitted accepted pos {pos} missing"))?;
                         if b.outcome.is_some() || b.auth_hold {
                             return Err(format!("uncommitted accepted pos {pos} inconsistent"));
                         }

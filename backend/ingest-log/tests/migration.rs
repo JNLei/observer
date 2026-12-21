@@ -835,9 +835,12 @@ fn downgrade_refused_v3() {
 //   1. 20 failpoint runs, each asserting the specific window it hit: a
 //      before-commit kill leaves intact v2 (which the next open migrates), an
 //      after-commit kill leaves complete v3. The raw on-disk state is inspected
-//      before reopening.
-//   2. 20 timed SIGKILLs with no failpoint, so a real mid-migration kill
-//      leaves intact v2 or complete v3 — never a mix.
+//      before reopening. These windows are the only evidence of the COMMIT
+//      boundary.
+//   2. 20 timed SIGKILLs with no failpoint. They land early, in the read-only
+//      verify scan before any write (ALTER/backfill/COMMIT), so they observe
+//      intact v2 — they do not exercise the write phase and are not treated as
+//      evidence of commit atomicity.
 // ---------------------------------------------------------------------------
 
 /// Inspect the raw on-disk version and whether the v3 `retired` column exists,
@@ -966,8 +969,10 @@ fn run_migrate_v3_timed(bin: &str, run_dir: &Path, seed: u64) -> Result<(), Stri
     let barrier = run_dir.join("barrier");
     std::fs::create_dir_all(&barrier).unwrap();
 
-    // A large v2 file makes the migration slow enough that a short seeded delay
-    // always lands mid-migration (real SIGKILL, no failpoint).
+    // A large v2 file keeps open in its early read-only verify scan long enough
+    // for the short seeded delay (real SIGKILL, no failpoint). The kill lands
+    // before ALTER/backfill/COMMIT, so we observe intact v2, not a write-phase
+    // state.
     let rows = 10_000u64;
     let mut cmd = Command::new(bin);
     cmd.arg("--mode")
@@ -1011,11 +1016,12 @@ fn run_migrate_v3_timed(bin: &str, run_dir: &Path, seed: u64) -> Result<(), Stri
         return Err("child did not finish the v2 build".to_string());
     }
 
-    // Seeded delay, well under the migration time.
+    // Seeded delay lands in the verify scan (measured tens of ms before the
+    // first write); it is not assumed to hit the write phase.
     std::thread::sleep(Duration::from_millis(seed % 5));
 
-    // Early-exit guard: a child that already finished migrating is not a valid
-    // mid-migration kill.
+    // Early-exit guard: a child that already finished open is not a valid
+    // in-progress kill.
     if child.try_wait().map_err(|e| e.to_string())?.is_some() {
         let _ = child.wait();
         return Err("child exited before the timed kill (early exit)".to_string());
