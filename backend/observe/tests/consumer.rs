@@ -42,12 +42,16 @@ enum SinkMode {
     /// exponential backoff (not a fixed `Retry-After`) governs the retries.
     Serve503NoRetry,
     Serve400,
-    /// Permanent 409 Conflict (a 4xx rejection).
-    Serve409,
     /// 200 with a negative rejected-log count (invalid reply, F6).
     NegativeRejectedLogs,
     /// 200 with a negative rejected-span count (invalid reply, F6).
     NegativeRejectedSpans,
+    /// Deterministic lost-reply-then-terminal: drop exactly the first request
+    /// (lost reply → ambiguous), then return a partial for every later one.
+    DropFirstThenPartial(usize),
+    /// Deterministic lost-reply-then-terminal: drop exactly the first request,
+    /// then return 409 for every later one.
+    DropFirstThen409,
     DropReply,
 }
 
@@ -181,10 +185,23 @@ async fn spawn_sink() -> FakeSink {
                     SinkMode::Serve503 => (503, Some("1"), Vec::new()),
                     SinkMode::Serve503NoRetry => (503, None, Vec::new()),
                     SinkMode::Serve400 => (400, None, Vec::new()),
-                    SinkMode::Serve409 => (409, None, Vec::new()),
                     SinkMode::NegativeRejectedLogs => (200, None, encode_logs_response_negative()),
                     SinkMode::NegativeRejectedSpans => {
                         (200, None, encode_traces_response_negative())
+                    }
+                    SinkMode::DropFirstThenPartial(n) => {
+                        // Exactly one lost reply, deterministic across any
+                        // consumer-vs-test scheduling (no manual mode flip).
+                        if req.load(Ordering::SeqCst) == 1 {
+                            return;
+                        }
+                        (200, None, encode_logs_response(n))
+                    }
+                    SinkMode::DropFirstThen409 => {
+                        if req.load(Ordering::SeqCst) == 1 {
+                            return;
+                        }
+                        (409, None, Vec::new())
                     }
                     SinkMode::DropReply => return, // commit-then-drop: no response
                 };
@@ -602,7 +619,9 @@ async fn lost_reply_then_partial_carries_ambiguity_flags() {
     let (port, app) = spawn(&dir.0, Config::default()).await;
     let sink = spawn_sink().await;
     ingest_logs(port, &p.token, 1);
-    *sink.mode.lock().await = SinkMode::DropReply; // lost reply: ambiguous
+    // Deterministic fixture: exactly one lost reply, then a partial (no manual
+    // mode flip that can race the consumer's ambiguous retry).
+    *sink.mode.lock().await = SinkMode::DropFirstThenPartial(1);
 
     let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
     let (tx, rx) = watch::channel(false);
@@ -614,17 +633,6 @@ async fn lost_reply_then_partial_carries_ambiguity_flags() {
         fast_cfg(),
         rx,
     ));
-
-    // Wait for the first (dropped) attempt, then let the retry see a partial.
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while sink.requests.load(Ordering::SeqCst) < 1 && std::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    assert!(
-        sink.requests.load(Ordering::SeqCst) >= 1,
-        "no lost-reply attempt"
-    );
-    *sink.mode.lock().await = SinkMode::Partial(1);
 
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
@@ -683,7 +691,8 @@ async fn lost_reply_then_409_carries_ambiguity_flags_and_survives_reopen() {
     let (port, app, serve_handle) = spawn_controlled(&dir.0, Config::default()).await;
     let sink = spawn_sink().await;
     ingest_logs(port, &p.token, 1);
-    *sink.mode.lock().await = SinkMode::DropReply;
+    // Deterministic fixture: exactly one lost reply, then a 409.
+    *sink.mode.lock().await = SinkMode::DropFirstThen409;
 
     let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
     let (tx, rx) = watch::channel(false);
@@ -695,12 +704,6 @@ async fn lost_reply_then_409_carries_ambiguity_flags_and_survives_reopen() {
         fast_cfg(),
         rx,
     ));
-
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while sink.requests.load(Ordering::SeqCst) < 1 && std::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    *sink.mode.lock().await = SinkMode::Serve409;
 
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
@@ -1709,7 +1712,8 @@ mod failpoint_tests {
         let (port, app) = spawn_with_failpoint(&dir.0, fp, None).await;
         let sink = spawn_sink().await;
         ingest_logs(port, &p.token, 1);
-        *sink.mode.lock().await = SinkMode::DropReply;
+        // Deterministic fixture: exactly one lost reply, then a partial.
+        *sink.mode.lock().await = SinkMode::DropFirstThenPartial(1);
 
         let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
         let (tx, rx) = watch::channel(false);
@@ -1721,17 +1725,6 @@ mod failpoint_tests {
             settle_cfg(),
             rx,
         ));
-
-        // First attempt is dropped (ambiguous); the retry sees a partial.
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while sink.requests.load(Ordering::SeqCst) < 1 && std::time::Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        assert!(
-            sink.requests.load(Ordering::SeqCst) >= 1,
-            "no lost-reply attempt"
-        );
-        *sink.mode.lock().await = SinkMode::Partial(1);
 
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         loop {
