@@ -330,6 +330,20 @@ pub async fn run(
                 sched.in_flight.abort_all();
                 return run.stats;
             }
+            // Bounded recovery (finding 1): entering Probing but dispatching
+            // nothing — no eligible/open tenant, a held or revoked head, a
+            // read error, or a skip/block/corrupt — must not wedge the signal
+            // in Probing with nothing in flight. Fall back to Outage so the
+            // backoff timer re-arms a single probe next tick; delivery resumes
+            // as soon as an open tenant appears, without restart or hot loop.
+            if let SignalState::Probing { backoff } = sched.signal {
+                if sched.in_flight.is_empty() {
+                    sched.signal = SignalState::Outage {
+                        until: Instant::now() + backoff,
+                        backoff,
+                    };
+                }
+            }
         } else {
             run.stats.log_errors += 1;
         }

@@ -55,6 +55,10 @@ enum SinkMode {
     /// then return 409 for every later one.
     DropFirstThen409,
     DropReply,
+    /// Deterministic outage-then-ambiguous-probe: 503 (no Retry-After) on the
+    /// first request — a store-wide outage for a single tenant — then drop
+    /// every later request (the half-open probe becomes ambiguous).
+    Serve503ThenDrop,
 }
 
 struct FakeSink {
@@ -213,6 +217,10 @@ async fn spawn_sink() -> FakeSink {
                         (409, None, Vec::new())
                     }
                     SinkMode::DropReply => return, // commit-then-drop: no response
+                    // Only the routing sink exercises the stateful sequence;
+                    // the single-mode fake sink serves the 503 it would give
+                    // on the first request.
+                    SinkMode::Serve503ThenDrop => (503, None, Vec::new()),
                 };
                 let _ = write_response(&mut stream, status, retry_after, &resp).await;
             });
@@ -1736,6 +1744,19 @@ async fn spawn_routing_sink() -> RoutingSink {
                         }
                         return;
                     }
+                    SinkMode::Serve503ThenDrop => {
+                        // 503 on the first request, then drop (ambiguous).
+                        let n = a.lock().await.get(&tenant).copied().unwrap_or(0);
+                        if n > 1 {
+                            c.fetch_sub(1, Ordering::SeqCst);
+                            let mut cur_map = tif.lock().await;
+                            if let Some(cur) = cur_map.get_mut(&tenant) {
+                                *cur = cur.saturating_sub(1);
+                            }
+                            return;
+                        }
+                        (503, None, Vec::new())
+                    }
                     _ => (200, None, encode_logs_response(0)),
                 };
                 if status == 200 {
@@ -2432,6 +2453,135 @@ async fn c9_revoke_in_flight_ambiguous_reopens_flags3() {
             "exact held flags 3 after reopen"
         );
     }
+}
+
+/// Finding 1 regression: a signal that enters `Probing` but dispatches nothing
+/// (here: alpha's head is revoked-and-held between probes, so a half-open
+/// probe has no eligible row) must not wedge in `Probing` forever. The same
+/// consumer keeps probing on a backoff timer and recovers when a new tenant
+/// appears — all without restart, without resending the held row, and without
+/// a hot loop (alpha's request count stays at exactly its initial 503).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn probing_wedge_after_hold_recovers_without_restart() {
+    let dir = TempDir::new();
+    let p = provision(&dir.0, Capture::Full);
+    let (port, app) = spawn(&dir.0, Config::default()).await;
+    ingest_logs(port, &p.token, 1);
+    let sink = spawn_routing_sink().await;
+    sink.set_mode("alpha", SinkMode::Serve503NoRetry).await;
+    // Delay alpha's 503 reply so the revoke deterministically lands after the
+    // sink receives the request but before the 503 is processed and the
+    // half-open probe fires — otherwise the probe can race the revoke and
+    // re-send alpha. 100ms is well under request_timeout (300ms).
+    sink.set_delay("alpha", Duration::from_millis(100)).await;
+    let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
+    let (tx, rx) = watch::channel(false);
+    let handle = tokio::spawn(consumer::run(
+        Signal::Logs,
+        app.logs().clone(),
+        app.authority().clone(),
+        url,
+        s4c_cfg(4),
+        rx,
+    ));
+
+    // Alpha's first (and only) delivery 503s → the signal enters Outage.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while sink.attempts("alpha").await < 1 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // Revoke alpha between probes: its head becomes held, so every half-open
+    // probe finds nothing to dispatch (the wedge shape). Let several backoff
+    // windows elapse on empty probes before beta even exists.
+    let owner = Key::from_token(&p.owner_token).unwrap();
+    app.revoke_and_hold(&owner, &p.tenant, &p.credential_id)
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    // Beta appears later; the same consumer must recover and deliver all three.
+    let (beta_token, _) = provision_second_tenant(&app, &p.owner_token, "beta").await;
+    ingest_logs(port, &beta_token, 3);
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !drained(app.logs().as_ref()) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let _ = tx.send(true);
+    let stats = handle.await.unwrap();
+
+    assert_eq!(stats.retired, 3, "beta's 3 rows delivered without restart");
+    assert_eq!(sink.ok("beta").await, 3, "beta delivered exactly its rows");
+    assert_eq!(sink.attempts("alpha").await, 1, "alpha never re-sent");
+    let batches = app.logs().read(0, usize::MAX).unwrap();
+    assert_eq!(batches.len(), 1);
+    assert!(batches[0].auth_hold, "alpha's row held, not lost");
+    assert_eq!(batches[0].outcome, None);
+}
+
+/// Finding 1 + G1 on the probe path: alpha 503s into an outage, then its
+/// half-open probe is ambiguous (dropped reply) while alpha is revoked. The
+/// held row must carry exact flags 3 (never re-sent), and beta — ingested
+/// after the revoke — must still be delivered, proving the ambiguous probe
+/// path recovers rather than wedging.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn probe_ambiguous_revoke_flags3_beta_progress() {
+    let dir = TempDir::new();
+    let p = provision(&dir.0, Capture::Full);
+    let (port, app) = spawn(&dir.0, Config::default()).await;
+    ingest_logs(port, &p.token, 1);
+    let sink = spawn_routing_sink().await;
+    sink.set_mode("alpha", SinkMode::Serve503ThenDrop).await;
+    // A delay keeps the ambiguous probe in flight long enough to revoke while
+    // it is still active (and the 503 reply well under request_timeout).
+    sink.set_delay("alpha", Duration::from_millis(150)).await;
+    let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
+    let (tx, rx) = watch::channel(false);
+    let handle = tokio::spawn(consumer::run(
+        Signal::Logs,
+        app.logs().clone(),
+        app.authority().clone(),
+        url,
+        s4c_cfg(4),
+        rx,
+    ));
+
+    // First delivery 503s → outage; then the half-open probe is dispatched.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while sink.attempts("alpha").await < 2 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // Revoke while the probe is still in flight (its 150 ms reply window).
+    let owner = Key::from_token(&p.owner_token).unwrap();
+    app.revoke_and_hold(&owner, &p.tenant, &p.credential_id)
+        .unwrap();
+
+    // Beta appears later; must be delivered (no wedge on the ambiguous-probe
+    // path).
+    let (beta_token, _) = provision_second_tenant(&app, &p.owner_token, "beta").await;
+    ingest_logs(port, &beta_token, 3);
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !drained(app.logs().as_ref()) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let _ = tx.send(true);
+    let stats = handle.await.unwrap();
+
+    assert_eq!(stats.retired, 3, "beta's 3 rows delivered without restart");
+    assert_eq!(sink.ok("beta").await, 3, "beta delivered exactly its rows");
+    // Delivery 503 + one probe, nothing after the revoke.
+    assert_eq!(sink.attempts("alpha").await, 2, "alpha never re-sent");
+    let batches = app.logs().read(0, usize::MAX).unwrap();
+    assert_eq!(batches.len(), 1);
+    assert!(batches[0].auth_hold);
+    assert_eq!(batches[0].outcome, None);
+    assert_eq!(
+        batches[0].flags,
+        FLAG_AMBIGUOUS_ATTEMPT | FLAG_POSSIBLY_IN_SINK,
+        "exact held flags 3 on the ambiguous probe path"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -3403,45 +3553,67 @@ mod failpoint_tests {
         );
     }
 
-    /// C6: 4 tenants × 2 rows, `SettleRejectOnce` × 4 (one refusal per first
-    /// row). The deferred settle must advance past the refused row so the
-    /// second row is dispatched and the refused row is never re-read: each row
-    /// is delivered exactly once. This is the negative control for the mutant
-    /// that drops the `after_seq` advance on a deferred settle (which would
-    /// re-dispatch the refused row — 3 attempts for that tenant).
+    /// C6: refuse the k-th settle (`SettleRejectOnce` at k, for k = 2..=4)
+    /// among 4 tenants × 2 rows with no per-tenant delay. The deferred settle
+    /// must advance past the refused row so the second row is dispatched and
+    /// the refused row is never re-read: each row is delivered exactly once.
+    ///
+    /// The no-delay + at-k shape is the negative control for the mutant that
+    /// drops the `after_seq` advance on a deferred settle: the refusal lands on
+    /// a result collected by `try_join_next`, so the deferred (still-open) row
+    /// is re-read by `fill` in the same tick and delivered a second time — a
+    /// duplicate the test detects by stable record identity, not by counters.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn c6_settle_reject_once_under_concurrency() {
-        let dir = TempDir::new();
-        let p = provision(&dir.0, Capture::Full);
-        let fp = Some(FailpointConfig::first_n(Failpoint::SettleRejectOnce, 4));
-        let (port, app) = spawn_with_failpoint(&dir.0, fp, None).await;
-        let mut tokens = vec![p.token.clone()];
-        for name in ["b", "c", "d"] {
-            let (t, _) = provision_second_tenant(&app, &p.owner_token, name).await;
-            tokens.push(t);
-        }
-        for t in &tokens {
-            ingest_logs(port, t, 2);
-        }
-        let sink = spawn_routing_sink().await;
-        for name in ["alpha", "b", "c", "d"] {
-            sink.set_delay(name, Duration::from_millis(20)).await;
-        }
-        let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
-        let stats = run_to_drain_cfg(&app, url, s4c_cfg(4)).await;
+        for k in 2..=4u64 {
+            let dir = TempDir::new();
+            let p = provision(&dir.0, Capture::Full);
+            let fp = Some(FailpointConfig::at(Failpoint::SettleRejectOnce, k));
+            let (port, app) = spawn_with_failpoint(&dir.0, fp, None).await;
+            let mut tokens = vec![p.token.clone()];
+            for name in ["b", "c", "d"] {
+                let (t, _) = provision_second_tenant(&app, &p.owner_token, name).await;
+                tokens.push(t);
+            }
+            for t in &tokens {
+                ingest_logs(port, t, 2);
+            }
+            let sink = spawn_routing_sink().await;
+            let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
+            let stats = run_to_drain_cfg(&app, url, s4c_cfg(4)).await;
 
-        assert_eq!(stats.retired, 8, "all eight accepted: {stats:?}");
-        assert!(stats.settle_retries >= 4, "N settle refusals: {stats:?}");
-        assert_eq!(stats.faulted, 0);
-        for name in ["alpha", "b", "c", "d"] {
-            assert_eq!(
-                sink.attempts(name).await,
-                2,
-                "{name} delivered each of its 2 rows exactly once (0 redispatches)"
+            assert_eq!(stats.retired, 8, "k={k}: all eight accepted: {stats:?}");
+            assert!(
+                stats.settle_retries >= 1,
+                "k={k}: refusal counted: {stats:?}"
             );
-            assert_eq!(sink.ok(name).await, 2, "{name} accepted both rows");
+            assert_eq!(stats.faulted, 0);
+            // Identity first, not counters: a duplicate delivery (the same
+            // stamped batch re-sent) is the hazard; assert it before the
+            // per-tenant attempt counts so the mutant fails on identity.
+            let ids: Vec<String> = sink
+                .received()
+                .await
+                .iter()
+                .map(|b| record_id_of_request(b).expect("stamped record id"))
+                .collect();
+            assert_eq!(ids.len(), 8, "k={k}: exactly 8 deliveries total");
+            let unique: std::collections::HashSet<&str> = ids.iter().map(|s| s.as_str()).collect();
+            assert_eq!(
+                unique.len(),
+                ids.len(),
+                "k={k}: no duplicate delivery by identity"
+            );
+            for name in ["alpha", "b", "c", "d"] {
+                assert_eq!(
+                    sink.attempts(name).await,
+                    2,
+                    "k={k}: {name} delivered each of its 2 rows exactly once"
+                );
+                assert_eq!(sink.ok(name).await, 2, "k={k}: {name} accepted both rows");
+            }
+            assert!(drained(app.logs().as_ref()));
         }
-        assert!(drained(app.logs().as_ref()));
     }
 
     /// Finding 2: a transient tenant-discovery read failure must keep scheduler
