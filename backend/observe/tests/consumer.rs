@@ -22,13 +22,13 @@ use opentelemetry_proto::tonic::collector::trace::v1::{
     ExportTracePartialSuccess, ExportTraceServiceResponse,
 };
 use prost::Message;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{watch, Mutex};
+use tokio::sync::{watch, Mutex, Notify};
 
 // ---------------------------------------------------------------------------
 // Controllable loopback OTLP sink
@@ -356,6 +356,31 @@ fn ingest_logs(port: u16, token: &str, n: u64) {
     for i in 1..=n {
         let body = logs_request(vec![make_log(i)], vec![]);
         assert_eq!(post_logs(port, token, body).status, 200, "ingest log {i}");
+    }
+}
+
+/// Ingest one synthetic log whose body is `log body {seq}` (the identity the
+/// routing sink decodes back via [`seq_of_request`]). The body seq is an
+/// arbitrary test-local identifier; the tenant's gap-free `tenant_seq` advances
+/// independently of it.
+fn ingest_one(port: u16, token: &str, seq: u64) {
+    let body = logs_request(vec![make_log(seq)], vec![]);
+    assert_eq!(post_logs(port, token, body).status, 200, "ingest log {seq}");
+}
+
+/// Owned `observe serve` subprocess that is SIGKILLed and reaped on drop (D2).
+struct KillChild(std::process::Child);
+
+impl KillChild {
+    fn kill(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+impl Drop for KillChild {
+    fn drop(&mut self) {
+        self.kill();
     }
 }
 
@@ -1609,6 +1634,26 @@ fn record_id_of_request(body: &[u8]) -> Option<String> {
         })
 }
 
+/// Decode the synthetic `log body {seq}` sequence number from the first log
+/// record's body, used to identify which synthetic row a sink request carries
+/// (D1–D4 per-batch routing and latency/share measurement).
+fn seq_of_request(body: &[u8]) -> Option<u64> {
+    use opentelemetry_proto::tonic::common::v1::any_value::Value as V;
+    let req = ExportLogsServiceRequest::decode(body).ok()?;
+    let rec = req
+        .resource_logs
+        .first()?
+        .scope_logs
+        .first()?
+        .log_records
+        .first()?;
+    let s = match rec.body.as_ref()?.value.as_ref()? {
+        V::StringValue(s) => s,
+        _ => return None,
+    };
+    s.strip_prefix("log body ")?.parse().ok()
+}
+
 struct RoutingSink {
     port: u16,
     modes: Arc<Mutex<HashMap<String, SinkMode>>>,
@@ -1621,6 +1666,19 @@ struct RoutingSink {
     tenant_max: Arc<Mutex<HashMap<String, usize>>>,
     /// Every request body received (for record-ID duplication checks).
     received: Arc<Mutex<Vec<Vec<u8>>>>,
+    /// Per-synthetic-row mode override (seq → mode), checked before the
+    /// per-tenant mode (D2/D3/D4 batch-specific failures).
+    batch_modes: Arc<Mutex<HashMap<u64, SinkMode>>>,
+    /// First time each synthetic row was attempted (request received).
+    attempted: Arc<Mutex<HashMap<u64, Instant>>>,
+    /// First time each synthetic row got a 200 (delivered).
+    delivered: Arc<Mutex<HashMap<u64, Instant>>>,
+    /// Number of 200s returned per synthetic row (duplicate-dispatch detection,
+    /// B2 exact ID counts). Only read by the failpoint-gated B2 test.
+    #[allow(dead_code)]
+    delivered_count: Arc<Mutex<HashMap<u64, usize>>>,
+    /// Sequences whose reply is held until `release` (S1 test determinism).
+    held: Arc<Mutex<HashMap<u64, Arc<Notify>>>>,
 }
 
 impl RoutingSink {
@@ -1657,6 +1715,49 @@ impl RoutingSink {
             .copied()
             .unwrap_or(0)
     }
+    async fn set_batch_mode(&self, seq: u64, mode: SinkMode) {
+        self.batch_modes.lock().await.insert(seq, mode);
+    }
+    async fn clear_batch_mode(&self, seq: u64) {
+        self.batch_modes.lock().await.remove(&seq);
+    }
+    async fn attempted_seqs(&self) -> Vec<u64> {
+        let mut v: Vec<u64> = self.attempted.lock().await.keys().copied().collect();
+        v.sort_unstable();
+        v
+    }
+    async fn delivered_seqs(&self) -> Vec<u64> {
+        let mut v: Vec<u64> = self.delivered.lock().await.keys().copied().collect();
+        v.sort_unstable();
+        v
+    }
+    async fn delivered_time(&self, seq: u64) -> Option<Instant> {
+        self.delivered.lock().await.get(&seq).copied()
+    }
+    #[allow(dead_code)]
+    async fn delivered_count(&self, seq: u64) -> usize {
+        self.delivered_count
+            .lock()
+            .await
+            .get(&seq)
+            .copied()
+            .unwrap_or(0)
+    }
+    /// Hold the reply for `seq` until `release` is called: the request is still
+    /// recorded as attempted, but the sink does not respond yet (S1 test gate).
+    async fn hold_reply(&self, seq: u64) {
+        self.held
+            .lock()
+            .await
+            .entry(seq)
+            .or_insert_with(|| Arc::new(Notify::new()));
+    }
+    /// Release a held reply for `seq`; the sink then responds.
+    async fn release(&self, seq: u64) {
+        if let Some(n) = self.held.lock().await.remove(&seq) {
+            n.notify_one();
+        }
+    }
 }
 
 /// Spawn a per-tenant routing sink: per-tenant modes and delays, per-tenant
@@ -1673,7 +1774,12 @@ async fn spawn_routing_sink() -> RoutingSink {
     let tenant_max = Arc::new(Mutex::new(HashMap::<String, usize>::new()));
     let tenant_in_flight = Arc::new(Mutex::new(HashMap::<String, usize>::new()));
     let received = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
-    let (m2, d2, a2, o2, c2, mc2, tm2, tif2, rc2) = (
+    let batch_modes = Arc::new(Mutex::new(HashMap::<u64, SinkMode>::new()));
+    let attempted = Arc::new(Mutex::new(HashMap::<u64, Instant>::new()));
+    let delivered = Arc::new(Mutex::new(HashMap::<u64, Instant>::new()));
+    let delivered_count = Arc::new(Mutex::new(HashMap::<u64, usize>::new()));
+    let held = Arc::new(Mutex::new(HashMap::<u64, Arc<Notify>>::new()));
+    let (m2, d2, a2, o2, c2, mc2, tm2, tif2, rc2, bm2, at2, dl2, dc2, hl2) = (
         modes.clone(),
         delays.clone(),
         attempts.clone(),
@@ -1683,13 +1789,18 @@ async fn spawn_routing_sink() -> RoutingSink {
         tenant_max.clone(),
         tenant_in_flight.clone(),
         received.clone(),
+        batch_modes.clone(),
+        attempted.clone(),
+        delivered.clone(),
+        delivered_count.clone(),
+        held.clone(),
     );
     tokio::spawn(async move {
         loop {
             let Ok((mut stream, _)) = listener.accept().await else {
                 break;
             };
-            let (m, d, a, o, c, mc, tm, tif, rc) = (
+            let (m, d, a, o, c, mc, tm, tif, rc, bm, at, dl, dc, hl) = (
                 m2.clone(),
                 d2.clone(),
                 a2.clone(),
@@ -1699,6 +1810,11 @@ async fn spawn_routing_sink() -> RoutingSink {
                 tm2.clone(),
                 tif2.clone(),
                 rc2.clone(),
+                bm2.clone(),
+                at2.clone(),
+                dl2.clone(),
+                dc2.clone(),
+                hl2.clone(),
             );
             tokio::spawn(async move {
                 let Some(body) = read_request(&mut stream).await else {
@@ -1708,6 +1824,10 @@ async fn spawn_routing_sink() -> RoutingSink {
                 let inflight = c.fetch_add(1, Ordering::SeqCst) + 1;
                 mc.fetch_max(inflight, Ordering::SeqCst);
                 let tenant = tenant_of_request(&body).unwrap_or_else(|| "?".into());
+                let seq = seq_of_request(&body);
+                if let Some(s) = seq {
+                    at.lock().await.entry(s).or_insert(Instant::now());
+                }
                 // Track per-tenant in-flight and its peak.
                 {
                     let mut cur_map = tif.lock().await;
@@ -1728,7 +1848,21 @@ async fn spawn_routing_sink() -> RoutingSink {
                 if let Some(delay) = delay {
                     tokio::time::sleep(delay).await;
                 }
-                let mode = m.lock().await.get(&tenant).copied().unwrap_or(SinkMode::Ok);
+                // Hold the reply for a gated seq until the test releases it
+                // (S1): the request is already recorded as attempted.
+                if let Some(s) = seq {
+                    let n = hl.lock().await.get(&s).cloned();
+                    if let Some(n) = n {
+                        n.notified().await;
+                    }
+                }
+                let mode = match seq {
+                    Some(s) => match bm.lock().await.get(&s).copied() {
+                        Some(m) => m,
+                        None => m.lock().await.get(&tenant).copied().unwrap_or(SinkMode::Ok),
+                    },
+                    None => m.lock().await.get(&tenant).copied().unwrap_or(SinkMode::Ok),
+                };
                 let (status, retry_after, resp) = match mode {
                     SinkMode::Ok => (200, None, encode_logs_response(0)),
                     SinkMode::Partial(n) => (200, None, encode_logs_response(n)),
@@ -1765,6 +1899,14 @@ async fn spawn_routing_sink() -> RoutingSink {
                         .entry(tenant.clone())
                         .and_modify(|n| *n += 1)
                         .or_insert(1);
+                    if let Some(s) = seq {
+                        dl.lock().await.entry(s).or_insert(Instant::now());
+                        dc.lock()
+                            .await
+                            .entry(s)
+                            .and_modify(|n| *n += 1)
+                            .or_insert(1);
+                    }
                 }
                 let _ = write_response(&mut stream, status, retry_after, &resp).await;
                 c.fetch_sub(1, Ordering::SeqCst);
@@ -1785,6 +1927,11 @@ async fn spawn_routing_sink() -> RoutingSink {
         max_concurrency,
         tenant_max,
         received,
+        batch_modes,
+        attempted,
+        delivered,
+        delivered_count,
+        held,
     }
 }
 
@@ -2038,14 +2185,23 @@ async fn c3_tenant_5xx_with_others_succeeding_never_exhausts() {
     );
 
     sink.set_mode("alpha", SinkMode::Ok).await;
+    // Wait for durable retirement, not merely the sink's 200: the sink acks
+    // before the consumer commits the settle, so shutting down on `ok(alpha)`
+    // raced that settle and could leave `retired` short (retired 5 vs 6).
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while sink.ok("alpha").await < 1 && std::time::Instant::now() < deadline {
+    while !drained(app.logs().as_ref()) && std::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     let _ = tx.send(true);
     let stats = handle.await.unwrap();
+    assert!(
+        sink.ok("alpha").await >= 1,
+        "alpha delivered after recovery"
+    );
+    assert_eq!(sink.ok("beta").await, 5, "beta drained independently");
     assert_eq!(stats.quarantined, 0, "alpha never quarantined: {stats:?}");
     assert_eq!(stats.retired, 6);
+    assert!(drained(app.logs().as_ref()), "all rows durably retired");
 }
 
 /// C4: every tenant 503 for a bounded window. The signal enters an outage,
@@ -2585,6 +2741,1360 @@ async fn probe_ambiguous_revoke_flags3_beta_progress() {
 }
 
 // ---------------------------------------------------------------------------
+// S4d: two FIFO lanes per tenant (old rows <= live_floor, live rows above),
+// weighted old,old,old,live selection, and re-flooring on outage recovery.
+// ---------------------------------------------------------------------------
+
+/// D1: 1000-row backlog plus fixed-rate live appends. The live lane keeps
+/// delivering while the old lane drains its backlog, so live settle latency is
+/// bounded by the live queue (not the 1000-old backlog) and, during contention,
+/// the old lane takes a ~3/4 share of the dispatch bandwidth. Measured only,
+/// reported against a stated experimental bound — no production claim.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn d1_lanes_three_quarters_share_and_live_p95() {
+    let dir = TempDir::new();
+    let p = provision(&dir.0, Capture::Full);
+    let (port, app) = spawn(&dir.0, Config::default()).await;
+    ingest_logs(port, &p.token, 1000); // backlog -> old lane (floor = 1000)
+
+    let sink = spawn_routing_sink().await;
+    let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
+    let (tx, rx) = watch::channel(false);
+    let handle = tokio::spawn(consumer::run(
+        Signal::Logs,
+        app.logs().clone(),
+        app.authority().clone(),
+        url,
+        s4c_cfg(4),
+        rx,
+    ));
+
+    // Let the old lane establish a steady drain (and capture the floor) before
+    // appending live rows.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while sink.ok("alpha").await < 20 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // Durable-settle poller (N2): record when each live row leaves the open set
+    // — an upper bound on its durable settle time, since a poll sees the row
+    // disappear only after its settle commit. Polls only the live range
+    // (`tenant_seq > 1000`) so the 1000-row old backlog does not hide them.
+    let alpha_id = app
+        .authority()
+        .resolve(&p.tenant, &p.credential_id)
+        .unwrap()
+        .0;
+    let settle_times: Arc<Mutex<HashMap<u64, Instant>>> = Arc::new(Mutex::new(HashMap::new()));
+    let (poller_app, settle_times2) = (app.clone(), settle_times.clone());
+    let poller = tokio::spawn(async move {
+        let deadline = Instant::now() + Duration::from_secs(45);
+        let mut remaining: HashSet<u64> = (1001..=1100).collect();
+        let mut seen: HashSet<u64> = HashSet::new();
+        while !remaining.is_empty() && Instant::now() < deadline {
+            if let Ok(open) = poller_app.logs().read_open(alpha_id, 1000, 200, usize::MAX) {
+                let open_seqs: HashSet<u64> = open.iter().map(|b| b.tenant_seq as u64).collect();
+                // Only a row that was first seen open and then disappears has
+                // settled; rows not yet ingested must not count as settled.
+                for s in remaining.clone() {
+                    if open_seqs.contains(&s) {
+                        seen.insert(s);
+                    } else if seen.contains(&s) {
+                        settle_times2.lock().await.insert(s, Instant::now());
+                        remaining.remove(&s);
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    });
+
+    // Fixed-rate live appends while the old backlog is still draining, so both
+    // lanes stay ready for the whole measurement window. Appending at 50/s
+    // (above the ~25/s live-lane drain) keeps the live lane backlogged, so the
+    // contention share is observable without ballooning the live queue.
+    let t_start = Instant::now();
+    let mut ingest_times: HashMap<u64, Instant> = HashMap::new();
+    for seq in 1001..=1100u64 {
+        let t = Instant::now();
+        ingest_one(port, &p.token, seq);
+        ingest_times.insert(seq, t);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let t_end = Instant::now();
+
+    // Drain everything, then shut down. Each settle is a synchronous-FULL
+    // commit (~10 ms on this host), so 1200 rows need a generous deadline.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !drained(app.logs().as_ref()) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let _ = tx.send(true);
+    let _stats = handle.await.unwrap();
+    assert!(drained(app.logs().as_ref()), "all 1200 rows drain");
+    poller.await.unwrap();
+
+    // Durable settle latency (N2): the poller-observed upper bound on when each
+    // live row left the open set, measured from its ingest — p95, measured only.
+    let settle_times = settle_times.lock().await;
+    let mut latencies: Vec<u128> = Vec::new();
+    for seq in 1001..=1100u64 {
+        let ing = ingest_times[&seq];
+        if let Some(settled) = settle_times.get(&seq) {
+            latencies.push(settled.duration_since(ing).as_millis());
+        }
+    }
+    assert_eq!(latencies.len(), 100, "every live row durably settled");
+    latencies.sort_unstable();
+    let p95 = latencies[latencies.len() * 95 / 100];
+    // Stated experimental bound: live durable-settle p95 is bounded by the
+    // live-lane queue (its 1/4 share), not by the 1000-row old backlog. A
+    // strict-FIFO consumer would queue a late live row behind the whole
+    // ~10 s backlog drain; the lanes keep it under 5 s here. Measured only —
+    // no production claim.
+    eprintln!(
+        "D1 live durable settle p95 = {p95} ms (n={})",
+        latencies.len()
+    );
+    assert!(
+        p95 < 5000,
+        "live p95 {p95} ms exceeds the stated experimental bound of 5000 ms"
+    );
+
+    // 3/4 share during contention: old-lane rows (seq <= 1000) vs live-lane
+    // rows (seq > 1000) delivered within the append window.
+    let mut old = 0usize;
+    let mut live = 0usize;
+    for seq in 1..=1000u64 {
+        if sink
+            .delivered_time(seq)
+            .await
+            .is_some_and(|t| t >= t_start && t <= t_end)
+        {
+            old += 1;
+        }
+    }
+    for seq in 1001..=1100u64 {
+        if sink
+            .delivered_time(seq)
+            .await
+            .is_some_and(|t| t >= t_start && t <= t_end)
+        {
+            live += 1;
+        }
+    }
+    eprintln!("D1 share: old={old} live={live} (contention window)");
+    assert!(old >= 40, "old lane made progress during contention: {old}");
+    assert!(
+        live >= 12,
+        "live lane got a share during contention: {live}"
+    );
+    let old_share = old as f64 / (old + live) as f64;
+    assert!(
+        (0.70..=0.80).contains(&old_share),
+        "old lane ~3/4 share during contention, got {old_share:.3} (old={old} live={live})"
+    );
+}
+
+/// D2: a genuine intra-tenant sparse state (a stuck old head, a retired live
+/// row below it, an open live row above it) survives a SIGKILL mid-drain and
+/// reopens through the real `App` (r2 through the consumer), with the retained
+/// rows reconciled by stable identity and no loss or duplicate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn d2_intra_tenant_sparse_sigkill_reopens_and_reconciles() {
+    let dir = TempDir::new();
+    let p = provision(&dir.0, Capture::Full);
+    let sink = spawn_routing_sink().await;
+    // seq 1 (the old head) 503s forever; seq 3 drops its reply (ambiguous);
+    // seq 2 delivers. A short delay keeps seq 1's first reply in flight long
+    // enough to ingest the live rows after the floor (=1) is captured.
+    sink.set_batch_mode(1, SinkMode::Serve503NoRetry).await;
+    sink.set_batch_mode(3, SinkMode::DropReply).await;
+    sink.set_delay("alpha", Duration::from_millis(100)).await;
+
+    let port = free_port();
+    let mut child = KillChild(
+        std::process::Command::new(env!("CARGO_BIN_EXE_observer-observe"))
+            .arg("serve")
+            .arg(&dir.0)
+            .env("OBSERVE_LISTEN", format!("127.0.0.1:{port}"))
+            .env(
+                "OBSERVE_SINK_LOGS",
+                format!("http://127.0.0.1:{}/v1/logs", sink.port),
+            )
+            .env("OBSERVE_STAMP_IDENTITY", "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    wait_connect(port);
+
+    // Ingest the old head, wait for it to be dispatched (floor captured), then
+    // ingest the two live rows while that first reply is still delayed.
+    ingest_one(port, &p.token, 1);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while sink.attempted_seqs().await.iter().all(|&s| s != 1)
+        && std::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        sink.attempted_seqs().await.contains(&1),
+        "old head dispatched"
+    );
+    ingest_one(port, &p.token, 2);
+    ingest_one(port, &p.token, 3);
+
+    // seq 3 is only dispatched after seq 2 settled (same live lane, FIFO), so
+    // once seq 3 is received the state is: seq 1 open (503), seq 2 retired,
+    // seq 3 open — sparse. Kill in that state.
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while sink.attempted_seqs().await.iter().all(|&s| s != 3)
+        && std::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        sink.attempted_seqs().await.contains(&3),
+        "live seq 3 dispatched"
+    );
+    assert!(
+        sink.delivered_seqs().await.contains(&2),
+        "live seq 2 delivered"
+    );
+    child.kill();
+
+    // Reopen through the real App: the sparse state must be accepted (v3
+    // conservation), not refused as a gap.
+    let app = Arc::new(App::open(&dir.0, Config::default()).expect("reopen sparse state"));
+    let (tenant_id, _) = app
+        .authority()
+        .resolve(&p.tenant, &p.credential_id)
+        .unwrap();
+    let stats = app.logs().tenant_stats(tenant_id).unwrap();
+    assert_eq!(stats.tenant_seq, 3, "high water preserved");
+    assert_eq!(stats.retired, 1, "exactly seq 2 retired before the kill");
+    let open = app.logs().read_open(tenant_id, 0, 100, usize::MAX).unwrap();
+    let seqs: Vec<i64> = open.iter().map(|b| b.tenant_seq).collect();
+    assert_eq!(seqs, vec![1, 3], "genuine sparse pending rows 1 and 3");
+
+    // Re-drain on a healthy sink: seq 1 and seq 3 deliver (seq 2 already
+    // retired), so every row is delivered exactly once — no loss, no duplicate.
+    let fresh = spawn_routing_sink().await;
+    let url = format!("http://127.0.0.1:{}/v1/logs", fresh.port);
+    let stats2 = run_to_drain_s4c(&app, url, s4c_cfg(4)).await;
+    assert_eq!(stats2.retired, 2, "seq 1 and seq 3 retired after reopen");
+    let fresh_delivered = fresh.delivered_seqs().await;
+    assert_eq!(
+        fresh_delivered,
+        vec![1, 3],
+        "only the open rows re-delivered"
+    );
+    assert_eq!(
+        sink.delivered_seqs().await,
+        vec![2],
+        "seq 2 delivered once, pre-kill"
+    );
+    assert!(drained(app.logs().as_ref()));
+}
+
+/// D3: poison requires actual same-tenant, other-batch full success between
+/// failures. Case 1: a per-batch 503 on the old head while the same tenant's
+/// live lane succeeds -> `retry_exhausted` after the budget (live-lane success
+/// is the same-tenant evidence). Case 2: a tenant-wide 503 -> never quarantined
+/// (no same-tenant evidence exists).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn d3_poison_needs_same_tenant_evidence() {
+    // Case 1: batch-specific 503 on the old head, live lane succeeds.
+    {
+        let dir = TempDir::new();
+        let p = provision(&dir.0, Capture::Full);
+        let (port, app) = spawn(&dir.0, Config::default()).await;
+        let sink = spawn_routing_sink().await;
+        sink.set_batch_mode(1, SinkMode::Serve503NoRetry).await;
+        sink.set_delay("alpha", Duration::from_millis(100)).await;
+        let mut cfg = s4c_cfg(4);
+        cfg.max_poison_attempts = 2;
+        ingest_one(port, &p.token, 1);
+        let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
+        let (tx, rx) = watch::channel(false);
+        let handle = tokio::spawn(consumer::run(
+            Signal::Logs,
+            app.logs().clone(),
+            app.authority().clone(),
+            url,
+            cfg,
+            rx,
+        ));
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while sink.attempted_seqs().await.iter().all(|&s| s != 1)
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Live lane rows, ingested after the floor (=1) was captured. Four rows
+        // so the live lane stays open through the old head's final poison
+        // accrual: the exhaust must happen while a same-tenant live row is
+        // still pending (two active lanes), never after the live lane has
+        // drained (which would be an outage, not batch poison — S4d B1).
+        ingest_one(port, &p.token, 2);
+        ingest_one(port, &p.token, 3);
+        ingest_one(port, &p.token, 4);
+        ingest_one(port, &p.token, 5);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while !settled(app.logs().as_ref()) && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let _ = tx.send(true);
+        let stats = handle.await.unwrap();
+
+        let batches = app.logs().read(0, usize::MAX).unwrap();
+        let old_head = batches
+            .iter()
+            .find(|b| b.tenant_seq == 1)
+            .expect("old head retained as a quarantine");
+        assert_eq!(
+            old_head.outcome,
+            Some(Outcome::RetryExhausted),
+            "old head exhausted via same-tenant (live-lane) evidence"
+        );
+        assert_eq!(stats.quarantined, 1, "only the old head quarantined");
+        assert_eq!(stats.retired, 4, "the four live-lane rows delivered");
+        assert_eq!(
+            sink.delivered_seqs().await,
+            vec![2, 3, 4, 5],
+            "live lane delivered"
+        );
+    }
+
+    // Case 2: tenant-wide 503 -> no same-tenant success, never quarantined.
+    {
+        let dir = TempDir::new();
+        let p = provision(&dir.0, Capture::Full);
+        let (port, app) = spawn(&dir.0, Config::default()).await;
+        ingest_logs(port, &p.token, 3);
+        let sink = spawn_routing_sink().await;
+        sink.set_mode("alpha", SinkMode::Serve503NoRetry).await;
+        let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
+        let (tx, rx) = watch::channel(false);
+        let handle = tokio::spawn(consumer::run(
+            Signal::Logs,
+            app.logs().clone(),
+            app.authority().clone(),
+            url,
+            s4c_cfg(4),
+            rx,
+        ));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let _ = tx.send(true);
+        let stats = handle.await.unwrap();
+        assert_eq!(stats.quarantined, 0, "a tenant-wide 503 never quarantines");
+        let batches = app.logs().read(0, usize::MAX).unwrap();
+        assert_eq!(batches.len(), 3, "all rows retained");
+        assert!(batches.iter().all(|b| b.outcome.is_none()));
+    }
+}
+
+/// D4: the lane boundary is re-floored on outage recovery — rows ingested
+/// during the outage become old (backlog) and only post-recovery rows are live.
+/// After recovery the old head (seq 1) stays stuck, so its old-lane successors
+/// (seq 2,3) stay blocked while the post-recovery live row (seq 4) proceeds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn d4_refloor_on_recovery() {
+    let dir = TempDir::new();
+    let p = provision(&dir.0, Capture::Full);
+    let (port, app) = spawn(&dir.0, Config::default()).await;
+    let (beta_token, beta_cred) = provision_second_tenant(&app, &p.owner_token, "beta").await;
+    let (beta_id, _) = app.authority().resolve("beta", &beta_cred).unwrap();
+    let sink = spawn_routing_sink().await;
+    // Both old heads 503 -> store-wide outage (two distinct tenants failed).
+    sink.set_batch_mode(1, SinkMode::Serve503NoRetry).await;
+    sink.set_batch_mode(1001, SinkMode::Serve503NoRetry).await;
+    ingest_one(port, &p.token, 1);
+    ingest_one(port, &beta_token, 1001);
+
+    let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
+    let (tx, rx) = watch::channel(false);
+    let handle = tokio::spawn(consumer::run(
+        Signal::Logs,
+        app.logs().clone(),
+        app.authority().clone(),
+        url,
+        s4c_cfg(4),
+        rx,
+    ));
+
+    // Both tenants fail -> outage. Wait until both old heads have been
+    // attempted (the outage is entered only after two distinct tenants failed).
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let attempted = sink.attempted_seqs().await;
+        if attempted.contains(&1) && attempted.contains(&1001) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "both tenants did not fail within the deadline"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // Rows piled up during the outage (alpha seq 2,3).
+    ingest_one(port, &p.token, 2);
+    ingest_one(port, &p.token, 3);
+
+    // Recover: beta's head succeeds (the probe), which re-floors alpha to seq 3.
+    sink.clear_batch_mode(1001).await;
+    // Durable synchronization (N1): `refloor` runs inside the same `handle_result`
+    // call, BEFORE the probe's settle retires beta's row. So waiting until beta's
+    // row is retired guarantees alpha's floor has already been re-set to its
+    // current high-water mark (seq 3) — no sleep and no ingest-before-refloor
+    // race. Only then ingest the post-recovery live row.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while app
+        .logs()
+        .tenant_stats(beta_id)
+        .map(|s| s.retired)
+        .unwrap_or(0)
+        < 1
+        && std::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        app.logs().tenant_stats(beta_id).unwrap().retired >= 1,
+        "beta recovered and retired"
+    );
+    ingest_one(port, &p.token, 4);
+
+    // The post-recovery live row (seq 4) delivers; the outage rows (seq 2,3)
+    // are old, stuck behind the still-503 old head (seq 1).
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !sink.delivered_seqs().await.contains(&4) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let _ = tx.send(true);
+    let _stats = handle.await.unwrap();
+
+    assert!(
+        sink.delivered_seqs().await.contains(&1001),
+        "beta recovered"
+    );
+    assert!(
+        sink.delivered_seqs().await.contains(&4),
+        "post-recovery row is live"
+    );
+    assert!(
+        !sink.attempted_seqs().await.contains(&2),
+        "outage row seq 2 stayed old (blocked behind the stuck old head)"
+    );
+    assert!(
+        !sink.attempted_seqs().await.contains(&3),
+        "outage row seq 3 stayed old (blocked behind the stuck old head)"
+    );
+}
+
+/// B1 (single-tenant outage after success): a lone tenant that has already
+/// succeeded must still enter an outage and re-floor when the store then goes
+/// down — never treat the failure as batch poison on stale success evidence.
+/// Observable: with re-flooring, rows piled up during the outage become old
+/// (backlog) and a post-recovery marker row is delivered by the live lane after
+/// a handful of old rows; under the stale-evidence revert everything stays live
+/// and the marker is delivered last.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s4d_single_tenant_outage_after_success_refloors() {
+    let dir = TempDir::new();
+    let p = provision(&dir.0, Capture::Full);
+    let (port, app) = spawn(&dir.0, Config::default()).await;
+    let alpha_id = app
+        .authority()
+        .resolve(&p.tenant, &p.credential_id)
+        .unwrap()
+        .0;
+    let sink = spawn_routing_sink().await;
+
+    // Prior success: seq 1 (the old head; floor captured at consumer start).
+    ingest_one(port, &p.token, 1);
+    let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
+    let (tx, rx) = watch::channel(false);
+    let handle = tokio::spawn(consumer::run(
+        Signal::Logs,
+        app.logs().clone(),
+        app.authority().clone(),
+        url,
+        s4c_cfg(4),
+        rx,
+    ));
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while app
+        .logs()
+        .tenant_stats(alpha_id)
+        .map(|s| s.retired)
+        .unwrap_or(0)
+        < 1
+        && std::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        app.logs().tenant_stats(alpha_id).unwrap().retired >= 1,
+        "prior success retired"
+    );
+
+    // Full outage: 20 live rows, all 503.
+    sink.set_mode("alpha", SinkMode::Serve503NoRetry).await;
+    for seq in 2..=21u64 {
+        ingest_one(port, &p.token, seq);
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while sink.attempted_seqs().await.iter().all(|&s| s != 2)
+        && std::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // Recover. The probe succeeds and re-floors; wait for seq 2 to settle
+    // durably (retire), which happens strictly after the re-floor.
+    sink.set_mode("alpha", SinkMode::Ok).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while app
+        .logs()
+        .tenant_stats(alpha_id)
+        .map(|s| s.retired)
+        .unwrap_or(0)
+        < 2
+        && std::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        app.logs().tenant_stats(alpha_id).unwrap().retired >= 2,
+        "probe row settled durably"
+    );
+
+    // Post-recovery marker (live after the re-floor).
+    ingest_one(port, &p.token, 22);
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while !drained(app.logs().as_ref()) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let _ = tx.send(true);
+    let _stats = handle.await.unwrap();
+    assert!(drained(app.logs().as_ref()), "drained");
+
+    let marker = sink.delivered_time(22).await.expect("marker delivered");
+    let mut before = 0usize;
+    for s in 2..=21u64 {
+        if sink.delivered_time(s).await.is_some_and(|t| t < marker) {
+            before += 1;
+        }
+    }
+    eprintln!("B1 (after success) marker rank: {before} outage rows before marker");
+    assert!(
+        before < 10,
+        "marker should arrive early via the live lane (re-floor), not last (got {before}/20)"
+    );
+}
+
+/// B1 (single tenant, both lanes open): with no prior success and open work in
+/// both lanes, the lone tenant enters an outage only after BOTH lanes fail
+/// freshly (no intervening success), then re-floors. Same marker-rank signal:
+/// with the fix the outage re-floors and the marker is delivered early; under
+/// the stale-evidence revert the tenant stays tenant-scoped and the marker is
+/// delivered last.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s4d_single_tenant_both_lanes_open_refloors() {
+    let dir = TempDir::new();
+    let p = provision(&dir.0, Capture::Full);
+    let (port, app) = spawn(&dir.0, Config::default()).await;
+    let alpha_id = app
+        .authority()
+        .resolve(&p.tenant, &p.credential_id)
+        .unwrap()
+        .0;
+    let sink = spawn_routing_sink().await;
+    // Both lanes 503, with a delay so the live row is ingested while the old
+    // head's first reply is still in flight (both lanes open at the failure).
+    sink.set_mode("alpha", SinkMode::Serve503NoRetry).await;
+    sink.set_delay("alpha", Duration::from_millis(100)).await;
+
+    ingest_one(port, &p.token, 1);
+    let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
+    let (tx, rx) = watch::channel(false);
+    let handle = tokio::spawn(consumer::run(
+        Signal::Logs,
+        app.logs().clone(),
+        app.authority().clone(),
+        url,
+        s4c_cfg(4),
+        rx,
+    ));
+    // Ingest the live row while the old head's reply is delayed, so both lanes
+    // hold open work when the old head's 503 lands.
+    ingest_one(port, &p.token, 2);
+
+    // Outage once both lanes have failed freshly. Then pile up more rows.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while sink.attempted_seqs().await.iter().all(|&s| s != 2)
+        && std::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    for seq in 3..=20u64 {
+        ingest_one(port, &p.token, seq);
+    }
+
+    // Recover; the probe (the old head) succeeds and re-floors. Wait for it to
+    // retire durably (strictly after the re-floor).
+    sink.set_mode("alpha", SinkMode::Ok).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while app
+        .logs()
+        .tenant_stats(alpha_id)
+        .map(|s| s.retired)
+        .unwrap_or(0)
+        < 1
+        && std::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        app.logs().tenant_stats(alpha_id).unwrap().retired >= 1,
+        "probe row settled durably"
+    );
+
+    // Post-recovery marker (live after the re-floor).
+    ingest_one(port, &p.token, 21);
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while !drained(app.logs().as_ref()) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let _ = tx.send(true);
+    let _stats = handle.await.unwrap();
+    assert!(drained(app.logs().as_ref()), "drained");
+
+    let marker = sink.delivered_time(21).await.expect("marker delivered");
+    let mut before = 0usize;
+    for s in 2..=20u64 {
+        if sink.delivered_time(s).await.is_some_and(|t| t < marker) {
+            before += 1;
+        }
+    }
+    eprintln!("B1 (both lanes) marker rank: {before} outage rows before marker");
+    assert!(
+        before < 10,
+        "marker should arrive early via the live lane (re-floor), not last (got {before}/19)"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// S1: deferred re-floor gate (E1-E7) — event-driven integration tests.
+// ---------------------------------------------------------------------------
+
+/// Poison-focused config: short backoffs, 4 in flight, poison budget 2.
+fn s1_cfg() -> ConsumerConfig {
+    let mut c = s4c_cfg(4);
+    c.max_poison_attempts = 2;
+    c
+}
+
+/// Wait (event-driven, no sleep race) until `seq` has a 200 recorded.
+async fn wait_delivered(sink: &RoutingSink, seq: u64, secs: u64) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(secs);
+    while !sink.delivered_seqs().await.contains(&seq) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        sink.delivered_seqs().await.contains(&seq),
+        "seq {seq} not delivered within {secs}s"
+    );
+}
+
+/// Wait (event-driven) until `seq` has been attempted.
+async fn wait_attempted(sink: &RoutingSink, seq: u64, secs: u64) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(secs);
+    while sink.attempted_seqs().await.iter().all(|&s| s != seq)
+        && std::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        sink.attempted_seqs().await.contains(&seq),
+        "seq {seq} not attempted within {secs}s"
+    );
+}
+
+/// T1: D3 case 1 with no sink delay (the exact stranding shape). seq 1 is a
+/// batch-specific 503 forever; four live rows arrive during the single-lane
+/// outage and must all deliver (4/4), while seq 1 is quarantined as
+/// `retry_exhausted` via same-tenant live-lane evidence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s1_d3_no_delay_burst() {
+    let dir = TempDir::new();
+    let p = provision(&dir.0, Capture::Full);
+    let (port, app) = spawn(&dir.0, Config::default()).await;
+    let sink = spawn_routing_sink().await;
+    sink.set_batch_mode(1, SinkMode::Serve503NoRetry).await;
+    sink.hold_reply(2).await;
+    ingest_one(port, &p.token, 1);
+
+    let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
+    let (tx, rx) = watch::channel(false);
+    let handle = tokio::spawn(consumer::run(
+        Signal::Logs,
+        app.logs().clone(),
+        app.authority().clone(),
+        url,
+        s1_cfg(),
+        rx,
+    ));
+    wait_attempted(&sink, 1, 10).await;
+    // Live rows arrive during the single-lane outage.
+    for seq in 2..=5u64 {
+        ingest_one(port, &p.token, seq);
+    }
+    // The live probe (seq 2) recovers the outage through the other lane; hold
+    // its reply so the capture sees seq 2..5 committed.
+    wait_attempted(&sink, 2, 10).await;
+    sink.release(2).await;
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while !settled(app.logs().as_ref()) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let _ = tx.send(true);
+    let stats = handle.await.unwrap();
+
+    let batches = app.logs().read(0, usize::MAX).unwrap();
+    let old_head = batches.iter().find(|b| b.tenant_seq == 1).unwrap();
+    assert_eq!(
+        old_head.outcome,
+        Some(Outcome::RetryExhausted),
+        "old head exhausted via same-tenant (live-lane) evidence"
+    );
+    assert_eq!(stats.quarantined, 1, "only the old head quarantined");
+    assert_eq!(stats.retired, 4, "the four live-lane rows delivered (4/4)");
+    assert_eq!(sink.delivered_seqs().await, vec![2, 3, 4, 5]);
+}
+
+/// T2: sparse pairs (16/16). Eight pairs of live rows are ingested, each pair
+/// only after the previous pair delivered. Every live row delivers exactly
+/// once; the poison head is quarantined at most once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s1_sparse_pairs_all_deliver() {
+    let dir = TempDir::new();
+    let p = provision(&dir.0, Capture::Full);
+    let (port, app) = spawn(&dir.0, Config::default()).await;
+    let sink = spawn_routing_sink().await;
+    sink.set_batch_mode(1, SinkMode::Serve503NoRetry).await;
+    ingest_one(port, &p.token, 1);
+
+    let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
+    let (tx, rx) = watch::channel(false);
+    let handle = tokio::spawn(consumer::run(
+        Signal::Logs,
+        app.logs().clone(),
+        app.authority().clone(),
+        url,
+        s4c_cfg(4),
+        rx,
+    ));
+    wait_attempted(&sink, 1, 10).await;
+
+    for pair in 0..8u64 {
+        let a = 2 + 2 * pair;
+        let b = 3 + 2 * pair;
+        ingest_one(port, &p.token, a);
+        ingest_one(port, &p.token, b);
+        wait_delivered(&sink, a, 15).await;
+        wait_delivered(&sink, b, 15).await;
+    }
+
+    let _ = tx.send(true);
+    let stats = handle.await.unwrap();
+
+    assert_eq!(
+        sink.delivered_seqs().await,
+        (2..=17u64).collect::<Vec<_>>(),
+        "all 16 live rows delivered (16/16)"
+    );
+    for s in 2..=17u64 {
+        assert_eq!(sink.delivered_count(s).await, 1, "seq {s} delivered once");
+    }
+    assert!(
+        stats.quarantined <= 1,
+        "poison head quarantined at most once"
+    );
+    let head = app
+        .logs()
+        .read(0, usize::MAX)
+        .unwrap()
+        .into_iter()
+        .find(|b| b.tenant_seq == 1)
+        .unwrap();
+    assert!(
+        head.outcome.is_none() || head.outcome == Some(Outcome::RetryExhausted),
+        "head outcome in {{None, RetryExhausted}}"
+    );
+}
+
+/// T3: single-lane poison, one live row at a time (8/8). Each live row is
+/// ingested only after the previous one delivered, so every head failure lands
+/// in a fresh single-lane outage — the head is never quarantined (quarantined
+/// = 0, outcome None) and all 8 live rows deliver exactly once. This pins the
+/// conservative §5 behaviour.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s1_single_lane_poison_one_at_a_time() {
+    let dir = TempDir::new();
+    let p = provision(&dir.0, Capture::Full);
+    let (port, app) = spawn(&dir.0, Config::default()).await;
+    let sink = spawn_routing_sink().await;
+    sink.set_batch_mode(1, SinkMode::Serve503NoRetry).await;
+    ingest_one(port, &p.token, 1);
+
+    let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
+    let (tx, rx) = watch::channel(false);
+    let handle = tokio::spawn(consumer::run(
+        Signal::Logs,
+        app.logs().clone(),
+        app.authority().clone(),
+        url,
+        s4c_cfg(4),
+        rx,
+    ));
+    wait_attempted(&sink, 1, 10).await;
+
+    for seq in 2..=9u64 {
+        ingest_one(port, &p.token, seq);
+        wait_delivered(&sink, seq, 15).await;
+    }
+
+    let _ = tx.send(true);
+    let stats = handle.await.unwrap();
+
+    assert_eq!(
+        sink.delivered_seqs().await,
+        (2..=9u64).collect::<Vec<_>>(),
+        "all 8 live rows delivered (8/8)"
+    );
+    assert_eq!(stats.quarantined, 0, "one-at-a-time never quarantines");
+    let head = app
+        .logs()
+        .read(0, usize::MAX)
+        .unwrap()
+        .into_iter()
+        .find(|b| b.tenant_seq == 1)
+        .unwrap();
+    assert_eq!(head.outcome, None, "head stays open (outcome None)");
+}
+
+/// T4: a real single-lane outage recovered through the opposite lane keeps the
+/// post-recovery marker live. The witness (seq 1) is a poison head; the outage
+/// recovers via a live-lane probe (deferral), then the witness itself succeeds
+/// and applies the boundary captured at the first success — so the marker
+/// ingested between the two stays live and is delivered before the last outage
+/// row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s1_outage_recovers_via_other_lane_refloors_on_witness() {
+    let dir = TempDir::new();
+    let p = provision(&dir.0, Capture::Full);
+    let (port, app) = spawn(&dir.0, Config::default()).await;
+    let sink = spawn_routing_sink().await;
+    sink.set_batch_mode(1, SinkMode::Serve503NoRetry).await;
+    sink.hold_reply(2).await;
+    ingest_one(port, &p.token, 1);
+
+    let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
+    let (tx, rx) = watch::channel(false);
+    let handle = tokio::spawn(consumer::run(
+        Signal::Logs,
+        app.logs().clone(),
+        app.authority().clone(),
+        url,
+        s4c_cfg(4),
+        rx,
+    ));
+    wait_attempted(&sink, 1, 10).await;
+    for seq in 2..=11u64 {
+        ingest_one(port, &p.token, seq);
+    }
+    // The live probe (seq 2) recovers the outage through the other lane.
+    wait_attempted(&sink, 2, 10).await;
+    sink.release(2).await;
+    wait_delivered(&sink, 2, 10).await;
+
+    // Marker M1 ingested after the first success, before the witness succeeds.
+    ingest_one(port, &p.token, 12);
+    // The witness (seq 1) now recovers -> E4 applies the captured floor (=11).
+    sink.clear_batch_mode(1).await;
+    wait_delivered(&sink, 1, 10).await;
+    // Marker M2 ingested after the witness's success.
+    ingest_one(port, &p.token, 13);
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while !drained(app.logs().as_ref()) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let _ = tx.send(true);
+    let _stats = handle.await.unwrap();
+    assert!(drained(app.logs().as_ref()), "drained");
+
+    // M1 (live) delivered before the last outage row (seq 11): the boundary was
+    // captured at the first success, so M1 stayed live instead of becoming old.
+    let m1 = sink.delivered_time(12).await.expect("M1 delivered");
+    let last_outage = sink.delivered_time(11).await.expect("seq 11 delivered");
+    assert!(
+        m1 < last_outage,
+        "marker M1 (live) delivered before the last outage row (got M1 after)"
+    );
+    assert!(sink.delivered_seqs().await.contains(&13), "M2 delivered");
+    for s in 1..=13u64 {
+        assert_eq!(sink.delivered_count(s).await, 1, "seq {s} delivered once");
+    }
+}
+
+/// T5: a witness resolved terminally (400 or partial) discards the deferral and
+/// is quarantined exactly once, with no re-floor and no wedge.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s1_witness_rejected_or_partial_discards() {
+    // Case 1: the witness gets a permanent 400.
+    {
+        let dir = TempDir::new();
+        let p = provision(&dir.0, Capture::Full);
+        let (port, app) = spawn(&dir.0, Config::default()).await;
+        let sink = spawn_routing_sink().await;
+        sink.set_batch_mode(1, SinkMode::Serve503NoRetry).await;
+        ingest_one(port, &p.token, 1);
+        let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
+        let (tx, rx) = watch::channel(false);
+        let handle = tokio::spawn(consumer::run(
+            Signal::Logs,
+            app.logs().clone(),
+            app.authority().clone(),
+            url,
+            s4c_cfg(4),
+            rx,
+        ));
+        wait_attempted(&sink, 1, 10).await;
+        for seq in 2..=4u64 {
+            ingest_one(port, &p.token, seq);
+        }
+        // The witness now resolves permanently: the probe (seq 1, old lane) 400s.
+        sink.set_batch_mode(1, SinkMode::Serve400).await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while !settled(app.logs().as_ref()) && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let _ = tx.send(true);
+        let stats = handle.await.unwrap();
+        let head = app
+            .logs()
+            .read(0, usize::MAX)
+            .unwrap()
+            .into_iter()
+            .find(|b| b.tenant_seq == 1)
+            .unwrap();
+        assert_eq!(head.outcome, Some(Outcome::Rejected));
+        assert_eq!(head.http_status, Some(400));
+        assert_eq!(stats.quarantined, 1);
+        assert_eq!(stats.retired, 3);
+        assert_eq!(sink.delivered_seqs().await, vec![2, 3, 4]);
+    }
+
+    // Case 2: the witness gets a partial (rejected=1).
+    {
+        let dir = TempDir::new();
+        let p = provision(&dir.0, Capture::Full);
+        let (port, app) = spawn(&dir.0, Config::default()).await;
+        let sink = spawn_routing_sink().await;
+        sink.set_batch_mode(1, SinkMode::Serve503NoRetry).await;
+        ingest_one(port, &p.token, 1);
+        let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
+        let (tx, rx) = watch::channel(false);
+        let handle = tokio::spawn(consumer::run(
+            Signal::Logs,
+            app.logs().clone(),
+            app.authority().clone(),
+            url,
+            s4c_cfg(4),
+            rx,
+        ));
+        wait_attempted(&sink, 1, 10).await;
+        for seq in 2..=4u64 {
+            ingest_one(port, &p.token, seq);
+        }
+        sink.set_batch_mode(1, SinkMode::Partial(1)).await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while !settled(app.logs().as_ref()) && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let _ = tx.send(true);
+        let stats = handle.await.unwrap();
+        let head = app
+            .logs()
+            .read(0, usize::MAX)
+            .unwrap()
+            .into_iter()
+            .find(|b| b.tenant_seq == 1)
+            .unwrap();
+        assert_eq!(head.outcome, Some(Outcome::Partial));
+        assert_eq!(head.rejected_count, Some(1));
+        assert_eq!(stats.quarantined, 1);
+        assert_eq!(stats.retired, 3);
+        // A partial is a 200 with rejected>0: the sink records seq 1 as
+        // replied-to, but the consumer quarantines it (never retired).
+        assert_eq!(sink.delivered_seqs().await, vec![1, 2, 3, 4]);
+    }
+}
+
+/// T6: revoking the witness credential during the deferral holds the head
+/// (0 further sends) and discards the deferral; the other credential's rows
+/// deliver, and nothing quarantines.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s1_witness_revoked_discards() {
+    let dir = TempDir::new();
+    let p = provision(&dir.0, Capture::Full);
+    let (port, app) = spawn(&dir.0, Config::default()).await;
+    let owner = Key::from_token(&p.owner_token).unwrap();
+    let other = app
+        .authority()
+        .issue(
+            &owner,
+            &p.tenant,
+            CredentialConfig {
+                service: "svc2".into(),
+                permissions: vec![Action::IngestLogs, Action::IngestSpans],
+            },
+        )
+        .unwrap();
+    let sink = spawn_routing_sink().await;
+    sink.set_batch_mode(1, SinkMode::Serve503NoRetry).await;
+    // The witness (seq 1) is the revoked credential; live rows use `other`.
+    ingest_one(port, &p.token, 1);
+
+    let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
+    let (tx, rx) = watch::channel(false);
+    let handle = tokio::spawn(consumer::run(
+        Signal::Logs,
+        app.logs().clone(),
+        app.authority().clone(),
+        url,
+        s4c_cfg(4),
+        rx,
+    ));
+    wait_attempted(&sink, 1, 10).await;
+    ingest_one(port, &other.token, 2);
+    ingest_one(port, &other.token, 3);
+    // Recovery through the other lane (seq 2) establishes a deferral.
+    wait_delivered(&sink, 2, 15).await;
+
+    // Revoke the witness credential (does not itself hold); the consumer's
+    // prepare recheck holds the head on its next dispatch.
+    app.authority()
+        .revoke(&owner, &p.tenant, &p.credential_id)
+        .unwrap();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while !drained(app.logs().as_ref()) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let _ = tx.send(true);
+    let stats = handle.await.unwrap();
+
+    assert!(drained(app.logs().as_ref()), "drained");
+    assert_eq!(stats.quarantined, 0, "revoke never quarantines");
+    assert_eq!(sink.delivered_seqs().await, vec![2, 3], "live rows deliver");
+    let head = app
+        .logs()
+        .read(0, usize::MAX)
+        .unwrap()
+        .into_iter()
+        .find(|b| b.tenant_seq == 1)
+        .unwrap();
+    assert_eq!(head.state, BatchState::Held, "witness held");
+    assert_eq!(head.outcome, None, "witness held, no outcome");
+}
+
+/// T8: a deferral survives a second single-lane outage (repeated probes). After
+/// a first deferral, the witness fails single-lane again; a second live probe
+/// defers again and the first capture is kept (unit-tested), all rows deliver
+/// exactly once, and the witness's eventual success applies the floor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s1_deferral_survives_repeated_probes() {
+    let dir = TempDir::new();
+    let p = provision(&dir.0, Capture::Full);
+    let (port, app) = spawn(&dir.0, Config::default()).await;
+    let sink = spawn_routing_sink().await;
+    sink.set_batch_mode(1, SinkMode::Serve503NoRetry).await;
+    ingest_one(port, &p.token, 1);
+
+    let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
+    let (tx, rx) = watch::channel(false);
+    let handle = tokio::spawn(consumer::run(
+        Signal::Logs,
+        app.logs().clone(),
+        app.authority().clone(),
+        url,
+        s4c_cfg(4),
+        rx,
+    ));
+    wait_attempted(&sink, 1, 10).await;
+
+    // First deferral: seq 2 recovers the outage via the other lane.
+    ingest_one(port, &p.token, 2);
+    wait_delivered(&sink, 2, 15).await;
+    // The witness fails single-lane again (live empty), then a second live
+    // probe (seq 3) defers again.
+    ingest_one(port, &p.token, 3);
+    wait_delivered(&sink, 3, 15).await;
+
+    // The witness now succeeds; its own success applies the captured floor.
+    sink.clear_batch_mode(1).await;
+    wait_delivered(&sink, 1, 15).await;
+    // Post-recovery marker is live.
+    ingest_one(port, &p.token, 4);
+    wait_delivered(&sink, 4, 15).await;
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while !drained(app.logs().as_ref()) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let _ = tx.send(true);
+    let stats = handle.await.unwrap();
+
+    assert!(drained(app.logs().as_ref()), "drained");
+    assert_eq!(stats.quarantined, 0, "sparse single-lane never quarantines");
+    assert_eq!(
+        sink.delivered_seqs().await,
+        vec![1, 2, 3, 4],
+        "every row delivered exactly once"
+    );
+    for s in 1..=4u64 {
+        assert_eq!(sink.delivered_count(s).await, 1, "seq {s} delivered once");
+    }
+}
+
+/// T9: a restart during the deferral loses the in-memory gate (E7); the fresh
+/// consumer re-discovers the floor at the high-water mark and, on a healthy
+/// sink, drains every row exactly once (no loss, no duplicate).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s1_restart_during_deferral_reopens_and_drains() {
+    let dir = TempDir::new();
+    let p = provision(&dir.0, Capture::Full);
+    let (port, app) = spawn(&dir.0, Config::default()).await;
+    let sink = spawn_routing_sink().await;
+    sink.set_batch_mode(1, SinkMode::Serve503NoRetry).await;
+    ingest_one(port, &p.token, 1);
+
+    let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
+    // First consumer: single-lane outage, then a live-lane deferral.
+    {
+        let (tx, rx) = watch::channel(false);
+        let handle = tokio::spawn(consumer::run(
+            Signal::Logs,
+            app.logs().clone(),
+            app.authority().clone(),
+            url.clone(),
+            s4c_cfg(4),
+            rx,
+        ));
+        wait_attempted(&sink, 1, 10).await;
+        ingest_one(port, &p.token, 2);
+        ingest_one(port, &p.token, 3);
+        wait_delivered(&sink, 2, 15).await;
+        let _ = tx.send(true);
+        let _ = handle.await.unwrap();
+    }
+
+    // Reopen on a healthy sink: the head now succeeds.
+    sink.clear_batch_mode(1).await;
+    let (tx, rx) = watch::channel(false);
+    let handle = tokio::spawn(consumer::run(
+        Signal::Logs,
+        app.logs().clone(),
+        app.authority().clone(),
+        url,
+        s4c_cfg(4),
+        rx,
+    ));
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while !drained(app.logs().as_ref()) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let _ = tx.send(true);
+    let _stats = handle.await.unwrap();
+
+    assert!(drained(app.logs().as_ref()), "reopen drains");
+    assert_eq!(
+        sink.delivered_seqs().await,
+        vec![1, 2, 3],
+        "every row delivered exactly once across restart"
+    );
+    for s in 1..=3u64 {
+        assert_eq!(sink.delivered_count(s).await, 1, "seq {s} delivered once");
+    }
+}
+
+/// T10: a lost reply on the witness never quarantines (ambiguity is never
+/// poison); the witness keeps its ambiguity flags and live rows deliver.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s1_ambiguous_never_quarantines_single_lane() {
+    let dir = TempDir::new();
+    let p = provision(&dir.0, Capture::Full);
+    let (port, app) = spawn(&dir.0, Config::default()).await;
+    let sink = spawn_routing_sink().await;
+    sink.set_batch_mode(1, SinkMode::DropReply).await;
+    ingest_one(port, &p.token, 1);
+
+    let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
+    let (tx, rx) = watch::channel(false);
+    let handle = tokio::spawn(consumer::run(
+        Signal::Logs,
+        app.logs().clone(),
+        app.authority().clone(),
+        url,
+        s4c_cfg(4),
+        rx,
+    ));
+    wait_attempted(&sink, 1, 10).await;
+    ingest_one(port, &p.token, 2);
+    ingest_one(port, &p.token, 3);
+    wait_delivered(&sink, 2, 15).await;
+    wait_delivered(&sink, 3, 15).await;
+
+    let _ = tx.send(true);
+    let stats = handle.await.unwrap();
+
+    assert_eq!(stats.quarantined, 0, "ambiguity never quarantines");
+    let head = app
+        .logs()
+        .read(0, usize::MAX)
+        .unwrap()
+        .into_iter()
+        .find(|b| b.tenant_seq == 1)
+        .unwrap();
+    assert_eq!(head.outcome, None, "witness stays open");
+    assert_eq!(
+        head.flags & (FLAG_AMBIGUOUS_ATTEMPT | FLAG_POSSIBLY_IN_SINK),
+        FLAG_AMBIGUOUS_ATTEMPT | FLAG_POSSIBLY_IN_SINK,
+        "witness carries the ambiguity flags"
+    );
+    assert_eq!(sink.delivered_seqs().await, vec![2, 3], "live rows deliver");
+}
+
+/// F1: a deferral pinned by a held witness must be replaced by a later
+/// single-lane episode's witness, or that episode's recovery can never
+/// re-floor. The deferred witness (seq 1) is held through the real
+/// `revoke_and_hold` path — `read_open` then excludes it, so E5 never runs and
+/// the stale deferral persists. Episode 2 has witness seq 4 and outage rows
+/// 5..10; the marker M1 (seq 11) must be served live (before seq 10), the held
+/// batch must stay held with no resends, and every eligible identity must be
+/// delivered exactly once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn f1_stale_held_witness_replaced_by_new_episode() {
+    let dir = TempDir::new();
+    let p = provision(&dir.0, Capture::Full);
+    let (port, app) = spawn(&dir.0, Config::default()).await;
+    let owner = Key::from_token(&p.owner_token).unwrap();
+    let other = app
+        .authority()
+        .issue(
+            &owner,
+            &p.tenant,
+            CredentialConfig {
+                service: "svc2".into(),
+                permissions: vec![Action::IngestLogs, Action::IngestSpans],
+            },
+        )
+        .unwrap();
+    let sink = spawn_routing_sink().await;
+
+    // Episode 1: seq 1 (witness, credential 1) fails single-lane.
+    sink.set_batch_mode(1, SinkMode::Serve503NoRetry).await;
+    ingest_one(port, &p.token, 1);
+    let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
+    let (tx, rx) = watch::channel(false);
+    let handle = tokio::spawn(consumer::run(
+        Signal::Logs,
+        app.logs().clone(),
+        app.authority().clone(),
+        url,
+        s4c_cfg(4),
+        rx,
+    ));
+    wait_attempted(&sink, 1, 10).await;
+    // Live rows recover episode 1 through the opposite lane -> deferral on seq 1.
+    ingest_one(port, &other.token, 2);
+    ingest_one(port, &other.token, 3);
+    wait_delivered(&sink, 2, 10).await;
+    // Hold the deferred witness through the real revoke-and-hold path: seq 1
+    // leaves the open set, so E5 never runs against it and the deferral stays.
+    app.revoke_and_hold(&owner, &p.tenant, &p.credential_id)
+        .unwrap();
+    wait_delivered(&sink, 3, 10).await;
+
+    // Episode 2: a new single-lane witness (seq 4), outage rows 5..10.
+    sink.set_batch_mode(4, SinkMode::Serve503NoRetry).await;
+    sink.hold_reply(5).await;
+    ingest_one(port, &other.token, 4);
+    wait_attempted(&sink, 4, 10).await;
+    for s in 5..=10u64 {
+        ingest_one(port, &other.token, s);
+    }
+    wait_attempted(&sink, 5, 10).await;
+    sink.release(5).await;
+    wait_delivered(&sink, 5, 10).await; // first success of episode 2 -> deferral
+                                        // Marker M1, after the first success (would be live once re-floored).
+    ingest_one(port, &other.token, 11);
+    // The witness (seq 4) succeeds -> E4 applies the captured boundary.
+    sink.clear_batch_mode(4).await;
+    wait_delivered(&sink, 4, 10).await;
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while !drained(app.logs().as_ref()) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let _ = tx.send(true);
+    let stats = handle.await.unwrap();
+    assert!(drained(app.logs().as_ref()), "drained");
+
+    // The held witness stays held: never delivered, never re-sent, no outcome.
+    let head = app
+        .logs()
+        .read(0, usize::MAX)
+        .unwrap()
+        .into_iter()
+        .find(|b| b.tenant_seq == 1)
+        .unwrap();
+    assert_eq!(head.state, BatchState::Held, "witness stays held");
+    assert_eq!(head.outcome, None, "held witness has no outcome");
+    assert_eq!(
+        sink.delivered_count(1).await,
+        0,
+        "held witness never delivered"
+    );
+
+    // Every eligible identity (2..=11) delivered exactly once.
+    for s in 2..=11u64 {
+        assert_eq!(sink.delivered_count(s).await, 1, "seq {s} delivered once");
+    }
+    assert_eq!(stats.quarantined, 0, "no quarantine");
+
+    // F1 signal: the episode-2 boundary was applied, so the marker M1 (live)
+    // was served before the last outage row (seq 10).
+    let m1 = sink.delivered_time(11).await.expect("M1 delivered");
+    let t10 = sink.delivered_time(10).await.expect("seq 10 delivered");
+    assert!(
+        m1 < t10,
+        "marker M1 must be served live before the last outage row (got M1 after seq 10)"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // S2: settle-only retry (C11). Feature-gated failure injection. These prove
 // the consumer never re-dispatches after a known sink outcome while a local
 // settle is refused, retries only the settle with bounded backoff, parks on a
@@ -2731,6 +4241,152 @@ mod failpoint_tests {
         );
         assert_eq!(stats.faulted, 0);
         assert!(drained(app.logs().as_ref()));
+    }
+
+    /// B2: a re-floor must never re-dispatch a row whose known outcome is
+    /// deferred in `pending_settle`. The probe (a live-lane row) succeeds,
+    /// re-floors (moving it into the old lane's range), and its settle is
+    /// refused — `loop_latency` forces the same-tick `try_join_next` → `fill`
+    /// window — and the row must still be delivered exactly once (no duplicate).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn refloor_never_redispatches_deferred_settle() {
+        let dir = TempDir::new();
+        let p = provision(&dir.0, Capture::Full);
+        let fp = Some(FailpointConfig::at(Failpoint::SettleRejectOnce, 2));
+        let (port, app) = spawn_with_failpoint(&dir.0, fp, None).await;
+        let sink = spawn_routing_sink().await;
+        let alpha_id = app
+            .authority()
+            .resolve(&p.tenant, &p.credential_id)
+            .unwrap()
+            .0;
+
+        // seq 1 settles first (#1, OK), then seq 2 fails -> single-tenant
+        // outage with one active lane (live); the probe later re-dispatches it.
+        ingest_one(port, &p.token, 1);
+        let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
+        let mut cfg = s4c_cfg(4);
+        cfg.loop_latency = Duration::from_millis(30);
+        let (tx, rx) = watch::channel(false);
+        let handle = tokio::spawn(consumer::run(
+            Signal::Logs,
+            app.logs().clone(),
+            app.authority().clone(),
+            url,
+            cfg,
+            rx,
+        ));
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while app
+            .logs()
+            .tenant_stats(alpha_id)
+            .map(|s| s.retired)
+            .unwrap_or(0)
+            < 1
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            app.logs().tenant_stats(alpha_id).unwrap().retired >= 1,
+            "seq 1 retired"
+        );
+
+        sink.set_batch_mode(2, SinkMode::Serve503NoRetry).await;
+        ingest_one(port, &p.token, 2);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while sink.attempted_seqs().await.iter().all(|&s| s != 2)
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // Recover: clear the 503 and add a reply delay so the probe's 200 lands
+        // during the loop-latency pause (poll 2 ms < delay 10 ms < latency
+        // 30 ms), forcing the same-tick `try_join_next` -> `fill` window. The
+        // settle (occurrence #2) is refused and deferred; fill must not
+        // re-dispatch the deferred row.
+        sink.clear_batch_mode(2).await;
+        sink.set_delay("alpha", Duration::from_millis(10)).await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while !drained(app.logs().as_ref()) && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let _ = tx.send(true);
+        let stats = handle.await.unwrap();
+
+        assert!(drained(app.logs().as_ref()), "drained");
+        assert_eq!(stats.faulted, 0);
+        assert_eq!(stats.retired, 2, "both rows retired exactly once");
+        assert!(
+            stats.settle_retries >= 1,
+            "the probe settle was refused once"
+        );
+        // Exact ID counts: seq 2 delivered once (the probe), never re-dispatched.
+        assert_eq!(
+            sink.delivered_count(2).await,
+            1,
+            "no duplicate dispatch of seq 2"
+        );
+        assert_eq!(sink.delivered_count(1).await, 1, "seq 1 delivered once");
+    }
+
+    /// T7: in the deferred path, the witness's own full success applies the
+    /// captured floor and its settle is refused (SettleRejectOnce@3) — the row
+    /// is delivered exactly once, never re-dispatched, and the settle retries.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn s1_witness_success_settle_refused() {
+        let dir = TempDir::new();
+        let p = provision(&dir.0, Capture::Full);
+        let fp = Some(FailpointConfig::at(Failpoint::SettleRejectOnce, 3));
+        let (port, app) = spawn_with_failpoint(&dir.0, fp, None).await;
+        let sink = spawn_routing_sink().await;
+        sink.set_batch_mode(1, SinkMode::Serve503NoRetry).await;
+        sink.hold_reply(2).await;
+        sink.hold_reply(3).await;
+        ingest_one(port, &p.token, 1);
+
+        let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
+        let (tx, rx) = watch::channel(false);
+        let handle = tokio::spawn(consumer::run(
+            Signal::Logs,
+            app.logs().clone(),
+            app.authority().clone(),
+            url,
+            s4c_cfg(4),
+            rx,
+        ));
+        wait_attempted(&sink, 1, 10).await;
+        ingest_one(port, &p.token, 2);
+        ingest_one(port, &p.token, 3);
+        // The live probe (seq 2) recovers the outage via the other lane.
+        wait_attempted(&sink, 2, 10).await;
+        sink.release(2).await;
+        wait_delivered(&sink, 2, 10).await;
+        // seq 3 is dispatched (held) next; gate it so the witness's settle is
+        // the third occurrence (seq 2 = #1, seq 3 = #2, seq 1 = #3).
+        wait_attempted(&sink, 3, 10).await;
+        sink.clear_batch_mode(1).await;
+        sink.release(3).await;
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while !drained(app.logs().as_ref()) && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let _ = tx.send(true);
+        let stats = handle.await.unwrap();
+
+        assert!(drained(app.logs().as_ref()), "drained");
+        assert_eq!(stats.faulted, 0);
+        assert_eq!(stats.retired, 3, "all three rows retired");
+        assert!(
+            stats.settle_retries >= 1,
+            "the witness settle was refused once"
+        );
+        for s in 1..=3u64 {
+            assert_eq!(sink.delivered_count(s).await, 1, "seq {s} delivered once");
+        }
     }
 
     /// A partial outcome with N settle refusals: one send, quarantined once

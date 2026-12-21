@@ -118,6 +118,17 @@ pub struct ConsumerConfig {
     /// Bound on the signal's total concurrent in-flight dispatches (S4c).
     /// At most one is in flight per tenant; this caps the total across tenants.
     pub max_in_flight: usize,
+    /// Denominator of the live-lane share (S4d, C14′). When both of a tenant's
+    /// lanes have a ready head, the weighted selection serves `live_share_den -
+    /// 1` old-lane batches per one live-lane batch (`old, old, old, live` at
+    /// the default 4); a single ready lane is taken regardless (work-conserving).
+    pub live_share_den: u8,
+    /// Test-only deterministic-scheduling hook. Non-zero parks the loop at the
+    /// top of each iteration so an in-flight result that completes during the
+    /// pause is collected by `try_join_next` in the same tick as `fill` — the
+    /// narrow same-tick window the pending-settle filter guards (B2). Zero in
+    /// production; never affects correctness, only test determinism.
+    pub loop_latency: Duration,
 }
 
 impl Default for ConsumerConfig {
@@ -133,6 +144,8 @@ impl Default for ConsumerConfig {
             pending_settle_max: 64,
             max_poison_attempts: 8,
             max_in_flight: 4,
+            live_share_den: 4,
+            loop_latency: Duration::ZERO,
         }
     }
 }
@@ -235,6 +248,11 @@ pub async fn run(
     loop {
         if *shutdown.borrow() {
             break;
+        }
+
+        // Test-only hook (B2): see `ConsumerConfig::loop_latency`.
+        if !cfg.loop_latency.is_zero() {
+            sleep(cfg.loop_latency, &mut shutdown).await;
         }
 
         // Settle-only retry (C11): drain known outcomes whose local settle was
@@ -576,14 +594,32 @@ fn quarantine_diagnostic(
     }
 }
 
-/// Per-tenant scheduler state (S4c: one FIFO lane, one in flight). Each tenant
-/// stays strictly FIFO; the scheduler only reorders across tenants.
+/// Lane indices into [`TenantSched::lanes`] (S4d, C14′).
+const LANE_OLD: usize = 0;
+const LANE_LIVE: usize = 1;
+
+/// One per-tenant FIFO lane (S4d). `after_seq` is the highest `tenant_seq`
+/// fully handled (settled, held, or deferred into `pending_settle`) within
+/// this lane; [`SqliteLog::read_open`] returns only rows above it, and settled
+/// and held rows are also excluded by the query itself.
+#[derive(Debug, Clone, Copy, Default)]
+struct LaneState {
+    after_seq: TenantSeq,
+}
+
+/// Per-tenant scheduler state (S4d: two FIFO lanes — `old` rows at or below
+/// `live_floor`, `live` rows above it — with at most one batch in flight across
+/// both). Order is strict within a lane; it is not guaranteed across the lane
+/// boundary and correctness never depends on it (C10 + C19).
 #[derive(Debug)]
 struct TenantSched {
-    /// Highest `tenant_seq` fully handled (settled, held, or deferred into
-    /// `pending_settle`). [`SqliteLog::read_open`] returns only rows above it;
-    /// settled and held rows are also excluded by the query itself.
-    after_seq: TenantSeq,
+    /// The two lanes: `LANE_OLD` (rows `<= live_floor`) and `LANE_LIVE` (rows
+    /// `> live_floor`), each FIFO and each with its own cursor.
+    lanes: [LaneState; 2],
+    /// The lane boundary: open rows at or below it are backlog (`old`); rows
+    /// above it are `live`. Set to the tenant's `tenant_usage.seq` at consumer
+    /// start and re-set on outage recovery (first full success after Outage).
+    live_floor: TenantSeq,
     /// The tenant's single in-flight dispatch, if any.
     in_flight: Option<Position>,
     /// A first-ambiguous batch whose flags are not yet durably marked. The
@@ -593,16 +629,21 @@ struct TenantSched {
     /// to dispatch until this instant.
     backoff_until: Instant,
     backoff: Duration,
+    /// Number of consecutive `old`-lane picks since the last `live` pick, for
+    /// the weighted `old, old, old, live` selection (live share 1/`live_share_den`).
+    credit: u8,
 }
 
 impl TenantSched {
-    fn new() -> Self {
+    fn new(live_floor: TenantSeq) -> Self {
         Self {
-            after_seq: 0,
+            lanes: [LaneState::default(); 2],
+            live_floor,
             in_flight: None,
             pending_mark: None,
             backoff_until: Instant::now(),
             backoff: Duration::ZERO,
+            credit: 0,
         }
     }
 
@@ -658,6 +699,8 @@ struct DispatchResult {
     position: Position,
     tenant_seq: TenantSeq,
     batch_id: [u8; 16],
+    /// The lane (`LANE_OLD`/`LANE_LIVE`) this batch was dispatched from.
+    lane: usize,
     outcome: Outcome,
 }
 
@@ -668,6 +711,8 @@ struct BatchRef {
     position: Position,
     tenant_seq: TenantSeq,
     batch_id: [u8; 16],
+    /// The lane (`LANE_OLD`/`LANE_LIVE`) this batch was dispatched from.
+    lane: usize,
 }
 
 /// Immutable per-run dispatch context, bundled so the helpers stay under the
@@ -711,6 +756,178 @@ enum Flow {
     Park,
 }
 
+/// Scope of an outage-class failure (S1): tenant-scoped batch poison, a
+/// store-wide outage with two independent witnesses, or a store-wide outage
+/// from a single tenant with a single active lane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    Tenant,
+    StoreMulti,
+    StoreSingleLane,
+}
+
+/// Identity of the batch whose failure entered a single-lane outage — the
+/// "witness" that a later recovery success must not be attributed to (S1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Witness {
+    tenant: TenantId,
+    lane: usize,
+    position: Position,
+}
+
+impl Witness {
+    fn of(b: BatchRef) -> Self {
+        Self {
+            tenant: b.tenant,
+            lane: b.lane,
+            position: b.position,
+        }
+    }
+}
+
+/// One outage episode: the witness (single-lane only) and whether it has two
+/// independent witnesses (multi-tenant, both-lanes fresh, or a connect refusal).
+#[derive(Debug, Clone, Copy)]
+struct Episode {
+    witness: Option<Witness>,
+    multi: bool,
+}
+
+/// A deferred re-floor: the witness whose own full success must come first, and
+/// the lane boundaries captured at the first full success (applied later).
+#[derive(Debug)]
+struct Deferred {
+    witness: Witness,
+    floors: Vec<(TenantId, TenantSeq)>,
+}
+
+/// The S1 re-floor gate (E1-E7): decide whether an outage recovery may re-floor
+/// immediately or must wait for the failing head's own full success. Pure state
+/// owned by [`Sched`]; no I/O, so the transitions are unit-testable.
+#[derive(Default)]
+struct RefloorGate {
+    episode: Option<Episode>,
+    deferred: Option<Deferred>,
+}
+
+/// What a recovery does to the lane boundaries.
+#[derive(Debug, PartialEq)]
+enum RefloorDecision {
+    /// Re-floor now with these captured boundaries.
+    ApplyNow(Vec<(TenantId, TenantSeq)>),
+    /// Defer: keep the first captured boundaries until the witness succeeds.
+    Deferred,
+    /// No re-floor (partial/rejected recovery); the episode ended.
+    Skipped,
+}
+
+impl RefloorGate {
+    /// E1: enter (or widen) an outage episode.
+    fn enter_outage(&mut self, scope: Scope, witness: Witness) {
+        match (&mut self.episode, scope) {
+            (None, _) => {
+                self.episode = Some(Episode {
+                    witness: match scope {
+                        Scope::StoreSingleLane => Some(witness),
+                        _ => None,
+                    },
+                    multi: scope == Scope::StoreMulti,
+                });
+            }
+            (Some(ep), scope) => match scope {
+                Scope::StoreMulti => ep.multi = true,
+                Scope::StoreSingleLane => {
+                    if ep.witness.is_some_and(|w| w.position != witness.position) {
+                        ep.multi = true;
+                    }
+                }
+                Scope::Tenant => {}
+            },
+        }
+    }
+
+    /// E2/E3: the outage recovered with a terminal reply `b` (full success or
+    /// not), after `floors` were captured (only meaningful for a full success).
+    fn recovered(
+        &mut self,
+        b: Witness,
+        success: bool,
+        floors: Vec<(TenantId, TenantSeq)>,
+    ) -> RefloorDecision {
+        let episode = self.episode.take();
+        if !success {
+            // E3: a partial/rejected probe proves reachability but not health —
+            // no re-floor (N3). If the probe itself is the witness, its
+            // non-success resolution also discards the deferral (E5).
+            if episode
+                .as_ref()
+                .and_then(|e| e.witness)
+                .is_some_and(|w| w.position == b.position)
+            {
+                self.resolved_non_success(b.position);
+            }
+            return RefloorDecision::Skipped;
+        }
+        match episode {
+            // A single-lane episode whose witness is a different batch: defer.
+            Some(ep) if !ep.multi => match ep.witness {
+                Some(w) if w.position != b.position => {
+                    // First capture wins across repeated probes (T8), but only
+                    // for the same witness: an obsolete deferral pinned by a
+                    // held/revoked witness must be replaced, or the new
+                    // witness's recovery could never re-floor (F1).
+                    if self.deferred.as_ref().is_none_or(|d| d.witness != w) {
+                        self.deferred = Some(Deferred { witness: w, floors });
+                    }
+                    RefloorDecision::Deferred
+                }
+                _ => {
+                    self.deferred = None;
+                    RefloorDecision::ApplyNow(floors)
+                }
+            },
+            // Multi-witness, no witness, or the witness itself recovered.
+            _ => {
+                self.deferred = None;
+                RefloorDecision::ApplyNow(floors)
+            }
+        }
+    }
+
+    /// E4: the deferred witness itself fully succeeded in Normal mode; return
+    /// the captured boundaries to apply (and clear the deferral) if `position`
+    /// is the witness.
+    fn apply_if_witness(&mut self, position: Position) -> Option<Vec<(TenantId, TenantSeq)>> {
+        if self
+            .deferred
+            .as_ref()
+            .is_some_and(|d| d.witness.position == position)
+        {
+            self.deferred.take().map(|d| d.floors)
+        } else {
+            None
+        }
+    }
+
+    /// E5: a batch resolved non-successfully (partial, rejected, invalid,
+    /// corrupt, retry_exhausted, or held/revoked) discards any deferral it
+    /// witnesses and, if it is the current episode's witness, clears that too.
+    fn resolved_non_success(&mut self, position: Position) {
+        if self
+            .deferred
+            .as_ref()
+            .is_some_and(|d| d.witness.position == position)
+        {
+            self.deferred = None;
+        }
+        if let Some(ep) = &mut self.episode {
+            if ep.witness.is_some_and(|w| w.position == position) {
+                ep.witness = None;
+            }
+        }
+    }
+}
+
 /// All mutable scheduler state, bundled so the helpers stay under the argument
 /// budget. Owned by one task; results are handled with no locks.
 struct Sched {
@@ -720,10 +937,18 @@ struct Sched {
     /// Tenants that have had a retryable (non-429) or ambiguous failure since
     /// their last full success — evidence for a store-wide outage (C13′).
     failed_tenants: HashSet<TenantId>,
+    /// Fresh per-lane failure evidence for a single tenant (S4d B1): `(tenant,
+    /// lane)` pairs that failed with an outage-class result since the last full
+    /// success. Cleared on any full success. Used only when a single tenant is
+    /// eligible: with one active lane a failure is store-wide immediately; with
+    /// two active lanes both must have failed freshly (no intervening success).
+    failed_lanes: HashSet<(TenantId, usize)>,
     in_flight: tokio::task::JoinSet<DispatchResult>,
     pending: PendingSet,
     settle_backoff: Duration,
     mark_backoff: Duration,
+    /// The S1 re-floor gate (E1-E7).
+    gate: RefloorGate,
 }
 
 impl Sched {
@@ -733,10 +958,12 @@ impl Sched {
             rr: VecDeque::new(),
             signal: SignalState::Normal,
             failed_tenants: HashSet::new(),
+            failed_lanes: HashSet::new(),
             in_flight: tokio::task::JoinSet::new(),
             pending: PendingSet::new(cfg.pending_settle_max),
             settle_backoff: cfg.backoff_min,
             mark_backoff: cfg.backoff_min,
+            gate: RefloorGate::default(),
         }
     }
 
@@ -773,7 +1000,14 @@ impl Sched {
     async fn sync_tenants(&mut self, log: &Arc<SqliteLog>) -> std::result::Result<(), ()> {
         let open = open_tenants(log).await.map_err(|_| ())?;
         for &t in &open {
-            self.tenants.entry(t).or_insert_with(TenantSched::new);
+            // First discovery sets the lane boundary (`live_floor`) to the
+            // tenant's current high-water mark, so pre-existing backlog is
+            // `old` and only rows ingested after this point are `live`. A late
+            // tenant keeps the same rule; its floor is captured on discovery.
+            if let std::collections::hash_map::Entry::Vacant(e) = self.tenants.entry(t) {
+                let seq = tenant_seq(log, t).await.map_err(|_| ())?;
+                e.insert(TenantSched::new(seq));
+            }
         }
         let mut next: VecDeque<TenantId> = VecDeque::new();
         for &t in &self.rr {
@@ -798,6 +1032,35 @@ impl Sched {
     /// capacity (C11): every in-flight result must have room in `pending_settle`.
     fn pending_room(&self, cfg: &ConsumerConfig) -> bool {
         self.pending.len() + self.in_flight_len() < cfg.pending_settle_max
+    }
+
+    /// Capture every tenant's current high-water mark (its `tenant_usage.seq`)
+    /// for the S1 gate. These are the lane boundaries a recovery may apply:
+    /// rows at or below them are `old`; rows above are `live`.
+    async fn capture_floors(&self, log: &Arc<SqliteLog>) -> Vec<(TenantId, TenantSeq)> {
+        let tenants: Vec<TenantId> = self.tenants.keys().copied().collect();
+        let mut floors = Vec::with_capacity(tenants.len());
+        for t in tenants {
+            if let Ok(seq) = tenant_seq(log, t).await {
+                floors.push((t, seq));
+            }
+        }
+        floors
+    }
+
+    /// Apply captured lane boundaries (S4d, D4). Each floor only ever moves up
+    /// (`max`): rows ingested during the outage become backlog (`old`); only
+    /// post-recovery rows are `live`. Lane cursors are untouched: the old
+    /// lane's cursor is below the new floor and the live lane reads from
+    /// `max(after_seq, floor)`, so no open row is skipped or duplicated.
+    /// `credit` restarts the weighted cycle.
+    fn apply_floors(&mut self, floors: &[(TenantId, TenantSeq)]) {
+        for &(t, seq) in floors {
+            if let Some(s) = self.tenants.get_mut(&t) {
+                s.live_floor = s.live_floor.max(seq);
+                s.credit = 0;
+            }
+        }
     }
 }
 
@@ -859,6 +1122,14 @@ impl PendingSet {
 
     fn is_full(&self) -> bool {
         self.entries.len() >= self.max
+    }
+
+    /// Whether a known-outcome settle is outstanding for `position`. Used by
+    /// lane-head selection to never re-read a deferred row for dispatch while
+    /// its settle is pending (B2), including the same-tick window right after a
+    /// re-floor where a live-lane row moves into the old lane's range.
+    fn contains(&self, position: Position) -> bool {
+        self.entries.iter().any(|e| e.position == position)
     }
 }
 
@@ -1011,6 +1282,19 @@ async fn open_tenants(log: &Arc<SqliteLog>) -> Result<Vec<TenantId>> {
         .map_err(|_| Error::Internal)?
 }
 
+/// Read one tenant's current high-water mark (`tenant_usage.seq`), on the
+/// blocking pool. Used to set (and re-set) the lane boundary `live_floor`.
+async fn tenant_seq(log: &Arc<SqliteLog>, tenant: TenantId) -> Result<TenantSeq> {
+    let log = log.clone();
+    tokio::task::spawn_blocking(move || {
+        log.tenant_stats(tenant)
+            .map(|s| s.tenant_seq)
+            .map_err(|_| Error::Internal)
+    })
+    .await
+    .map_err(|_| Error::Internal)?
+}
+
 /// Read one tenant's FIFO head (the lowest open row above `after_seq`), or
 /// none. `limit = 1` because a tenant has at most one batch in flight (S4c).
 async fn read_open_head(
@@ -1111,10 +1395,13 @@ async fn prepare(
     Prepare::Dispatch { request }
 }
 
-/// Dispatch up to `limit` batches, round-robin over eligible tenants (S4c).
-/// Each tenant stays strictly FIFO and has at most one batch in flight; the
-/// total in-flight never exceeds `max_in_flight`, and a new dispatch reserves
-/// `pending_settle` room so a known outcome is never dropped (C11).
+/// Dispatch up to `limit` batches, round-robin over eligible tenants (S4d).
+/// Each tenant keeps strict FIFO *within* each of its two lanes and has at most
+/// one batch in flight across both; the total in-flight never exceeds
+/// `max_in_flight`, and a new dispatch reserves `pending_settle` room so a
+/// known outcome is never dropped (C11). When both lanes have a ready head the
+/// tenant alternates `old, old, old, live` (live share 1/`live_share_den`);
+/// a single ready lane is taken regardless (work-conserving).
 async fn fill(ctx: &Ctx<'_>, run: &mut Run, sched: &mut Sched, limit: usize) -> Flow {
     let n = sched.rr.len();
     let mut dispatched = 0usize;
@@ -1134,23 +1421,66 @@ async fn fill(ctx: &Ctx<'_>, run: &mut Run, sched: &mut Sched, limit: usize) -> 
         };
         sched.rr.push_back(tenant);
 
-        let eligible = sched
-            .tenants
-            .get(&tenant)
-            .is_some_and(|s| s.eligible(Instant::now()));
-        if !eligible {
-            continue;
-        }
-        let after_seq = sched.tenants.get(&tenant).map(|s| s.after_seq).unwrap_or(0);
-        let head = match read_open_head(ctx.log, tenant, after_seq, ctx.cfg.read_page_bytes).await {
+        let (floor, old_after, live_after) = match sched.tenants.get(&tenant) {
+            Some(s) if s.eligible(Instant::now()) => (
+                s.live_floor,
+                s.lanes[LANE_OLD].after_seq,
+                s.lanes[LANE_LIVE].after_seq,
+            ),
+            _ => continue,
+        };
+
+        // Read each lane's head. The old lane is rows `(old_after, floor]`; the
+        // live lane is rows `(max(live_after, floor), ∞)`, so the two never
+        // overlap and the same row is never dispatched twice.
+        let old_head =
+            match read_open_head(ctx.log, tenant, old_after, ctx.cfg.read_page_bytes).await {
+                Ok(h) => h,
+                Err(_) => {
+                    run.stats.log_errors += 1;
+                    continue;
+                }
+            };
+        let live_head = match read_open_head(
+            ctx.log,
+            tenant,
+            live_after.max(floor),
+            ctx.cfg.read_page_bytes,
+        )
+        .await
+        {
             Ok(h) => h,
             Err(_) => {
                 run.stats.log_errors += 1;
                 continue;
             }
         };
-        let Some(batch) = head.into_iter().next() else {
-            continue;
+        // Exclude any head whose known outcome is still pending a local settle
+        // (B2): after a re-floor a deferred live-lane row can fall into the old
+        // lane's range, and it must never be re-read for dispatch while its
+        // settle is outstanding (drain_pending settles it next tick).
+        let old_batch = old_head
+            .into_iter()
+            .find(|b| b.tenant_seq <= floor && !sched.pending.contains(b.position));
+        let live_batch = live_head
+            .into_iter()
+            .find(|b| !sched.pending.contains(b.position));
+
+        let (batch, lane) = match (old_batch, live_batch) {
+            (Some(o), Some(l)) => {
+                // Both ready: weighted `old, old, old, live`.
+                let s = sched.tenants.get_mut(&tenant).expect("tenant present");
+                if s.credit < ctx.cfg.live_share_den.saturating_sub(1) {
+                    s.credit += 1;
+                    (o, LANE_OLD)
+                } else {
+                    s.credit = 0;
+                    (l, LANE_LIVE)
+                }
+            }
+            (Some(o), None) => (o, LANE_OLD),
+            (None, Some(l)) => (l, LANE_LIVE),
+            (None, None) => continue,
         };
 
         match prepare(ctx.signal, ctx.log, ctx.authority, ctx.cfg, &batch, run).await {
@@ -1158,30 +1488,37 @@ async fn fill(ctx: &Ctx<'_>, run: &mut Run, sched: &mut Sched, limit: usize) -> 
                 let url = ctx.sink_url.to_string();
                 let timeout = ctx.cfg.request_timeout;
                 let max_bytes = ctx.cfg.max_response_bytes;
+                let pos = batch.position;
+                let seq = batch.tenant_seq;
+                let bid = batch.batch_id;
                 sched.in_flight.spawn(async move {
                     let outcome = dispatch_once(&url, &request, timeout, max_bytes).await;
                     DispatchResult {
                         tenant,
-                        position: batch.position,
-                        tenant_seq: batch.tenant_seq,
-                        batch_id: batch.batch_id,
+                        position: pos,
+                        tenant_seq: seq,
+                        batch_id: bid,
+                        lane,
                         outcome,
                     }
                 });
                 if let Some(s) = sched.tenants.get_mut(&tenant) {
-                    s.in_flight = Some(batch.position);
+                    s.in_flight = Some(pos);
                 }
                 dispatched += 1;
             }
             Prepare::Skip => {
-                if let Some(s) = sched.tenants.get_mut(&tenant) {
-                    s.after_seq = batch.tenant_seq;
-                }
+                // E5: a held or revoked head (or one settled in a prior run)
+                // discards any deferral it witnesses.
+                sched.gate.resolved_non_success(batch.position);
+                advance_lane(sched, tenant, lane, batch.tenant_seq);
             }
             Prepare::Block => {
-                // Leave the cursor; retry next tick (no backoff).
+                // Leave the lane cursor; retry next tick (no backoff).
             }
             Prepare::Corrupt => {
+                // E5: a corrupt head discards any deferral it witnesses.
+                sched.gate.resolved_non_success(batch.position);
                 let so = apply_settle(
                     ctx.log,
                     batch.position,
@@ -1192,7 +1529,7 @@ async fn fill(ctx: &Ctx<'_>, run: &mut Run, sched: &mut Sched, limit: usize) -> 
                     run,
                 )
                 .await;
-                if apply_settle_outcome(sched, tenant, so) == Flow::Park {
+                if apply_settle_outcome(sched, tenant, lane, so) == Flow::Park {
                     return Flow::Park;
                 }
             }
@@ -1215,6 +1552,7 @@ async fn handle_result(
         position,
         tenant_seq,
         batch_id,
+        lane,
         outcome,
     } = res;
     let b = BatchRef {
@@ -1222,6 +1560,7 @@ async fn handle_result(
         position,
         tenant_seq,
         batch_id,
+        lane,
     };
     if let Some(s) = sched.tenants.get_mut(&tenant) {
         s.in_flight = None;
@@ -1246,7 +1585,10 @@ async fn handle_result(
                 // The tenant may have been held out of the open set while this
                 // probe was in flight; recreate (or reuse) its state so the
                 // held row is still marked (C17/G1).
-                let s = sched.tenants.entry(tenant).or_insert_with(TenantSched::new);
+                let s = sched
+                    .tenants
+                    .entry(tenant)
+                    .or_insert_with(|| TenantSched::new(0));
                 s.pending_mark = Some(PendingMark { position, batch_id });
             }
             return Flow::Continue;
@@ -1254,6 +1596,25 @@ async fn handle_result(
         // Recovered without a restart; fall through to settle the terminal reply.
         sched.signal = SignalState::Normal;
         sched.failed_tenants.clear();
+        sched.failed_lanes.clear();
+        // S1 gate (E2/E3): decide the lane-boundary re-floor from the episode
+        // scope and the recovering batch. A full success captures the
+        // boundaries now and applies them immediately (multi-witness or the
+        // witness itself) or defers them until the single-lane witness's own
+        // full success (E4). A partial/rejected probe proves reachability but
+        // not health (N3), so it never re-floors. Re-flooring is scheduling
+        // only (N4: benign either way, because selection is work-conserving),
+        // so this never wedges delivery.
+        let success = matches!(outcome, Outcome::Success);
+        let floors = if success {
+            sched.capture_floors(ctx.log).await
+        } else {
+            Vec::new()
+        };
+        if let RefloorDecision::ApplyNow(f) = sched.gate.recovered(Witness::of(b), success, floors)
+        {
+            sched.apply_floors(&f);
+        }
     }
 
     match outcome {
@@ -1261,10 +1622,16 @@ async fn handle_result(
             run.stats.dispatched += 1;
             let flags = run.retry.record_success(tenant, position);
             // C13′ amendment: any full success is evidence the store is up, so
-            // clear the whole cross-tenant failure streak. A stale entry from a
-            // long-ago single-tenant failure must not combine with a fresh
-            // failure into a false store-wide outage.
+            // clear the whole cross-tenant failure streak (and the single-tenant
+            // per-lane streak, S4d B1). A stale entry from a long-ago failure
+            // must not combine with a fresh failure into a false outage.
             sched.failed_tenants.clear();
+            sched.failed_lanes.clear();
+            // E4: the deferred witness's own full success applies the captured
+            // boundaries now.
+            if let Some(floors) = sched.gate.apply_if_witness(position) {
+                sched.apply_floors(&floors);
+            }
             let so = apply_settle(
                 ctx.log,
                 position,
@@ -1275,7 +1642,7 @@ async fn handle_result(
                 run,
             )
             .await;
-            apply_settle_outcome(sched, tenant, so)
+            apply_settle_outcome(sched, tenant, lane, so)
         }
         Outcome::Partial { rejected } => {
             run.stats.dispatched += 1;
@@ -1288,6 +1655,8 @@ async fn handle_result(
                 "partial",
                 Some(rejected as u64),
             );
+            // E5: a partial head discards any deferral it witnesses.
+            sched.gate.resolved_non_success(position);
             let so = apply_settle(
                 ctx.log,
                 position,
@@ -1298,13 +1667,15 @@ async fn handle_result(
                 run,
             )
             .await;
-            apply_settle_outcome(sched, tenant, so)
+            apply_settle_outcome(sched, tenant, lane, so)
         }
         Outcome::InvalidPartial => {
             run.stats.dispatched += 1;
             run.stats.partial += 1;
             let flags = run.retry.record_terminal_non_success(position);
             quarantine_diagnostic(ctx.signal, tenant, position, "invalid_partial", None);
+            // E5: an invalid-partial head discards any deferral it witnesses.
+            sched.gate.resolved_non_success(position);
             let so = apply_settle(
                 ctx.log,
                 position,
@@ -1315,12 +1686,14 @@ async fn handle_result(
                 run,
             )
             .await;
-            apply_settle_outcome(sched, tenant, so)
+            apply_settle_outcome(sched, tenant, lane, so)
         }
         Outcome::Permanent { status } => {
             run.stats.permanent += 1;
             let flags = run.retry.record_terminal_non_success(position);
             quarantine_diagnostic(ctx.signal, tenant, position, "rejected", None);
+            // E5: a rejected head discards any deferral it witnesses.
+            sched.gate.resolved_non_success(position);
             let so = apply_settle(
                 ctx.log,
                 position,
@@ -1331,7 +1704,7 @@ async fn handle_result(
                 run,
             )
             .await;
-            apply_settle_outcome(sched, tenant, so)
+            apply_settle_outcome(sched, tenant, lane, so)
         }
         Outcome::Retryable {
             status,
@@ -1374,8 +1747,9 @@ async fn handle_retryable(
         }
         return Flow::Continue;
     }
-    if store_wide(sched, b.tenant) {
-        enter_outage(sched, ctx.cfg);
+    let scope = store_wide(ctx, sched, b.tenant, b.lane).await;
+    if scope != Scope::Tenant {
+        enter_outage(sched, ctx.cfg, scope, Witness::of(b));
         return Flow::Continue;
     }
     // Tenant-scoped 5xx: per-tenant backoff + same-tenant poison evidence.
@@ -1388,6 +1762,8 @@ async fn handle_retryable(
         }
         Some(flags) => {
             quarantine_diagnostic(ctx.signal, b.tenant, b.position, "retry_exhausted", None);
+            // E5: a retry-exhausted head discards any deferral it witnesses.
+            sched.gate.resolved_non_success(b.position);
             let so = apply_settle(
                 ctx.log,
                 b.position,
@@ -1398,7 +1774,7 @@ async fn handle_retryable(
                 run,
             )
             .await;
-            apply_settle_outcome(sched, b.tenant, so)
+            apply_settle_outcome(sched, b.tenant, b.lane, so)
         }
     }
 }
@@ -1417,6 +1793,8 @@ async fn handle_ambiguous(
     let (first, exhausted) = run.retry.record_ambiguous(b.position);
     if let Some(flags) = exhausted {
         quarantine_diagnostic(ctx.signal, b.tenant, b.position, "retry_exhausted", None);
+        // E5: a retry-exhausted head discards any deferral it witnesses.
+        sched.gate.resolved_non_success(b.position);
         let so = apply_settle(
             ctx.log,
             b.position,
@@ -1427,7 +1805,7 @@ async fn handle_ambiguous(
             run,
         )
         .await;
-        return apply_settle_outcome(sched, b.tenant, so);
+        return apply_settle_outcome(sched, b.tenant, b.lane, so);
     }
     if first {
         // The tenant may have been held out of the open set while this send was
@@ -1436,35 +1814,90 @@ async fn handle_ambiguous(
         let s = sched
             .tenants
             .entry(b.tenant)
-            .or_insert_with(TenantSched::new);
+            .or_insert_with(|| TenantSched::new(0));
         s.pending_mark = Some(PendingMark {
             position: b.position,
             batch_id: b.batch_id,
         });
     }
-    let store = connect || store_wide(sched, b.tenant);
-    if store {
-        enter_outage(sched, ctx.cfg);
+    // A connect refusal is a store-wide witness (multi); otherwise classify.
+    let scope = if connect {
+        Scope::StoreMulti
+    } else {
+        store_wide(ctx, sched, b.tenant, b.lane).await
+    };
+    if scope != Scope::Tenant {
+        enter_outage(sched, ctx.cfg, scope, Witness::of(b));
     } else {
         let s = sched
             .tenants
             .entry(b.tenant)
-            .or_insert_with(TenantSched::new);
+            .or_insert_with(|| TenantSched::new(0));
         s.backoff_for(ctx.cfg, Instant::now(), None);
     }
     Flow::Continue
 }
 
-/// Classify a non-429 5xx / ambiguous failure's scope. Store-wide when two
-/// distinct tenants have failed with no full success in between, or when only
-/// one tenant is eligible (C13′). Otherwise tenant-scoped.
-fn store_wide(sched: &mut Sched, tenant: TenantId) -> bool {
+/// Classify a non-429 5xx / ambiguous failure's scope (C13′ + S4d B1, S1).
+///
+/// [`Scope::StoreMulti`] when two distinct tenants failed with no full success
+/// in between, or when a single tenant's two lanes both failed freshly (no
+/// intervening success). [`Scope::StoreSingleLane`] when a single tenant's
+/// failing lane is the only lane with open work — there is no second witness,
+/// so the failure is treated as a store outage, but a recovery success from the
+/// *other* lane must not be attributed to it (S1). [`Scope::Tenant`] otherwise:
+/// batch poison, never a store outage.
+async fn store_wide(ctx: &Ctx<'_>, sched: &mut Sched, tenant: TenantId, lane: usize) -> Scope {
     sched.failed_tenants.insert(tenant);
-    sched.failed_tenants.len() >= 2 || sched.tenants.len() <= 1
+    if sched.failed_tenants.len() >= 2 {
+        return Scope::StoreMulti;
+    }
+    if sched.tenants.len() >= 2 {
+        return Scope::Tenant;
+    }
+    // Single tenant: fresh per-lane evidence, cleared on any full success.
+    sched.failed_lanes.insert((tenant, lane));
+    if other_lane_has_open(ctx, sched, tenant, lane).await {
+        // Two active lanes: both must have failed freshly.
+        if sched.failed_lanes.contains(&(tenant, 1 - lane)) {
+            Scope::StoreMulti
+        } else {
+            Scope::Tenant
+        }
+    } else {
+        // One active lane: no second witness — store-wide now (S1 witness).
+        Scope::StoreSingleLane
+    }
 }
 
-/// Grow and apply the signal outage backoff.
-fn enter_outage(sched: &mut Sched, cfg: &ConsumerConfig) {
+/// Whether a single tenant's *other* lane (the one that did not just fail) has
+/// an open head — an independent witness that the store is reachable. On a read
+/// error, assume it does (do not escalate to outage on a transient log error).
+async fn other_lane_has_open(ctx: &Ctx<'_>, sched: &Sched, tenant: TenantId, lane: usize) -> bool {
+    let Some(ts) = sched.tenants.get(&tenant) else {
+        return false;
+    };
+    let other = 1 - lane;
+    let after = if other == LANE_OLD {
+        ts.lanes[LANE_OLD].after_seq
+    } else {
+        ts.lanes[LANE_LIVE].after_seq.max(ts.live_floor)
+    };
+    match read_open_head(ctx.log, tenant, after, ctx.cfg.read_page_bytes).await {
+        Ok(head) => head.into_iter().any(|b| {
+            if other == LANE_OLD {
+                b.tenant_seq <= ts.live_floor
+            } else {
+                true
+            }
+        }),
+        Err(_) => true,
+    }
+}
+
+/// Grow and apply the signal outage backoff, and record the outage episode's
+/// scope and witness in the S1 gate (E1).
+fn enter_outage(sched: &mut Sched, cfg: &ConsumerConfig, scope: Scope, witness: Witness) {
     let cur = match sched.signal {
         SignalState::Outage { backoff, .. } => backoff,
         _ => Duration::ZERO,
@@ -1478,6 +1911,7 @@ fn enter_outage(sched: &mut Sched, cfg: &ConsumerConfig) {
         until: Instant::now() + backoff,
         backoff,
     };
+    sched.gate.enter_outage(scope, witness);
 }
 
 /// Settle one known outcome scoped to `(position, batch_id)`. Returns a
@@ -1529,24 +1963,37 @@ async fn apply_settle(
     }
 }
 
-/// Apply a settle result to the tenant cursor (advance past a settled row, or
-/// defer into `pending_settle` and still advance so it is never re-read).
-fn apply_settle_outcome(sched: &mut Sched, tenant: TenantId, so: SettleOutcome) -> Flow {
+/// Apply a settle result to the tenant's lane cursor (advance past a settled
+/// row, or defer into `pending_settle` and still advance so it is never
+/// re-read). The lane is the one the batch was dispatched from, so a settle on
+/// one lane never moves the other lane's cursor.
+fn apply_settle_outcome(
+    sched: &mut Sched,
+    tenant: TenantId,
+    lane: usize,
+    so: SettleOutcome,
+) -> Flow {
     match so {
         SettleOutcome::Advanced(seq) => {
-            if let Some(s) = sched.tenants.get_mut(&tenant) {
-                s.after_seq = seq;
-            }
+            advance_lane(sched, tenant, lane, seq);
             Flow::Continue
         }
         SettleOutcome::Deferred(pending, seq) => {
             sched.pending.insert(pending);
-            if let Some(s) = sched.tenants.get_mut(&tenant) {
-                s.after_seq = seq;
-            }
+            advance_lane(sched, tenant, lane, seq);
             Flow::Continue
         }
         SettleOutcome::Fault => Flow::Park,
+    }
+}
+
+/// Advance one lane's cursor past `seq` (monotonic). The lane cursor only ever
+/// moves past a row whose outcome is known (settled, held, or deferred into
+/// `pending_settle`), so a retryable or ambiguous head stays at the head.
+fn advance_lane(sched: &mut Sched, tenant: TenantId, lane: usize, seq: TenantSeq) {
+    if let Some(s) = sched.tenants.get_mut(&tenant) {
+        let a = &mut s.lanes[lane].after_seq;
+        *a = (*a).max(seq);
     }
 }
 
@@ -2146,5 +2593,151 @@ mod tests {
         // A fresh failure starts over with no poison and no ambiguous flag.
         assert_eq!(r.record_retryable(1, 1, 503), None);
         assert_eq!(r.poison.get(&1).copied(), Some(0));
+    }
+
+    // --- RefloorGate (S1, E1-E7) unit tests ---
+
+    fn wit(position: i64) -> Witness {
+        Witness {
+            tenant: 1,
+            lane: LANE_OLD,
+            position,
+        }
+    }
+
+    fn floors(seq: i64) -> Vec<(TenantId, TenantSeq)> {
+        vec![(1, seq)]
+    }
+
+    #[test]
+    fn gate_e1_single_lane_sets_witness() {
+        let mut g = RefloorGate::default();
+        g.enter_outage(Scope::StoreSingleLane, wit(7));
+        let ep = g.episode.unwrap();
+        assert!(!ep.multi);
+        assert_eq!(ep.witness.unwrap().position, 7);
+    }
+
+    #[test]
+    fn gate_e1_multi_has_no_witness() {
+        let mut g = RefloorGate::default();
+        g.enter_outage(Scope::StoreMulti, wit(7));
+        let ep = g.episode.unwrap();
+        assert!(ep.multi);
+        assert!(ep.witness.is_none());
+    }
+
+    #[test]
+    fn gate_e1_widens_on_second_witness() {
+        // A second multi-witness widens the episode.
+        let mut g = RefloorGate::default();
+        g.enter_outage(Scope::StoreSingleLane, wit(7));
+        g.enter_outage(Scope::StoreMulti, wit(8));
+        assert!(g.episode.unwrap().multi);
+        // A different single-lane witness also widens.
+        let mut g = RefloorGate::default();
+        g.enter_outage(Scope::StoreSingleLane, wit(7));
+        g.enter_outage(Scope::StoreSingleLane, wit(8));
+        assert!(g.episode.unwrap().multi);
+        // The same witness does not widen.
+        let mut g = RefloorGate::default();
+        g.enter_outage(Scope::StoreSingleLane, wit(7));
+        g.enter_outage(Scope::StoreSingleLane, wit(7));
+        assert!(!g.episode.unwrap().multi);
+    }
+
+    #[test]
+    fn gate_e2_witness_success_refloors_now() {
+        let mut g = RefloorGate::default();
+        g.enter_outage(Scope::StoreSingleLane, wit(7));
+        assert_eq!(
+            g.recovered(wit(7), true, floors(21)),
+            RefloorDecision::ApplyNow(floors(21))
+        );
+        assert!(g.deferred.is_none());
+        assert!(g.episode.is_none());
+    }
+
+    #[test]
+    fn gate_e2_multi_refloors_now() {
+        let mut g = RefloorGate::default();
+        g.enter_outage(Scope::StoreMulti, wit(7));
+        assert_eq!(
+            g.recovered(wit(9), true, floors(21)),
+            RefloorDecision::ApplyNow(floors(21))
+        );
+    }
+
+    #[test]
+    fn gate_e2_opposite_lane_defers_and_first_capture_wins() {
+        let mut g = RefloorGate::default();
+        g.enter_outage(Scope::StoreSingleLane, wit(7));
+        // A different batch recovers: defer with floors=21.
+        assert_eq!(
+            g.recovered(wit(9), true, floors(21)),
+            RefloorDecision::Deferred
+        );
+        assert_eq!(g.deferred.as_ref().unwrap().witness.position, 7);
+        assert_eq!(g.deferred.as_ref().unwrap().floors, floors(21));
+        // The witness fails again (new episode), a different batch recovers
+        // with floors=22: the first capture (21) is kept (T8).
+        g.enter_outage(Scope::StoreSingleLane, wit(7));
+        assert_eq!(
+            g.recovered(wit(10), true, floors(22)),
+            RefloorDecision::Deferred
+        );
+        assert_eq!(g.deferred.as_ref().unwrap().floors, floors(21));
+    }
+
+    #[test]
+    fn gate_e3_partial_probe_no_refloor_and_witness_discards() {
+        let mut g = RefloorGate::default();
+        g.enter_outage(Scope::StoreSingleLane, wit(7));
+        // A non-witness probe recovers with a partial: no refloor, episode ends.
+        assert_eq!(g.recovered(wit(9), false, vec![]), RefloorDecision::Skipped);
+        assert!(g.episode.is_none());
+        // A witness resolved non-successfully also discards its own deferral.
+        let mut g = RefloorGate::default();
+        g.enter_outage(Scope::StoreSingleLane, wit(7));
+        assert_eq!(
+            g.recovered(wit(9), true, floors(21)),
+            RefloorDecision::Deferred
+        );
+        assert!(g.deferred.is_some());
+        g.resolved_non_success(7);
+        assert!(g.deferred.is_none());
+    }
+
+    #[test]
+    fn gate_e4_applies_only_on_witness_success() {
+        let mut g = RefloorGate::default();
+        g.enter_outage(Scope::StoreSingleLane, wit(7));
+        assert_eq!(
+            g.recovered(wit(9), true, floors(21)),
+            RefloorDecision::Deferred
+        );
+        // A different batch succeeds: no apply.
+        assert!(g.apply_if_witness(9).is_none());
+        assert!(g.deferred.is_some());
+        // The witness succeeds: apply and clear.
+        assert_eq!(g.apply_if_witness(7), Some(floors(21)));
+        assert!(g.deferred.is_none());
+    }
+
+    #[test]
+    fn gate_e5_resolved_non_success_discards() {
+        let mut g = RefloorGate::default();
+        g.enter_outage(Scope::StoreSingleLane, wit(7));
+        assert_eq!(
+            g.recovered(wit(9), true, floors(21)),
+            RefloorDecision::Deferred
+        );
+        g.resolved_non_success(7);
+        assert!(g.deferred.is_none());
+        // Also clears the episode witness while one is active.
+        let mut g = RefloorGate::default();
+        g.enter_outage(Scope::StoreSingleLane, wit(7));
+        g.resolved_non_success(7);
+        assert!(g.episode.unwrap().witness.is_none());
     }
 }
