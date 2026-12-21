@@ -32,22 +32,25 @@
 //! crash leaves either the intact old format or the complete new one — never
 //! a mix.
 //!
-//! There is **no downgrade path**. A format-4 database cannot be opened by a
-//! build that only understands format 3 (it reports `unsupported
-//! format_version`), and a format-4 database relabeled to a lower version is
-//! refused as a downgrade. Do not relabel the `format_version` row or edit a
-//! database in place to "downgrade" it: the only supported rollback is to
-//! restore a pre-upgrade backup, and an edited file is refused.
+//! There is **no downgrade path**. This release refuses a format-4 database
+//! relabeled to 3, 2 or 1 as a downgrade, leaving the file unchanged. A
+//! pre-S6a (format-3) build refuses an untouched format-4 database (it
+//! reports `unsupported format_version 4, expected 3`), but it opens a
+//! format-4 file relabeled to 3 and silently ignores its outstanding attempt
+//! intents — after which this release refuses that file. Never relabel the
+//! `format_version` row or edit a database in place: the only supported
+//! rollback is restoring the pre-S6a snapshot.
 //!
-//! **Rolling back below S6a** (to a build that predates format 4): stop the
-//! ingest service, then back up the database and its `-wal` file **together
+//! **Rolling back below S6a** (to a build that predates format 4): **before
+//! the first S6a start on a file** — that first open migrates it to v4 — stop
+//! the ingest service and back up the database and its `-wal` file **together
 //! as a pair**, while stopped, as the consistent pre-upgrade snapshot. Copy
 //! both files — never the database alone — and never checkpoint a backup that
-//! omits the WAL. To roll back, restore the **pre-S6a snapshot** (the
-//! format-3 database and its matching WAL, if one was present) taken before
-//! the S6a upgrade. Restoring that snapshot loses every write made after it,
-//! including any attempt intents recorded since the upgrade; a backup that
-//! pairs a pre-S6a database with a newer WAL is not a valid rollback point.
+//! omits the WAL. To roll back, restore that **pre-S6a snapshot** (the
+//! format-3 database and its matching WAL, if one was present); it loses every
+//! write made after it, including any attempt intents recorded since the
+//! upgrade. A backup that pairs a pre-S6a database with a newer WAL is not a
+//! valid rollback point.
 //!
 //! Four migration limitations are worth knowing before relying on the counter:
 //!
@@ -63,8 +66,11 @@
 //!   v1 → v2 transaction has already committed and is not rolled back.
 //!   Likewise a file that reaches v3 can be left at v3 if the v3 → v4 step is
 //!   interrupted before its commit. The file remains openable by this release
-//!   (which retries the remaining hops), but a pre-S4a build would see it at
-//!   v2 or v3 rather than the original format.
+//!   (which retries the remaining hops). An intermediate format is not
+//!   silently accepted by every older build: a pre-S4a (v2) build opens a
+//!   file left at v2 but refuses one left at v3 or v4, and a pre-S6a (v3)
+//!   build opens a v3 file (safe, since no intents exist yet) but refuses a
+//!   v4 file.
 //! * **v2 can only detect a gap in its defined shape.** The strict v2 check
 //!   refuses a gap at or above the lowest pending row of a tenant, but a held
 //!   row below the first pending row, a quarantined row, a wholly lost tenant,
