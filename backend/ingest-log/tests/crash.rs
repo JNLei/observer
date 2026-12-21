@@ -719,3 +719,354 @@ fn reconcile_sparse(
     }
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// T10: attempt-intent crash random (S6a). Each child appends, begins one
+// intent per row, then runs a deterministic mix of settle-with-attempt and end
+// operations, logging each *attempt* (`T`) before the call and each *receipt*
+// (`R`) after the ACK. The parent kills at a seeded point; on reopen integrity
+// must hold, every acknowledged intent is present unless an acknowledged
+// settle/end removed it, and nothing unacknowledged was removed.
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "failpoints")]
+struct AttemptsLedger {
+    appends: Vec<i64>,
+    /// position -> (epoch, counter)
+    begins: HashMap<i64, (u64, u64)>,
+    /// position -> (op, receipt result or None when in-flight)
+    ops: HashMap<i64, (char, Option<String>)>,
+}
+
+#[cfg(feature = "failpoints")]
+fn parse_attempts_ledger(ledger: &Path) -> Result<AttemptsLedger, String> {
+    let bytes = std::fs::read(ledger).map_err(|e| format!("read ledger: {e}"))?;
+    let text = String::from_utf8_lossy(&bytes);
+    let mut complete: Vec<&str> = text.split('\n').collect();
+    complete.pop(); // final segment: "" if the file ends with '\n', else torn
+
+    let mut appends = Vec::new();
+    let mut begins = HashMap::new();
+    let mut ops: HashMap<i64, (char, Option<String>)> = HashMap::new();
+    for line in complete {
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        match parts.next() {
+            Some("A") => {
+                let p: i64 = parts
+                    .next()
+                    .ok_or("A malformed")?
+                    .parse::<i64>()
+                    .map_err(|e| e.to_string())?;
+                appends.push(p);
+            }
+            Some("B") => {
+                let p: i64 = parts
+                    .next()
+                    .ok_or("B pos")?
+                    .parse::<i64>()
+                    .map_err(|e| e.to_string())?;
+                let epoch: u64 = parts
+                    .next()
+                    .ok_or("B epoch")?
+                    .parse::<u64>()
+                    .map_err(|e| e.to_string())?;
+                let counter: u64 = parts
+                    .next()
+                    .ok_or("B counter")?
+                    .parse::<u64>()
+                    .map_err(|e| e.to_string())?;
+                begins.insert(p, (epoch, counter));
+            }
+            Some("T") => {
+                let op: char = parts
+                    .next()
+                    .ok_or("T op")?
+                    .parse::<char>()
+                    .map_err(|e| e.to_string())?;
+                let p: i64 = parts
+                    .next()
+                    .ok_or("T pos")?
+                    .parse::<i64>()
+                    .map_err(|e| e.to_string())?;
+                ops.entry(p).or_insert((op, None));
+            }
+            Some("R") => {
+                let op: char = parts
+                    .next()
+                    .ok_or("R op")?
+                    .parse::<char>()
+                    .map_err(|e| e.to_string())?;
+                let p: i64 = parts
+                    .next()
+                    .ok_or("R pos")?
+                    .parse::<i64>()
+                    .map_err(|e| e.to_string())?;
+                let result = parts.next().unwrap_or("").to_string();
+                ops.insert(p, (op, Some(result)));
+            }
+            other => return Err(format!("unrecognized ledger record {:?}", other)),
+        }
+    }
+    Ok(AttemptsLedger {
+        appends,
+        begins,
+        ops,
+    })
+}
+
+/// Reconcile an attempts crash: integrity already held on open; here we verify
+/// the intent set and row state are exact. The one in-flight operation
+/// (attempt without receipt) is exactly `sync_pos`, observed in the expected
+/// `committed`/uncommitted state.
+#[cfg(feature = "failpoints")]
+fn reconcile_attempts(
+    db: &Path,
+    ledger: &Path,
+    sync_pos: i64,
+    committed: bool,
+) -> Result<(), String> {
+    const N: i64 = 12;
+    let led = parse_attempts_ledger(ledger)?;
+
+    if led.appends.len() as i64 != N {
+        return Err(format!(
+            "append ledger has {} records, expected {N}",
+            led.appends.len()
+        ));
+    }
+    if led.begins.len() != N as usize {
+        return Err(format!(
+            "begin ledger has {} records, expected {N}",
+            led.begins.len()
+        ));
+    }
+    // Nonempty acknowledged ground truth (B1).
+    if led.ops.values().filter(|(_, r)| r.is_some()).count() == 0 {
+        return Err("no acknowledged operations (empty ground truth)".into());
+    }
+
+    // A successful open already runs integrity; any dangling/mismatched intent
+    // would refuse the file here.
+    let log = SqliteLog::open(db, &OpenOptions::default()).map_err(|e| format!("reopen: {e}"))?;
+    let attempts = log.attempts().map_err(|e| e.to_string())?;
+    let by_pos_attempt: HashMap<i64, (u64, u64)> = attempts
+        .iter()
+        .map(|s| (s.position, (s.attempt.epoch, s.attempt.counter)))
+        .collect();
+    let batches = log.read(0, usize::MAX).map_err(|e| format!("read: {e}"))?;
+    let rows: HashMap<i64, StoredBatch> = batches.into_iter().map(|b| (b.position, b)).collect();
+
+    let mut in_flight: Vec<i64> = Vec::new();
+    for pos in 1..=N {
+        let op = if pos % 2 == 0 { 'S' } else { 'E' };
+        let intended = *led
+            .begins
+            .get(&pos)
+            .ok_or_else(|| format!("missing begin for pos {pos}"))?;
+        let has_intent = by_pos_attempt.get(&pos) == Some(&intended);
+        let row = rows.get(&pos);
+
+        match led.ops.get(&pos) {
+            Some((o, Some(_))) => {
+                if *o != op {
+                    return Err(format!("op mismatch at pos {pos}: got {o}, expected {op}"));
+                }
+                match *o {
+                    'S' => {
+                        if row.is_some() {
+                            return Err(format!("receipted settle pos {pos} still retained"));
+                        }
+                        if has_intent {
+                            return Err(format!("receipted settle pos {pos} still has intent"));
+                        }
+                    }
+                    'E' => {
+                        let r = row.ok_or_else(|| format!("receipted end pos {pos} missing"))?;
+                        if r.outcome.is_some() || r.auth_hold {
+                            return Err(format!("receipted end pos {pos} inconsistent"));
+                        }
+                        if has_intent {
+                            return Err(format!("receipted end pos {pos} still has intent"));
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            Some((o, None)) => {
+                in_flight.push(pos);
+                if pos != sync_pos {
+                    return Err(format!(
+                        "unexpected in-flight op at pos {pos} (sync is {sync_pos})"
+                    ));
+                }
+                if *o != op {
+                    return Err(format!("in-flight op mismatch at pos {pos}"));
+                }
+                match *o {
+                    'S' => {
+                        if committed {
+                            if row.is_some() {
+                                return Err(format!("committed settle pos {pos} still retained"));
+                            }
+                            if has_intent {
+                                return Err(format!("committed settle pos {pos} still has intent"));
+                            }
+                        } else {
+                            let r =
+                                row.ok_or_else(|| format!("uncommitted settle pos {pos} missing"))?;
+                            if r.outcome.is_some() || r.auth_hold {
+                                return Err(format!("uncommitted settle pos {pos} inconsistent"));
+                            }
+                            if !has_intent {
+                                return Err(format!(
+                                    "uncommitted settle pos {pos} lost its intent"
+                                ));
+                            }
+                        }
+                    }
+                    'E' => {
+                        let r = row.ok_or_else(|| format!("in-flight end pos {pos} missing"))?;
+                        if r.outcome.is_some() || r.auth_hold {
+                            return Err(format!("in-flight end pos {pos} inconsistent"));
+                        }
+                        if committed && has_intent {
+                            return Err(format!("committed end pos {pos} still has intent"));
+                        }
+                        if !committed && !has_intent {
+                            return Err(format!("uncommitted end pos {pos} lost its intent"));
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            None => {
+                if !has_intent {
+                    return Err(format!("unattempted pos {pos} lost its intent"));
+                }
+                let r = row.ok_or_else(|| format!("unattempted pos {pos} missing"))?;
+                if r.outcome.is_some() || r.auth_hold {
+                    return Err(format!("unattempted pos {pos} inconsistent"));
+                }
+            }
+        }
+    }
+
+    if in_flight.len() != 1 {
+        return Err(format!(
+            "expected exactly one in-flight operation, got {}",
+            in_flight.len()
+        ));
+    }
+    Ok(())
+}
+
+/// Returns `Ok(true)` when the in-flight operation was killed after COMMIT
+/// (committed), `Ok(false)` when killed before the operation (uncommitted).
+#[cfg(feature = "failpoints")]
+fn run_attempts_crash(bin: &str, parent: &Path, seed: u64) -> Result<bool, String> {
+    const N: i64 = 12;
+    let run_dir: PathBuf = parent.join(format!("seed-{seed}"));
+    std::fs::create_dir_all(&run_dir).map_err(|e| e.to_string())?;
+    let db = run_dir.join("db.sqlite");
+    let ledger = run_dir.join("ledger");
+
+    // The sync position must not be first in the op order, so at least one
+    // acknowledged (receipted) operation precedes the kill.
+    let rot = (seed % N as u64) as usize;
+    let mut order: Vec<i64> = (1..=N).collect();
+    order.rotate_left(rot);
+    // order index 1..=(N-2), never 0 (so a receipted op precedes) and never the
+    // last element.
+    let sync_pos = order[1 + (seed % (N as u64 - 2)) as usize];
+
+    let committed = seed % 2 == 1; // even → pre-op kill; odd → post-COMMIT kill
+
+    let mut child = Command::new(bin)
+        .arg("--mode")
+        .arg("attempts")
+        .arg("--db")
+        .arg(&db)
+        .arg("--ledger")
+        .arg(&ledger)
+        .arg("--seed")
+        .arg(seed.to_string())
+        .arg("--sync-pos")
+        .arg(sync_pos.to_string())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("spawn child: {e}"))?;
+
+    // All appends and begins must be durable before the kill.
+    let started = PathBuf::from(format!("{}.started", ledger.display()));
+    wait_marker_or_exit(&mut child, &started).map_err(|e| format!("child did not start: {e}"))?;
+
+    let pre = PathBuf::from(format!("{}.pre", ledger.display()));
+    let post = PathBuf::from(format!("{}.post", ledger.display()));
+    let go = PathBuf::from(format!("{}.go", ledger.display()));
+    let go2 = PathBuf::from(format!("{}.go2", ledger.display()));
+
+    if committed {
+        wait_marker_or_exit(&mut child, &pre)
+            .map_err(|e| format!("child did not reach the pre window: {e}"))?;
+        if let Err(e) = std::fs::write(&go, b"go") {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("write go marker: {e}"));
+        }
+        wait_marker_or_exit(&mut child, &post)
+            .map_err(|e| format!("child did not reach the post window: {e}"))?;
+    } else {
+        wait_marker_or_exit(&mut child, &pre)
+            .map_err(|e| format!("child did not reach the pre window: {e}"))?;
+    }
+
+    if child.try_wait().map_err(|e| e.to_string())?.is_some() {
+        return Err("child exited before the kill (early exit)".into());
+    }
+    child.kill().expect("SIGKILL");
+    child.wait().expect("wait");
+    let _ = std::fs::remove_file(&go2);
+
+    reconcile_attempts(&db, &ledger, sync_pos, committed)?;
+    Ok(committed)
+}
+
+#[cfg(feature = "failpoints")]
+#[test]
+fn attempts_crash_random() {
+    let bin = env!("CARGO_BIN_EXE_crash-child");
+    let parent = common::temp_dir("attempts-crash");
+    let mut failures = 0u64;
+    let mut uncommitted_seen = false;
+    let mut committed_seen = false;
+    for seed in 0..20u64 {
+        match run_attempts_crash(bin, &parent, seed) {
+            Ok(c) => {
+                if c {
+                    committed_seen = true;
+                } else {
+                    uncommitted_seen = true;
+                }
+            }
+            Err(e) => {
+                failures += 1;
+                eprintln!("FAIL seed={seed}: {e}");
+            }
+        }
+    }
+    common::cleanup(&parent);
+    assert_eq!(failures, 0, "{failures}/20 attempts crash cases failed");
+    assert!(
+        uncommitted_seen,
+        "no uncommitted in-flight operation (pre-op kill) was observed"
+    );
+    assert!(
+        committed_seen,
+        "no committed in-flight operation (post-COMMIT kill) was observed"
+    );
+    eprintln!("attempts crash suite: 20 seeded SIGKILLs passed (both windows)");
+}

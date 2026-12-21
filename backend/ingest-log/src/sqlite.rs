@@ -21,19 +21,24 @@ use sha2::{Digest, Sha256};
 
 use crate::failpoint::{self, Failpoint, FailpointConfig};
 use crate::{
-    Appended, Batch, BatchState, CommitGuard, CredentialId, DurabilityClass, Error, ErrorKind,
-    IngestLog, LegacyClass, LegacyHoldClass, Outcome, Position, Result, Settled, Settlement, Stats,
-    StoredBatch, TenantId, TenantSeq, TenantStats, TenantStatus, FLAG_INVALID_PARTIAL,
-    FLAG_POSSIBLY_IN_SINK, FLAG_REVOKED_AFTER_DISPATCH,
+    Appended, AttemptId, AttemptIntent, Batch, BatchState, CommitGuard, CredentialId,
+    DurabilityClass, Error, ErrorKind, IngestLog, LegacyClass, LegacyHoldClass, Outcome, Position,
+    RegistryBinding, Result, Settled, Settlement, Stats, StoredAttempt, StoredBatch, TenantId,
+    TenantSeq, TenantStats, TenantStatus, FLAG_INVALID_PARTIAL, FLAG_POSSIBLY_IN_SINK,
+    FLAG_REVOKED_AFTER_DISPATCH,
 };
 
 /// Minimum linked SQLite version (WAL-reset fix and the WAL contract used here).
 const MIN_SUPPORTED_SQLITE: &str = "3.51.3";
-const FORMAT_VERSION: i64 = 3;
+const FORMAT_VERSION: i64 = 4;
 /// Format version stamped by the v1 → v2 migration. It is always immediately
-/// followed by the v2 → v3 migration on the same open, so it only ever appears
-/// transiently (or after a crash between the two migration transactions).
+/// followed by the v2 → v3 and v3 → v4 migrations on the same open, so it only
+/// ever appears transiently (or after a crash between the two migrations).
 const FORMAT_VERSION_V2: i64 = 2;
+/// Format version stamped by the v2 → v3 migration. It is always immediately
+/// followed by the v3 → v4 migration on the same open, so it only ever appears
+/// transiently (or after a crash between the two migrations).
+const FORMAT_VERSION_V3: i64 = 3;
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 const SCHEMA_SQL: &str = r#"
@@ -83,8 +88,30 @@ CREATE TABLE IF NOT EXISTS tenant_usage (
 );
 "#;
 
+/// Format-4 write-ahead attempt intents (S6a). `pos` is the primary key, so at
+/// most one intent is outstanding per batch (structurally); `(epoch, counter)`
+/// is globally unique. `epoch`/`counter` are stored as `x as i64` so the full
+/// `u64` range round-trips bit-exactly through SQLite's signed INTEGER.
+///
+/// This table is created only by `migrate_v3_v4` (or the fresh-open v4 path),
+/// **not** by `SCHEMA_SQL`, so its presence is the on-disk marker that a file
+/// is format 4: a v1/v2/v3 file opened by this release never gets the table
+/// before the v3 → v4 migration commits.
+const ATTEMPTS_SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS attempts (
+    pos INTEGER PRIMARY KEY,
+    batch_id BLOB NOT NULL,
+    tenant INTEGER NOT NULL,
+    epoch INTEGER NOT NULL,
+    counter INTEGER NOT NULL,
+    started_ns INTEGER NOT NULL,
+    UNIQUE(epoch, counter)
+);
+"#;
+
 const RETIRE_SQL: &str = "DELETE FROM batches WHERE pos <= ?1 AND state = 0 AND auth_hold = 0 \
-    AND outcome IS NULL RETURNING tenant, length(payload)";
+    AND outcome IS NULL AND pos NOT IN (SELECT pos FROM attempts) \
+    RETURNING tenant, length(payload)";
 /// Position-scoped I3 hold (`auth_hold=1`, keeping the `state` column as a
 /// read-only legacy flag). Test-only seam: the consumer path and the
 /// production authority hold use the position-free `hold_authority`.
@@ -110,6 +137,9 @@ const READ_OPEN_SQL: &str =
     ORDER BY tenant_seq ASC LIMIT ?3";
 const OPEN_TENANTS_SQL: &str =
     "SELECT DISTINCT tenant FROM batches WHERE outcome IS NULL AND auth_hold = 0 ORDER BY tenant";
+/// Read every durable intent in position order (S6a).
+const ATTEMPTS_SELECT_SQL: &str =
+    "SELECT pos, batch_id, tenant, epoch, counter, started_ns FROM attempts ORDER BY pos ASC";
 /// Per-tenant status aggregate (C15). One statement over retained rows, so the
 /// counts and the completeness bounds come from the same snapshot. `?2` is the
 /// precomputed `indexed` boundary; `delivery_flags & 2` is `possibly_in_sink`
@@ -279,6 +309,19 @@ enum Command {
         position: Position,
         reply: mpsc::Sender<Result<()>>,
     },
+    BeginAttempts {
+        intents: Vec<AttemptIntent>,
+        max_outstanding: usize,
+        reply: mpsc::Sender<Result<()>>,
+    },
+    EndAttempts {
+        attempts: Vec<AttemptId>,
+        reply: mpsc::Sender<Result<u64>>,
+    },
+    BindRegistry {
+        id: [u8; 16],
+        reply: mpsc::Sender<Result<RegistryBinding>>,
+    },
 }
 
 struct AppendRequest {
@@ -304,6 +347,9 @@ enum Prep {
     OkMarkFlags(Settled),
     OkHoldAuthority(u64),
     OkCheckpoint,
+    OkBeginAttempts,
+    OkEndAttempts(u64),
+    OkBindRegistry(RegistryBinding),
 }
 
 /// Shared state between the [`SqliteLog`] handle and the writer thread.
@@ -518,8 +564,9 @@ impl SqliteLog {
             None => {
                 // No `format_version` row: either a fresh file or one that
                 // crashed after creating its schema but before writing the meta
-                // row. Distinguish by the v2 `outcome` and v3 `retired` columns
-                // rather than stamping a version that the schema contradicts.
+                // row. Distinguish by the v2 `outcome` column, the v3 `retired`
+                // column and the v4 `attempts` table rather than stamping a
+                // version that the schema contradicts.
                 let has_outcome: i64 = conn
                     .query_row(
                         "SELECT COUNT(*) FROM pragma_table_info('batches') \
@@ -529,9 +576,10 @@ impl SqliteLog {
                     )
                     .map_err(Error::from_sqlite)?;
                 if has_outcome == 0 {
-                    // v1 schema with missing meta: migrate v1→v2→v3.
+                    // v1 schema with missing meta: migrate v1→v2→v3→v4.
                     migrate_v1_v2(&mut conn, options)?;
                     migrate_v2_v3(&mut conn, options)?;
+                    migrate_v3_v4(&mut conn, options)?;
                 } else {
                     let has_retired: i64 = conn
                         .query_row(
@@ -544,27 +592,48 @@ impl SqliteLog {
                     if has_retired == 0 {
                         // v2 schema with missing meta: backfill via migration.
                         migrate_v2_v3(&mut conn, options)?;
+                        migrate_v3_v4(&mut conn, options)?;
                     } else {
-                        // Fresh v3 (or v3 crashed before its meta row): stamp
-                        // and index directly, never re-baseline the counter.
-                        conn.execute(
-                            "INSERT INTO meta(key, value) VALUES('format_version', ?1)",
-                            params![FORMAT_VERSION.to_string()],
-                        )
-                        .map_err(Error::from_sqlite)?;
-                        conn.execute_batch(OPEN_INDEX_SQL)
+                        let has_attempts: i64 = conn
+                            .query_row(
+                                "SELECT COUNT(*) FROM sqlite_master \
+                                 WHERE type='table' AND name='attempts'",
+                                [],
+                                |r| r.get(0),
+                            )
                             .map_err(Error::from_sqlite)?;
+                        if has_attempts == 0 {
+                            // Fresh v3 (or v3 crashed before its meta row):
+                            // migrate v3→v4, never re-baseline the counter.
+                            migrate_v3_v4(&mut conn, options)?;
+                        } else {
+                            // Fresh v4 (or v4 crashed before its meta row):
+                            // stamp and index directly, never re-baseline.
+                            conn.execute(
+                                "INSERT INTO meta(key, value) VALUES('format_version', ?1)",
+                                params![FORMAT_VERSION.to_string()],
+                            )
+                            .map_err(Error::from_sqlite)?;
+                            conn.execute_batch(OPEN_INDEX_SQL)
+                                .map_err(Error::from_sqlite)?;
+                        }
                     }
                 }
             }
             Some(1) => {
-                // v1 → v2 migration, then v2 → v3.
+                // v1 → v2 migration, then v2 → v3 → v4.
                 migrate_v1_v2(&mut conn, options)?;
                 migrate_v2_v3(&mut conn, options)?;
+                migrate_v3_v4(&mut conn, options)?;
             }
             Some(2) => {
-                // v2 → v3 migration.
+                // v2 → v3 migration, then v3 → v4.
                 migrate_v2_v3(&mut conn, options)?;
+                migrate_v3_v4(&mut conn, options)?;
+            }
+            Some(3) => {
+                // v3 → v4 migration.
+                migrate_v3_v4(&mut conn, options)?;
             }
             Some(v) if v == FORMAT_VERSION => {
                 conn.execute_batch(OPEN_INDEX_SQL)
@@ -798,6 +867,40 @@ impl SqliteLog {
             .map_err(|_| Error::new(ErrorKind::Closed, "writer closed"))?
     }
 
+    /// Durably record a group of write-ahead attempt intents. See
+    /// [`IngestLog::begin_attempts`].
+    pub fn begin_attempts(&self, intents: &[AttemptIntent], max_outstanding: usize) -> Result<()> {
+        let (reply, rx) = mpsc::channel();
+        self.send(Command::BeginAttempts {
+            intents: intents.to_vec(),
+            max_outstanding,
+            reply,
+        })?;
+        rx.recv()
+            .map_err(|_| Error::new(ErrorKind::Closed, "writer closed"))?
+    }
+
+    /// Durably release intents on terminal-without-commit evidence. See
+    /// [`IngestLog::end_attempts`].
+    pub fn end_attempts(&self, attempts: &[AttemptId]) -> Result<u64> {
+        let (reply, rx) = mpsc::channel();
+        self.send(Command::EndAttempts {
+            attempts: attempts.to_vec(),
+            reply,
+        })?;
+        rx.recv()
+            .map_err(|_| Error::new(ErrorKind::Closed, "writer closed"))?
+    }
+
+    /// Durably bind (or compare against) the sink registry ID. See
+    /// [`IngestLog::bind_attempt_registry`].
+    pub fn bind_attempt_registry(&self, id: [u8; 16]) -> Result<RegistryBinding> {
+        let (reply, rx) = mpsc::channel();
+        self.send(Command::BindRegistry { id, reply })?;
+        rx.recv()
+            .map_err(|_| Error::new(ErrorKind::Closed, "writer closed"))?
+    }
+
     /// Open a fresh read-only WAL read connection (long-reader tests,
     /// low-level reads). Opened with `SQLITE_OPEN_READ_ONLY` and `query_only`
     /// so a read path can never write.
@@ -895,6 +998,64 @@ impl IngestLog for SqliteLog {
 
     fn hold_authority(&self, tenant: TenantId, credential: CredentialId) -> Result<u64> {
         self.hold_authority(tenant, credential)
+    }
+
+    fn begin_attempts(&self, intents: &[AttemptIntent], max_outstanding: usize) -> Result<()> {
+        self.begin_attempts(intents, max_outstanding)
+    }
+
+    fn end_attempts(&self, attempts: &[AttemptId]) -> Result<u64> {
+        self.end_attempts(attempts)
+    }
+
+    fn attempts(&self) -> Result<Vec<StoredAttempt>> {
+        let conn = self.read_connection()?;
+        let mut stmt = conn
+            .prepare(ATTEMPTS_SELECT_SQL)
+            .map_err(Error::from_sqlite)?;
+        let mut rows = stmt.query([]).map_err(Error::from_sqlite)?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().map_err(Error::from_sqlite)? {
+            let pos: i64 = row.get(0).map_err(Error::from_sqlite)?;
+            let batch_id: Vec<u8> = row.get(1).map_err(Error::from_sqlite)?;
+            let tenant: i64 = row.get(2).map_err(Error::from_sqlite)?;
+            let epoch: i64 = row.get(3).map_err(Error::from_sqlite)?;
+            let counter: i64 = row.get(4).map_err(Error::from_sqlite)?;
+            let started_ns: i64 = row.get(5).map_err(Error::from_sqlite)?;
+            let batch_id: [u8; 16] = batch_id.try_into().map_err(|b: Vec<u8>| {
+                Error::new(
+                    ErrorKind::Corrupt,
+                    format!("attempt batch_id has {} bytes, expected 16", b.len()),
+                )
+            })?;
+            if batch_id == [0u8; 16] {
+                return Err(Error::new(
+                    ErrorKind::Corrupt,
+                    "attempt batch_id is all-zero",
+                ));
+            }
+            if pos <= 0 {
+                return Err(Error::new(
+                    ErrorKind::Corrupt,
+                    format!("invalid attempt position {pos}"),
+                ));
+            }
+            out.push(StoredAttempt {
+                attempt: AttemptId {
+                    epoch: epoch as u64,
+                    counter: counter as u64,
+                },
+                position: pos,
+                batch_id,
+                tenant: tenant as u64,
+                started_ns,
+            });
+        }
+        Ok(out)
+    }
+
+    fn bind_attempt_registry(&self, id: [u8; 16]) -> Result<RegistryBinding> {
+        self.bind_attempt_registry(id)
     }
 
     fn read_open(
@@ -1476,10 +1637,79 @@ fn check_conservation_v3(conn: &Connection, per_tenant: &HashMap<i64, TenantAgg>
     Ok(())
 }
 
-/// Validate a v3 database: common row checks plus the conservation invariant.
+/// Validate a database: common row checks, the conservation invariant, and
+/// (format 4) the attempt-intent invariants.
 fn verify_integrity(conn: &Connection) -> Result<()> {
     let per_tenant = verify_rows_common(conn)?;
-    check_conservation_v3(conn, &per_tenant)
+    check_conservation_v3(conn, &per_tenant)?;
+    verify_attempts(conn)
+}
+
+/// Format-4 attempt invariants: every intent references a retained row with a
+/// matching `batch_id` and `tenant` and `outcome IS NULL`, and `(epoch, counter)`
+/// is unique. Refuses a dangling or mis-identified intent instead of letting it
+/// silently release (or leak) a charge later.
+fn verify_attempts(conn: &Connection) -> Result<()> {
+    // `(epoch, counter)` uniqueness: the schema UNIQUE constraint makes this
+    // structurally impossible, but a foreign schema (or tampering) could lack
+    // it, so assert the invariant explicitly.
+    let (total, distinct): (i64, i64) = conn
+        .query_row(
+            "SELECT COUNT(*), COUNT(DISTINCT epoch || ':' || counter) FROM attempts",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(Error::from_sqlite)?;
+    if total != distinct {
+        return Err(Error::new(
+            ErrorKind::Corrupt,
+            format!("{total} intents but {distinct} distinct (epoch, counter)"),
+        ));
+    }
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT a.pos, a.batch_id, a.tenant, b.batch_id, b.tenant, b.outcome \
+             FROM attempts a LEFT JOIN batches b ON b.pos = a.pos",
+        )
+        .map_err(Error::from_sqlite)?;
+    let mut rows = stmt.query([]).map_err(Error::from_sqlite)?;
+    while let Some(row) = rows.next().map_err(Error::from_sqlite)? {
+        let pos: i64 = row.get(0).map_err(Error::from_sqlite)?;
+        let a_batch: Vec<u8> = row.get(1).map_err(Error::from_sqlite)?;
+        let a_tenant: i64 = row.get(2).map_err(Error::from_sqlite)?;
+        let b_batch: Option<Vec<u8>> = row.get(3).map_err(Error::from_sqlite)?;
+        let b_tenant: Option<i64> = row.get(4).map_err(Error::from_sqlite)?;
+        let b_outcome: Option<Option<i64>> = row.get(5).map_err(Error::from_sqlite)?;
+        let (b_batch, b_tenant, b_outcome) = match (b_batch, b_tenant, b_outcome) {
+            (Some(bb), Some(bt), bo) => (bb, bt, bo),
+            _ => {
+                return Err(Error::new(
+                    ErrorKind::Corrupt,
+                    format!("intent at position {pos} references a missing row"),
+                ));
+            }
+        };
+        if b_batch != a_batch {
+            return Err(Error::new(
+                ErrorKind::Corrupt,
+                format!("intent at position {pos} has a mismatched batch_id"),
+            ));
+        }
+        if b_tenant != a_tenant {
+            return Err(Error::new(
+                ErrorKind::Corrupt,
+                format!("intent at position {pos} has a mismatched tenant"),
+            ));
+        }
+        if b_outcome.is_some() {
+            return Err(Error::new(
+                ErrorKind::Corrupt,
+                format!("intent at position {pos} references a settled row"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn writer_main(mut conn: Connection, rx: mpsc::Receiver<Command>, inner: Arc<Inner>) {
@@ -1738,6 +1968,28 @@ fn commit_progress(conn: &mut Connection, group: Vec<Command>, inner: &Arc<Inner
                 .execute(CHECKPOINT_SQL, params![consumer, position, now])
                 .map(|_| Prep::OkCheckpoint)
                 .map_err(Error::from_sqlite),
+            Command::BeginAttempts {
+                intents,
+                max_outstanding,
+                ..
+            } => {
+                // S6a: a non-faulting begin-attempts refusal injected once per
+                // open. It returns `Full` before any row change, so the
+                // transaction rolls back and the partition stays live; the
+                // caller retries only the begin, never re-derives intents.
+                match failpoint::maybe_trigger(&inner.failpoint, Failpoint::BeginAttemptsRejectOnce)
+                {
+                    Ok(()) => begin_attempts_tx(&tx, intents, *max_outstanding, now)
+                        .map(|_| Prep::OkBeginAttempts),
+                    Err(e) => Err(e),
+                }
+            }
+            Command::EndAttempts { attempts, .. } => {
+                end_attempts_tx(&tx, attempts).map(Prep::OkEndAttempts)
+            }
+            Command::BindRegistry { id, .. } => {
+                bind_registry_tx(&tx, *id).map(Prep::OkBindRegistry)
+            }
             Command::Append(_) => unreachable!("progress phase has no appends"),
         };
         match step {
@@ -1776,10 +2028,15 @@ fn commit_progress(conn: &mut Connection, group: Vec<Command>, inner: &Arc<Inner
                     }
                 }
             }
-            Err(e) if e.kind == ErrorKind::Full => {
-                // Pre-commit SQLITE_FULL (during the statement) already rolled
-                // back the transaction: a recoverable capacity refusal, the
-                // partition stays live.
+            Err(e)
+                if matches!(
+                    e.kind,
+                    ErrorKind::Full | ErrorKind::AttemptBudget | ErrorKind::Conflict
+                ) =>
+            {
+                // A non-faulting refusal (capacity, attempt budget or attempt
+                // conflict): the transaction rolled back, the partition stays
+                // live, and the caller retries only this command.
                 drop(tx);
                 preps.push(Prep::Reject(e));
             }
@@ -1971,6 +2228,46 @@ fn settle_row(
         return Ok(Settled::AlreadySettled);
     }
 
+    // S6a attempt reconciliation. An intent at this position constrains the
+    // settle: a settle naming a different attempt (a stale settle) or naming no
+    // attempt on an active row is a `Conflict` and rolls back. A matching
+    // attempt is deleted in this same transaction, so a settle fault rolls the
+    // intent back with the row (F6).
+    let stored: Option<(i64, i64)> = tx
+        .query_row(
+            "SELECT epoch, counter FROM attempts WHERE pos = ?1",
+            params![position],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(Error::from_sqlite)?;
+    let release: Option<AttemptId> = match (settlement.attempt, stored) {
+        (Some(a), Some((e, c))) => {
+            if (e, c) != (a.epoch as i64, a.counter as i64) {
+                return Err(Error::new(
+                    ErrorKind::Conflict,
+                    format!(
+                        "settle attempt {:?} does not match the intent at position {position}",
+                        a
+                    ),
+                ));
+            }
+            Some(a)
+        }
+        // No intent: nothing to release (legacy settle, or the attempt was
+        // already ended). Proceed unchanged.
+        (Some(_), None) => None,
+        (None, Some(_)) => {
+            return Err(Error::new(
+                ErrorKind::Conflict,
+                format!(
+                    "settle without an attempt on a row with an outstanding intent at position {position}"
+                ),
+            ));
+        }
+        (None, None) => None,
+    };
+
     // A partial count greater than the batch's own record count cannot be a
     // truthful per-record disposition; store it raw and flag it.
     let mut flags = settlement.flags;
@@ -2006,6 +2303,16 @@ fn settle_row(
         // Unreachable in the same transaction (we checked `outcome IS NULL`
         // above); treat defensively as already settled, never delete.
         return Ok(Settled::AlreadySettled);
+    }
+
+    // Release the matching intent in the same transaction as the settle, so a
+    // settle fault (F6) rolls both back together.
+    if let Some(a) = release {
+        tx.execute(
+            "DELETE FROM attempts WHERE epoch = ?1 AND counter = ?2",
+            params![a.epoch as i64, a.counter as i64],
+        )
+        .map_err(Error::from_sqlite)?;
     }
 
     if settlement.outcome == Outcome::Accepted && auth_hold == 0 {
@@ -2057,6 +2364,163 @@ fn mark_flags_row(
         return Ok(Settled::AlreadySettled);
     }
     Ok(Settled::Recorded)
+}
+
+/// Durably record a group of attempt intents (S6a). Runs inside the caller's
+/// IMMEDIATE transaction on the writer thread; all-or-nothing (any refusal
+/// rolls the whole transaction back).
+///
+/// * `AttemptBudget` when `|attempts| + intents.len() > max_outstanding`.
+/// * `Conflict` when an intent targets a row that is absent, settled, held or
+///   mis-identified (`batch_id`/`tenant`), when its position already has an
+///   intent, or when its `(epoch, counter)` duplicates another intent.
+fn begin_attempts_tx(
+    tx: &Transaction<'_>,
+    intents: &[AttemptIntent],
+    max_outstanding: usize,
+    now: i64,
+) -> Result<()> {
+    let count: i64 = tx
+        .query_row("SELECT COUNT(*) FROM attempts", [], |r| r.get(0))
+        .map_err(Error::from_sqlite)?;
+    if count as usize + intents.len() > max_outstanding {
+        return Err(Error::new(
+            ErrorKind::AttemptBudget,
+            format!(
+                "attempt budget: {count} outstanding + {} > {max_outstanding}",
+                intents.len()
+            ),
+        ));
+    }
+
+    for intent in intents {
+        // The row must exist, be open, and match the intent's identity exactly.
+        let row: Option<(Vec<u8>, i64, Option<i64>, i64)> = tx
+            .query_row(
+                "SELECT batch_id, tenant, outcome, auth_hold FROM batches WHERE pos = ?1",
+                params![intent.position],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .map_err(Error::from_sqlite)?;
+        let Some((batch_id, tenant, outcome, auth_hold)) = row else {
+            return Err(Error::new(
+                ErrorKind::Conflict,
+                format!("no row at position {}", intent.position),
+            ));
+        };
+        if batch_id != intent.batch_id.to_vec() {
+            return Err(Error::new(
+                ErrorKind::Conflict,
+                format!("batch_id mismatch at position {}", intent.position),
+            ));
+        }
+        if tenant != intent.tenant as i64 {
+            return Err(Error::new(
+                ErrorKind::Conflict,
+                format!("tenant mismatch at position {}", intent.position),
+            ));
+        }
+        if outcome.is_some() {
+            return Err(Error::new(
+                ErrorKind::Conflict,
+                format!("row at position {} is already settled", intent.position),
+            ));
+        }
+        if auth_hold != 0 {
+            return Err(Error::new(
+                ErrorKind::Conflict,
+                format!("row at position {} is held", intent.position),
+            ));
+        }
+        // Insert. The schema constraints are the enforcement for "one intent
+        // per batch" (`pos PRIMARY KEY`) and "globally unique attempt id"
+        // (`UNIQUE(epoch, counter)`); a violation is a clean `Conflict`, not an
+        // I/O fault. Relying on the constraint (not a read-then-insert race)
+        // is what makes dropping the `pos` key a detectable mutation (T1's
+        // negative control).
+        if let Err(e) = tx.execute(
+            "INSERT INTO attempts(pos, batch_id, tenant, epoch, counter, started_ns) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                intent.position,
+                intent.batch_id.to_vec(),
+                intent.tenant as i64,
+                intent.attempt.epoch as i64,
+                intent.attempt.counter as i64,
+                now,
+            ],
+        ) {
+            if let rusqlite::Error::SqliteFailure(f, _) = &e {
+                if f.code == ErrorCode::ConstraintViolation {
+                    return Err(Error::new(
+                        ErrorKind::Conflict,
+                        format!(
+                            "attempt conflict at position {} (duplicate position or attempt id)",
+                            intent.position
+                        ),
+                    ));
+                }
+            }
+            return Err(Error::from_sqlite(e));
+        }
+    }
+    Ok(())
+}
+
+/// Durably release intents on terminal-without-commit evidence (S6a). Deletes
+/// by exact `(epoch, counter)` identity — never by position — so a stale end can
+/// never remove a newer intent. Returns the number deleted.
+fn end_attempts_tx(tx: &Transaction<'_>, attempts: &[AttemptId]) -> Result<u64> {
+    let mut total = 0u64;
+    for a in attempts {
+        let n = tx
+            .execute(
+                "DELETE FROM attempts WHERE epoch = ?1 AND counter = ?2",
+                params![a.epoch as i64, a.counter as i64],
+            )
+            .map_err(Error::from_sqlite)?;
+        total += n as u64;
+    }
+    Ok(total)
+}
+
+/// Durably bind (or compare against) the sink registry ID (S6a). Runs inside
+/// the caller's IMMEDIATE transaction.
+fn bind_registry_tx(tx: &Transaction<'_>, id: [u8; 16]) -> Result<RegistryBinding> {
+    let existing: Option<String> = tx
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'registry_id'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(Error::from_sqlite)?;
+    let hex = hex_encode(&id);
+    match existing {
+        None => {
+            tx.execute(
+                "INSERT INTO meta(key, value) VALUES('registry_id', ?1)",
+                params![hex],
+            )
+            .map_err(Error::from_sqlite)?;
+            Ok(RegistryBinding::Bound)
+        }
+        Some(v) if v == hex => Ok(RegistryBinding::Matches),
+        // A different or corrupt stored ID: Mismatch, nothing changed.
+        Some(_) => Ok(RegistryBinding::Mismatch),
+    }
+}
+
+/// 16 bytes → 32 lowercase hex characters (registry ID wire form).
+fn hex_encode(bytes: &[u8; 16]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(32);
+    for &b in bytes {
+        s.push(HEX[(b >> 4) as usize] as char);
+        s.push(HEX[(b & 0xf) as usize] as char);
+    }
+    s
 }
 
 /// Per-request admission checks (guard, tenant quota, global quota). Errors are
@@ -2212,6 +2676,24 @@ fn reply_success(group: Vec<Command>, preps: Vec<Prep>) {
             (Command::Checkpoint { reply, .. }, Prep::Reject(e)) => {
                 let _ = reply.send(Err(e));
             }
+            (Command::BeginAttempts { reply, .. }, Prep::OkBeginAttempts) => {
+                let _ = reply.send(Ok(()));
+            }
+            (Command::BeginAttempts { reply, .. }, Prep::Reject(e)) => {
+                let _ = reply.send(Err(e));
+            }
+            (Command::EndAttempts { reply, .. }, Prep::OkEndAttempts(n)) => {
+                let _ = reply.send(Ok(n));
+            }
+            (Command::EndAttempts { reply, .. }, Prep::Reject(e)) => {
+                let _ = reply.send(Err(e));
+            }
+            (Command::BindRegistry { reply, .. }, Prep::OkBindRegistry(b)) => {
+                let _ = reply.send(Ok(b));
+            }
+            (Command::BindRegistry { reply, .. }, Prep::Reject(e)) => {
+                let _ = reply.send(Err(e));
+            }
             _ => {
                 // Mismatch: writer invariant broken; drop the reply so the
                 // waiter gets a channel error rather than a false success.
@@ -2242,6 +2724,15 @@ fn reply_all_err(group: Vec<Command>, e: Error) {
                 let _ = reply.send(Err(e.clone()));
             }
             Command::Checkpoint { reply, .. } => {
+                let _ = reply.send(Err(e.clone()));
+            }
+            Command::BeginAttempts { reply, .. } => {
+                let _ = reply.send(Err(e.clone()));
+            }
+            Command::EndAttempts { reply, .. } => {
+                let _ = reply.send(Err(e.clone()));
+            }
+            Command::BindRegistry { reply, .. } => {
                 let _ = reply.send(Err(e.clone()));
             }
         }
@@ -2495,7 +2986,7 @@ fn migrate_v2_v3(conn: &mut Connection, options: &OpenOptions) -> Result<()> {
     tx.execute(
         "INSERT INTO meta(key, value) VALUES('format_version', ?1) \
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        params![FORMAT_VERSION.to_string()],
+        params![FORMAT_VERSION_V3.to_string()],
     )
     .map_err(Error::from_sqlite)?;
 
@@ -2507,6 +2998,61 @@ fn migrate_v2_v3(conn: &mut Connection, options: &OpenOptions) -> Result<()> {
     // Kill window after COMMIT (migration crash test): the migration is
     // durable and complete here, but the open has not yet finished.
     let _ = failpoint::maybe_trigger(&options.failpoint, Failpoint::MigrateV3AfterCommit);
+
+    Ok(())
+}
+
+/// v3 → v4 migration in one IMMEDIATE transaction: run the strict v3 integrity
+/// check (common row checks plus the conservation invariant), create the empty
+/// `attempts` table, and bump `format_version` to 4. A v3 file that fails the
+/// check is refused (file untouched, still v3). A crash before COMMIT rolls the
+/// whole transaction back (intact v3, which the next open continues from);
+/// after COMMIT the database is complete v4 — never a mix.
+fn migrate_v3_v4(conn: &mut Connection, options: &OpenOptions) -> Result<()> {
+    // Refuse a downgrade attempt: a database labeled `format_version=3` that
+    // already carries the `attempts` table is a v4 database with its version
+    // reset, not a genuine v3 database. Migrating it would re-run the verify
+    // against a file whose format is not v3, so refuse.
+    let has_attempts: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='attempts'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(Error::from_sqlite)?;
+    if has_attempts > 0 {
+        return Err(Error::new(
+            ErrorKind::InvalidStartup,
+            "unsupported format_version 3 (attempts table already present; refusing downgrade)",
+        ));
+    }
+
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(Error::from_sqlite)?;
+
+    // Strict v3 check first: refuse a gap rather than laundering it, and never
+    // migrate a malformed file.
+    let per_tenant = verify_rows_common(&tx)?;
+    check_conservation_v3(&tx, &per_tenant)?;
+
+    tx.execute_batch(ATTEMPTS_SCHEMA_SQL)
+        .map_err(Error::from_sqlite)?;
+    tx.execute(
+        "INSERT INTO meta(key, value) VALUES('format_version', ?1) \
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![FORMAT_VERSION.to_string()],
+    )
+    .map_err(Error::from_sqlite)?;
+
+    // Kill window between the table creation and COMMIT (migration crash test).
+    let _ = failpoint::maybe_trigger(&options.failpoint, Failpoint::MigrateV4BeforeCommit);
+
+    tx.commit().map_err(Error::from_sqlite)?;
+
+    // Kill window after COMMIT (migration crash test): the migration is
+    // durable and complete here, but the open has not yet finished.
+    let _ = failpoint::maybe_trigger(&options.failpoint, Failpoint::MigrateV4AfterCommit);
 
     Ok(())
 }

@@ -220,6 +220,28 @@ fn build_v2(path: &Path, rows: &[(u64, bool, Option<i64>, i64, u8)]) {
     }
 }
 
+/// Build a genuine format-3 database from a v2 shape plus a backfilled `retired`
+/// counter (S1–S4a). The v2 builder leaves `tenant_usage` without `retired` and
+/// stamped 2; this adds the column, backfills `retired = seq - retained`, and
+/// stamps 3, exactly as the v2→v3 migration does.
+fn build_v3(path: &Path, rows: &[(u64, bool, Option<i64>, i64, u8)]) {
+    build_v2(path, rows);
+    let conn = rusqlite::Connection::open(path).expect("open v2 db for v3 stamp");
+    conn.execute_batch("ALTER TABLE tenant_usage ADD COLUMN retired INTEGER NOT NULL DEFAULT 0;")
+        .expect("add retired");
+    conn.execute(
+        "UPDATE tenant_usage SET retired = seq - (SELECT COUNT(*) FROM batches \
+         WHERE batches.tenant = tenant_usage.tenant)",
+        [],
+    )
+    .expect("backfill retired");
+    conn.execute(
+        "UPDATE meta SET value = '3' WHERE key = 'format_version'",
+        [],
+    )
+    .expect("stamp v3");
+}
+
 // ---------------------------------------------------------------------------
 // 7. Conservative classification of legacy rows.
 // ---------------------------------------------------------------------------
@@ -262,7 +284,7 @@ fn migration_v1_classifies_conservatively() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(version, "3", "migration must bump the format version");
+    assert_eq!(version, "4", "migration must bump the format version");
 
     // Positions, tenant_usage.seq and the AUTOINCREMENT high-water unchanged.
     let max_row: i64 = conn
@@ -386,7 +408,7 @@ fn v1_schema_with_missing_meta_migrates() {
         conn.execute_batch(V1_SCHEMA).unwrap();
         // No meta row: a crash between schema creation and the version insert.
     }
-    // Opening must migrate atomically, not stamp-then-fail, leaving a valid v2.
+    // Opening must migrate atomically, not stamp-then-fail, leaving a valid v4.
     let log = SqliteLog::open(&path, &OpenOptions::default())
         .expect("v1-with-missing-meta must migrate, not fail");
     let conn = log.read_connection().unwrap();
@@ -397,7 +419,7 @@ fn v1_schema_with_missing_meta_migrates() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(version, "3");
+    assert_eq!(version, "4");
     let has_outcome: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM pragma_table_info('batches') WHERE name='outcome'",
@@ -503,10 +525,10 @@ fn migration_crash_is_atomic() {
         drop(conn);
 
         match (version.as_str(), has_outcome > 0) {
-            ("1", false) | ("2", true) | ("3", true) => {
+            ("1", false) | ("2", true) | ("3", true) | ("4", true) => {
                 // Intact v1 (which then migrates), complete v2 (which then
-                // migrates) or complete v3: all open cleanly with every legacy
-                // row classified and the counter backfilled.
+                // migrates), complete v3 or complete v4: all open cleanly with
+                // every legacy row classified and the counter backfilled.
                 let log = SqliteLog::open(&db, &OpenOptions::default()).unwrap();
                 let c = log.read_connection().unwrap();
                 let v: String = c
@@ -516,7 +538,7 @@ fn migration_crash_is_atomic() {
                         |r| r.get(0),
                     )
                     .unwrap();
-                assert_eq!(v, "3");
+                assert_eq!(v, "4");
                 let bad: i64 = c
                     .query_row(
                         "SELECT COUNT(*) FROM batches \
@@ -634,9 +656,9 @@ fn migration_post_commit_crash_is_complete() {
         assert_eq!(has_outcome, 1, "seed {seed}: v2 columns must be present");
         assert_eq!(unclassified, 0, "seed {seed}: every legacy row classified");
 
-        // And the file reopens cleanly, migrating v2 → v3.
+        // And the file reopens cleanly, migrating v2 → v3 → v4.
         let log = SqliteLog::open(&db, &OpenOptions::default())
-            .expect("reopen complete v2 after post-commit kill (migrates to v3)");
+            .expect("reopen complete v2 after post-commit kill (migrates to v4)");
         let c = log.read_connection().unwrap();
         let v: String = c
             .query_row(
@@ -645,7 +667,7 @@ fn migration_post_commit_crash_is_complete() {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(v, "3");
+        assert_eq!(v, "4");
     }
     common::cleanup(&parent);
 }
@@ -677,7 +699,7 @@ fn migrate_v2_to_v3_backfills_exactly() {
     ];
     build_v2(&path, rows);
 
-    let log = SqliteLog::open(&path, &OpenOptions::default()).expect("migrate v2 → v3");
+    let log = SqliteLog::open(&path, &OpenOptions::default()).expect("migrate v2 → v4");
     let conn = log.read_connection().unwrap();
     let version: String = conn
         .query_row(
@@ -686,7 +708,7 @@ fn migrate_v2_to_v3_backfills_exactly() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(version, "3");
+    assert_eq!(version, "4");
 
     // Positions and the AUTOINCREMENT high-water are unchanged.
     let max_row: i64 = conn
@@ -736,7 +758,7 @@ fn migrate_v1_through_v3_backfills() {
     ];
     build_v1(&path, rows);
 
-    let log = SqliteLog::open(&path, &OpenOptions::default()).expect("migrate v1 → v3");
+    let log = SqliteLog::open(&path, &OpenOptions::default()).expect("migrate v1 → v4");
     let conn = log.read_connection().unwrap();
     let version: String = conn
         .query_row(
@@ -745,7 +767,7 @@ fn migrate_v1_through_v3_backfills() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(version, "3");
+    assert_eq!(version, "4");
     assert_eq!(log.tenant_stats(1).unwrap().retired, 0);
     assert_eq!(log.tenant_stats(1).unwrap().tenant_seq, 3);
     let a = log.append(common::batch(1, vec![0xF1; 16])).unwrap();
@@ -866,10 +888,10 @@ fn raw_v3_state(db: &Path) -> (String, bool) {
     (version, has_retired > 0)
 }
 
-/// Reopen and assert the file lands at v3 with exact backfill (tenant 1 has one
+/// Reopen and assert the file lands at v4 with exact backfill (tenant 1 has one
 /// delete; tenants 2 and 3 have none).
 #[cfg(feature = "failpoints")]
-fn assert_migrated_to_v3(db: &Path) {
+fn assert_migrated_to_v4(db: &Path) {
     let log = SqliteLog::open(db, &OpenOptions::default()).unwrap();
     let c = log.read_connection().unwrap();
     let v: String = c
@@ -879,7 +901,7 @@ fn assert_migrated_to_v3(db: &Path) {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(v, "3");
+    assert_eq!(v, "4");
     assert_eq!(log.tenant_stats(1).unwrap().retired, 1);
     assert_eq!(log.tenant_stats(2).unwrap().retired, 0);
     assert_eq!(log.tenant_stats(3).unwrap().retired, 0);
@@ -956,7 +978,7 @@ fn run_migrate_v3_failpoint(bin: &str, run_dir: &Path, seed: u64) -> Result<(), 
             "after-commit kill left version={version} has_retired={has_retired}, expected complete v3"
         ));
     }
-    assert_migrated_to_v3(&db);
+    assert_migrated_to_v4(&db);
     Ok(())
 }
 
@@ -1037,7 +1059,7 @@ fn run_migrate_v3_timed(bin: &str, run_dir: &Path, seed: u64) -> Result<(), Stri
             return Err(format!("mixed state (version={v}, has_retired={has})"));
         }
     }
-    assert_migrated_to_v3(&db);
+    assert_migrated_to_v4(&db);
     Ok(())
 }
 
@@ -1066,4 +1088,263 @@ fn migrate_v3_crash_is_atomic() {
     }
     common::cleanup(&parent);
     assert_eq!(failures, 0, "{failures}/40 migrate-v3 crash cases failed");
+}
+
+// ---------------------------------------------------------------------------
+// S6a: v3 → v4 migration (A5-A8 for format 4).
+// ---------------------------------------------------------------------------
+
+/// A v3 file with a lost middle row (a conservation gap) is refused by the
+/// strict v3 verify and left byte-identical, still v3 with no attempts table.
+#[test]
+fn migrate_v3_refuses_gap_not_launders() {
+    let dir = common::temp_dir("migrate-v3-gap");
+    let path = common::db_path(&dir, "m");
+    let rows: &[(u64, bool, Option<i64>, i64, u8)] = &[
+        (1, true, None, 0, 0xA1),
+        (1, true, None, 0, 0xA2),
+        (1, true, None, 0, 0xA3),
+        (1, true, None, 0, 0xA4),
+        (1, true, None, 0, 0xA5),
+    ];
+    build_v3(&path, rows);
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        // Delete a middle pending row and reclaim its bytes so only the
+        // conservation check (retained + retired == seq) can refuse the gap.
+        conn.execute_batch(
+            "DELETE FROM batches WHERE tenant = 1 AND tenant_seq = 3; \
+             UPDATE tenant_usage SET bytes = bytes - 16 WHERE tenant = 1;",
+        )
+        .unwrap();
+    }
+    let before = std::fs::read(&path).unwrap();
+    let err = SqliteLog::open(&path, &OpenOptions::default()).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Corrupt);
+    let after = std::fs::read(&path).unwrap();
+    assert_eq!(before, after, "migration must not mutate a corrupt v3 file");
+
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let version: String = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key='format_version'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(version, "3");
+    let has_attempts: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='attempts'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(has_attempts, 0);
+    common::cleanup(&dir);
+}
+
+/// Inspect the raw on-disk version and whether the v4 `attempts` table exists,
+/// without going through `SqliteLog::open` (which would migrate or refuse).
+#[cfg(feature = "failpoints")]
+fn raw_v4_state(db: &Path) -> (String, bool) {
+    let conn = rusqlite::Connection::open(db).unwrap();
+    let version: String = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key='format_version'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let has_attempts: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='attempts'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    drop(conn);
+    (version, has_attempts > 0)
+}
+
+#[cfg(feature = "failpoints")]
+fn run_migrate_v4_failpoint(bin: &str, run_dir: &Path, seed: u64) -> Result<(), String> {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let db = run_dir.join("db.sqlite");
+    let barrier = run_dir.join("barrier");
+    std::fs::create_dir_all(&barrier).unwrap();
+
+    // Even seed → before-commit window; odd → after-commit window.
+    let (failpoint, marker) = if seed.is_multiple_of(2) {
+        ("", "migrate_v4_before_commit.reached")
+    } else {
+        ("migrate_v4_after_commit", "migrate_v4_after_commit.reached")
+    };
+    let mut cmd = Command::new(bin);
+    cmd.arg("--mode")
+        .arg("migrate_v4")
+        .arg("--db")
+        .arg(&db)
+        .arg("--barrier")
+        .arg(&barrier)
+        .arg("--seed")
+        .arg(seed.to_string())
+        .arg("--at")
+        .arg("1");
+    if !failpoint.is_empty() {
+        cmd.arg("--failpoint").arg(failpoint);
+    }
+    let mut child = cmd
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+
+    let marker_path = barrier.join(marker);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut reached = false;
+    while Instant::now() < deadline {
+        if marker_path.exists() {
+            reached = true;
+            break;
+        }
+        if child.try_wait().map_err(|e| e.to_string())?.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    if !reached {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("child did not reach {marker}"));
+    }
+    child.kill().map_err(|e| e.to_string())?;
+    child.wait().map_err(|e| e.to_string())?;
+
+    // Inspect the raw state before reopening: each window asserts its own
+    // outcome, so a failpoint moved to the wrong side of COMMIT cannot pass.
+    let (version, has_attempts) = raw_v4_state(&db);
+    if seed.is_multiple_of(2) {
+        if version != "3" || has_attempts {
+            return Err(format!(
+                "before-commit kill left version={version} has_attempts={has_attempts}, expected intact v3"
+            ));
+        }
+    } else if version != "4" || !has_attempts {
+        return Err(format!(
+            "after-commit kill left version={version} has_attempts={has_attempts}, expected complete v4"
+        ));
+    }
+    assert_migrated_to_v4(&db);
+    Ok(())
+}
+
+#[cfg(feature = "failpoints")]
+fn run_migrate_v4_timed(bin: &str, run_dir: &Path, seed: u64) -> Result<(), String> {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let db = run_dir.join("db.sqlite");
+    let barrier = run_dir.join("barrier");
+    std::fs::create_dir_all(&barrier).unwrap();
+
+    // A large v3 file keeps open in its early read-only verify scan long enough
+    // for the short seeded delay (real SIGKILL, no failpoint). The kill lands
+    // before the table creation/COMMIT, so we observe intact v3, not a
+    // write-phase state.
+    let rows = 10_000u64;
+    let mut cmd = Command::new(bin);
+    cmd.arg("--mode")
+        .arg("migrate_v4")
+        .arg("--db")
+        .arg(&db)
+        .arg("--barrier")
+        .arg(&barrier)
+        .arg("--seed")
+        .arg(seed.to_string())
+        .arg("--at")
+        .arg("1")
+        .arg("--failpoint")
+        .arg("none")
+        .arg("--rows")
+        .arg(rows.to_string());
+    let mut child = cmd
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+
+    // Wait for the v3 build to finish (fsynced) so the kill lands during the
+    // migration, never during a partial build.
+    let built = std::path::PathBuf::from(format!("{}.built", db.display()));
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let mut reached = false;
+    while Instant::now() < deadline {
+        if built.exists() {
+            reached = true;
+            break;
+        }
+        if child.try_wait().map_err(|e| e.to_string())?.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    if !reached {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("child did not finish the v3 build".to_string());
+    }
+
+    // Seeded delay lands in the verify scan (measured tens of ms before the
+    // first write); it is not assumed to hit the write phase.
+    std::thread::sleep(Duration::from_millis(seed % 5));
+
+    // Early-exit guard: a child that already finished open is not a valid
+    // in-progress kill.
+    if child.try_wait().map_err(|e| e.to_string())?.is_some() {
+        let _ = child.wait();
+        return Err("child exited before the timed kill (early exit)".to_string());
+    }
+    child.kill().map_err(|e| e.to_string())?;
+    child.wait().map_err(|e| e.to_string())?;
+
+    // Never mixed: intact v3 or complete v4, nothing in between.
+    let (version, has_attempts) = raw_v4_state(&db);
+    match (version.as_str(), has_attempts) {
+        ("3", false) | ("4", true) => {}
+        (v, has) => {
+            return Err(format!("mixed state (version={v}, has_attempts={has})"));
+        }
+    }
+    assert_migrated_to_v4(&db);
+    Ok(())
+}
+
+#[cfg(feature = "failpoints")]
+#[test]
+fn migrate_v4_crash_is_atomic() {
+    let bin = env!("CARGO_BIN_EXE_crash-child");
+    let parent = common::temp_dir("migrate-v4-crash");
+    let mut failures = 0u64;
+
+    for seed in 0..20u64 {
+        let run_dir = parent.join(format!("fp-seed-{seed}"));
+        std::fs::create_dir_all(&run_dir).unwrap();
+        if let Err(e) = run_migrate_v4_failpoint(bin, &run_dir, seed) {
+            failures += 1;
+            eprintln!("FAIL failpoint seed={seed}: {e}");
+        }
+    }
+    for seed in 0..20u64 {
+        let run_dir = parent.join(format!("timed-seed-{seed}"));
+        std::fs::create_dir_all(&run_dir).unwrap();
+        if let Err(e) = run_migrate_v4_timed(bin, &run_dir, seed) {
+            failures += 1;
+            eprintln!("FAIL timed seed={seed}: {e}");
+        }
+    }
+    common::cleanup(&parent);
+    assert_eq!(failures, 0, "{failures}/40 migrate-v4 crash cases failed");
 }

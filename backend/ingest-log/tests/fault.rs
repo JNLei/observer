@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use observer_ingest_log::failpoint::{Failpoint, FailpointConfig};
 use observer_ingest_log::{
-    test_payload, Appended, ErrorKind, IngestLog, OpenOptions, Result, Settled, Settlement,
-    SqliteLog,
+    test_payload, Appended, AttemptId, AttemptIntent, ErrorKind, IngestLog, OpenOptions, Result,
+    Settled, Settlement, SqliteLog,
 };
 
 fn concurrent_appends(log: &Arc<SqliteLog>, n: usize, seed: u64) -> Vec<Result<Appended>> {
@@ -331,5 +331,78 @@ fn settle_commit_fault_rolls_back_counter() {
     );
     assert_eq!(log2.tenant_stats(1).unwrap().retired, 1);
     assert_eq!(log2.tenant_stats(1).unwrap().bytes, 0);
+    common::cleanup(&dir);
+}
+
+#[test]
+fn settle_with_attempt_commit_fault_rolls_back_intent() {
+    // A progress COMMIT fault on a settle-with-attempt must roll back both the
+    // delete and the intent, fault the partition, and recover atomically on
+    // reopen (T4 F6 rules).
+    let dir = common::temp_dir("settle-attempt-fault");
+    let path = common::db_path(&dir, "s");
+    // `begin_attempts` is a progress command, so it is occurrence 1 of the
+    // failpoint; the settle is occurrence 2. Fire on the settle so the intent
+    // is durably present before the fault.
+    let opts = OpenOptions {
+        failpoint: Some(FailpointConfig::at(Failpoint::ProgressCommitError, 2)),
+        ..OpenOptions::default()
+    };
+    let log = SqliteLog::open(&path, &opts).unwrap();
+    let a = log.append(common::batch(1, test_payload(1, 1))).unwrap();
+    log.begin_attempts(
+        &[AttemptIntent {
+            attempt: AttemptId {
+                epoch: 1,
+                counter: 1,
+            },
+            position: a.position,
+            batch_id: a.batch_id,
+            tenant: 1,
+        }],
+        12,
+    )
+    .unwrap();
+    assert_eq!(log.attempts().unwrap().len(), 1);
+
+    let err = log
+        .settle(
+            a.position,
+            &a.batch_id,
+            Settlement::accepted().with_attempt(AttemptId {
+                epoch: 1,
+                counter: 1,
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::CommitFailed);
+    assert!(log.stats().faulted, "progress commit fault must latch");
+
+    drop(log);
+    let log2 = SqliteLog::open(&path, &OpenOptions::default()).unwrap();
+    assert!(!log2.stats().faulted, "reopen clears the latch");
+    assert_eq!(log2.read(0, usize::MAX).unwrap().len(), 1, "row survives");
+    let got = log2.attempts().unwrap();
+    assert_eq!(got.len(), 1, "intent survives the rolled-back settle");
+    assert_eq!(
+        got[0].attempt,
+        AttemptId {
+            epoch: 1,
+            counter: 1
+        }
+    );
+    assert_eq!(
+        log2.tenant_stats(1).unwrap().retired,
+        0,
+        "counter rolled back"
+    );
+
+    // A settle without an attempt on a row with a surviving intent is now a
+    // Conflict (missing credential on an active row), proving the intent really
+    // stayed durable.
+    let err = log2
+        .settle(a.position, &a.batch_id, Settlement::accepted())
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Conflict);
     common::cleanup(&dir);
 }

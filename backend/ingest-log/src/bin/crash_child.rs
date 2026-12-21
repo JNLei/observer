@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 
 use observer_ingest_log::failpoint::{Failpoint, FailpointConfig};
 use observer_ingest_log::{
-    test_payload, Batch, IngestLog, OpenOptions, Settled, Settlement, SqliteLog,
+    test_payload, AttemptId, AttemptIntent, Batch, IngestLog, OpenOptions, Settled, Settlement,
+    SqliteLog,
 };
 
 const V1_SCHEMA: &str = r#"
@@ -105,7 +106,9 @@ fn main() {
     match args.mode.as_str() {
         "migrate" => run_migrate(&args),
         "migrate_v3" => run_migrate_v3(&args),
+        "migrate_v4" => run_migrate_v4(&args),
         "settle_sparse" => run_settle_sparse(&args),
+        "attempts" => run_attempts(&args),
         _ => run_append(&args),
     }
 }
@@ -461,6 +464,70 @@ fn run_migrate_v3(args: &Args) {
     let _ = std::fs::write(format!("{}.done", db.display()), b"done");
 }
 
+/// Build a genuine format-3 database with the S1–S4a shape (the v2 shape plus a
+/// backfilled `retired` counter per tenant). The strict v3 conservation check
+/// accepts this shape, and the v3→v4 migration adds the empty `attempts` table.
+fn build_v3(db: &Path, seed: u64, extra_rows: u64) {
+    // Reuse the v2 builder for the batches rows, then add the retired column
+    // and stamp format 3 in a separate pass.
+    build_v2(db, seed, extra_rows);
+    let conn = rusqlite::Connection::open(db).expect("open v2 db for v3 stamp");
+    conn.execute_batch("ALTER TABLE tenant_usage ADD COLUMN retired INTEGER NOT NULL DEFAULT 0;")
+        .expect("add retired");
+    conn.execute(
+        "UPDATE tenant_usage SET retired = seq - (SELECT COUNT(*) FROM batches \
+         WHERE batches.tenant = tenant_usage.tenant)",
+        [],
+    )
+    .expect("backfill retired");
+    conn.execute(
+        "UPDATE meta SET value = '3' WHERE key = 'format_version'",
+        [],
+    )
+    .expect("stamp v3");
+}
+
+/// Build a format-3 database, then reopen it so the v3→v4 migration runs and
+/// blocks at the `migrate_v4_before_commit` (default) or
+/// `migrate_v4_after_commit` pause failpoint.
+fn run_migrate_v4(args: &Args) {
+    let db = PathBuf::from(&args.db);
+    let barrier = PathBuf::from(&args.barrier);
+    let _ = std::fs::remove_file(&db);
+    let _ = std::fs::remove_file(format!("{}-wal", db.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", db.display()));
+    let _ = std::fs::remove_file(format!("{}.lock", db.display()));
+    let _ = std::fs::remove_file(format!("{}.built", db.display()));
+
+    build_v3(&db, args.seed, args.rows);
+
+    // `built` marks the v3 file complete and fsynced, so a timed SIGKILL after
+    // it lands during the migration, never during a partial build.
+    let _ = std::fs::write(format!("{}.built", db.display()), b"built");
+
+    // `--failpoint none` disables the pause (timed-SIGKILL trials). An empty
+    // name defaults to the before-commit window; any other name selects that
+    // window.
+    let opts = if args.failpoint == "none" {
+        OpenOptions::default()
+    } else {
+        let point = if args.failpoint.is_empty() {
+            Failpoint::MigrateV4BeforeCommit
+        } else {
+            Failpoint::from_name(&args.failpoint).expect("valid failpoint name")
+        };
+        OpenOptions {
+            failpoint: Some(FailpointConfig::at(point, args.at).with_barrier(barrier)),
+            ..OpenOptions::default()
+        }
+    };
+    let _log = SqliteLog::open(&db, &opts).expect("open db (v4 migration)");
+
+    // Reached only if no failpoint fired (or none was configured): the
+    // migration completed.
+    let _ = std::fs::write(format!("{}.done", db.display()), b"done");
+}
+
 /// Append across three tenants, pre-hold a subset, then settle accepted,
 /// rejected and held-accepted rows out of order until killed. Each settle is
 /// logged as an *attempt* before the call and a *receipt* after the ACK, so the
@@ -603,6 +670,137 @@ fn run_settle_sparse(args: &Args) {
     let _ = std::fs::write(format!("{}.done", ledger.display()), b"done");
 }
 
+/// Append across three tenants, begin one attempt intent per row, then run a
+/// deterministic mix of settle-with-attempt and end operations until killed.
+/// Each operation is logged as an *attempt* (`T`) before the call and a
+/// *receipt* (`R`) after the ACK, so the parent can reconcile the crash
+/// boundary exactly (the one in-flight operation may land either way).
+fn run_attempts(args: &Args) {
+    let db = PathBuf::from(&args.db);
+    let ledger = PathBuf::from(&args.ledger);
+    let sync_pos = args.sync_pos;
+    clean(&db, &ledger);
+
+    let opts = OpenOptions {
+        group_max_requests: 1,
+        group_linger: Duration::ZERO,
+        ..OpenOptions::default()
+    };
+    let log = SqliteLog::open(&db, &opts).expect("open db");
+
+    let mut ledger_file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&ledger)
+        .expect("open ledger");
+
+    fn write_ledger(file: &mut std::fs::File, record: &str) {
+        file.write_all(record.as_bytes()).expect("write ledger");
+        file.sync_all().expect("fsync ledger");
+    }
+
+    const N: u64 = 12;
+    // Append N rows across three tenants; each position is its own batch.
+    let mut appended = Vec::with_capacity(N as usize);
+    for i in 1..=N {
+        let tenant = (i - 1) % 3 + 1;
+        let batch = Batch {
+            tenant,
+            credential: 1,
+            policy_version: 1,
+            n: 1,
+            payload: test_payload(args.seed, i),
+        };
+        let a = log.append(batch).expect("append");
+        write_ledger(&mut ledger_file, &format!("A {}\n", a.position));
+        appended.push(a);
+    }
+
+    // One begin-attempts group covering every row. `epoch` is an extreme u64
+    // (full-range round-trip through the crash path); `counter` is the position.
+    let epoch = u64::MAX - args.seed;
+    let mut intents = Vec::with_capacity(N as usize);
+    for a in &appended {
+        intents.push(AttemptIntent {
+            attempt: AttemptId {
+                epoch,
+                counter: a.position as u64,
+            },
+            position: a.position,
+            batch_id: a.batch_id,
+            tenant: ((a.position - 1) % 3 + 1) as u64,
+        });
+    }
+    log.begin_attempts(&intents, N as usize)
+        .expect("begin attempts");
+    for a in &appended {
+        write_ledger(
+            &mut ledger_file,
+            &format!("B {} {} {}\n", a.position, epoch, a.position),
+        );
+    }
+
+    // Signal readiness; the parent drives the sync handshake below.
+    let _ = std::fs::write(format!("{}.started", ledger.display()), b"started");
+
+    // Deterministic op order (rotate by seed).
+    let mut order: Vec<i64> = (1..=N as i64).collect();
+    let rot = (args.seed % N) as usize;
+    order.rotate_left(rot);
+
+    let pre = PathBuf::from(format!("{}.pre", ledger.display()));
+    let post = PathBuf::from(format!("{}.post", ledger.display()));
+    let go = PathBuf::from(format!("{}.go", ledger.display()));
+    let go2 = PathBuf::from(format!("{}.go2", ledger.display()));
+
+    for pos in order {
+        // Even position → settle-with-attempt; odd position → end.
+        let op = if pos % 2 == 0 { 'S' } else { 'E' };
+        let a = appended.iter().find(|a| a.position == pos).unwrap();
+        let attempt = AttemptId {
+            epoch,
+            counter: pos as u64,
+        };
+        write_ledger(&mut ledger_file, &format!("T {} {}\n", op, pos));
+
+        if pos == sync_pos {
+            std::fs::write(&pre, b"pre").expect("write pre");
+            wait_for(&go);
+        }
+
+        let result = match op {
+            'S' => match log
+                .settle(
+                    pos,
+                    &a.batch_id,
+                    Settlement::accepted().with_attempt(attempt),
+                )
+                .expect("settle accepted with attempt")
+            {
+                Settled::Deleted => "deleted",
+                Settled::Recorded => "recorded",
+                other => panic!("unexpected settle result {other:?}"),
+            },
+            'E' => {
+                let n = log.end_attempts(&[attempt]).expect("end attempts");
+                assert_eq!(n, 1, "end must delete exactly one intent");
+                "ended"
+            }
+            _ => unreachable!(),
+        };
+
+        if pos == sync_pos {
+            std::fs::write(&post, b"post").expect("write post");
+            wait_for(&go2);
+        }
+
+        write_ledger(&mut ledger_file, &format!("R {} {} {}\n", op, pos, result));
+    }
+
+    // Full pass complete (parent kills before this in every trial).
+    let _ = std::fs::write(format!("{}.done", ledger.display()), b"done");
+}
+
 struct Args {
     db: String,
     ledger: String,
@@ -659,7 +857,7 @@ fn parse_args() -> Args {
             assert!(args.count > 0, "count must be > 0");
             assert!(args.at >= 1, "at must be >= 1");
         }
-        "migrate" | "migrate_v3" => {
+        "migrate" | "migrate_v3" | "migrate_v4" => {
             assert!(!args.barrier.is_empty(), "--barrier required");
         }
         "settle_sparse" => {
@@ -668,6 +866,10 @@ fn parse_args() -> Args {
                 args.sync_pos >= 1,
                 "--sync-pos >= 1 required for settle_sparse"
             );
+        }
+        "attempts" => {
+            assert!(!args.ledger.is_empty(), "--ledger required");
+            assert!(args.sync_pos >= 1, "--sync-pos >= 1 required for attempts");
         }
         other => panic!("unknown mode: {other}"),
     }
