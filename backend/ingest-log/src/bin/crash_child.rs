@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use observer_ingest_log::failpoint::{Failpoint, FailpointConfig};
 use observer_ingest_log::{
@@ -117,6 +117,25 @@ fn clean(db: &Path, ledger: &Path) {
     let _ = std::fs::remove_file(format!("{}.lock", db.display()));
     let _ = std::fs::remove_file(ledger);
     let _ = std::fs::remove_file(format!("{}.done", ledger.display()));
+    let _ = std::fs::remove_file(format!("{}.pre", ledger.display()));
+    let _ = std::fs::remove_file(format!("{}.post", ledger.display()));
+    let _ = std::fs::remove_file(format!("{}.go", ledger.display()));
+    let _ = std::fs::remove_file(format!("{}.go2", ledger.display()));
+}
+
+/// Busy-wait for a go file (a handshake the parent controls). Bounded so a bug
+/// surfaces as a panic rather than a hung child; the parent kills before the
+/// bound in every trial.
+fn wait_for(path: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !path.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "timeout waiting for {}",
+            path.display()
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
 }
 
 fn run_append(args: &Args) {
@@ -269,8 +288,52 @@ fn build_v1(db: &Path, seed: u64) {
 /// multi-tenant mix, and a legacy-unresolved row. The strict v2 check accepts
 /// this shape (pending rows are a suffix per tenant), and the v2→v3 backfill
 /// computes `retired = seq - retained` per tenant.
-fn build_v2(db: &Path, seed: u64) {
+/// Insert one v2 batch row with a valid digest and a unique `batch_id`
+/// derived from `idx`. Payload is [`test_payload`] (deterministic, 64–320
+/// bytes); `tenant_usage.bytes` is recomputed exactly afterwards.
+fn insert_v2_row(
+    conn: &rusqlite::Connection,
+    seed: u64,
+    idx: u64,
+    tenant: i64,
+    tenant_seq: i64,
+    auth_hold: i64,
+    outcome: Option<i64>,
+) {
     use sha2::Digest;
+
+    let payload = test_payload(seed, idx);
+    let sha = sha2::Sha256::digest(&payload);
+    let mut batch_id = [0u8; 16];
+    batch_id[0..8].copy_from_slice(&idx.to_be_bytes());
+    conn.execute(
+        "INSERT INTO batches(tenant, tenant_seq, batch_id, credential, policy_version, \
+         ingested_ns, n, sha256, payload, state, auth_hold, outcome) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, ?11)",
+        rusqlite::params![
+            tenant,
+            tenant_seq,
+            batch_id.to_vec(),
+            1i64,
+            1i64,
+            1_600_000_000_000_000_000i64,
+            1i64,
+            sha.to_vec(),
+            payload,
+            auth_hold,
+            outcome,
+        ],
+    )
+    .expect("insert v2 row");
+}
+
+/// Build a genuine format-2 database with the S1–S3 shape: a rejected
+/// quarantine, an accepted-deleted gap, a held row, a pending suffix, a
+/// multi-tenant mix, and a legacy-unresolved row, plus `extra_rows` extra
+/// pending rows (used to widen the timed-SIGKILL migration window). The strict
+/// v2 check accepts this shape, and the v2→v3 backfill computes
+/// `retired = seq - retained` per tenant.
+fn build_v2(db: &Path, seed: u64, extra_rows: u64) {
     use std::os::unix::fs::OpenOptionsExt;
 
     {
@@ -284,6 +347,9 @@ fn build_v2(db: &Path, seed: u64) {
     let conn = rusqlite::Connection::open(db).expect("open v2 db");
     conn.execute_batch("PRAGMA journal_mode=WAL;").expect("wal");
     conn.execute_batch(V2_SCHEMA).expect("v2 schema");
+    // One transaction so a large fixture (timed trials) builds quickly: every
+    // row and the tenant_usage rows commit together in a single fsync.
+    conn.execute_batch("BEGIN IMMEDIATE;").expect("begin");
     conn.execute(
         "INSERT INTO meta(key, value) VALUES('format_version', '2')",
         [],
@@ -296,7 +362,7 @@ fn build_v2(db: &Path, seed: u64) {
     // plain pending row. Tenant 1: seq1 rejected, seq2 deleted (absent), seq3
     // held, seq4/5 pending. Tenant 2: seq1..3 pending. Tenant 3: seq1
     // legacy-unresolved, seq2 pending.
-    let rows: &[(i64, bool, Option<i64>, i64)] = &[
+    let base: &[(i64, bool, Option<i64>, i64)] = &[
         (1, true, Some(3), 0),
         (1, false, None, 0),
         (1, true, None, 1),
@@ -310,36 +376,23 @@ fn build_v2(db: &Path, seed: u64) {
     ];
 
     let mut seq_by_tenant: HashMap<i64, i64> = HashMap::new();
-    for (i, (tenant, present, outcome, auth_hold)) in rows.iter().enumerate() {
-        let s = seq_by_tenant.entry(*tenant).or_insert(0);
+    let mut idx: u64 = 1;
+    for &(tenant, present, outcome, auth_hold) in base {
+        let s = seq_by_tenant.entry(tenant).or_insert(0);
         *s += 1;
         let tenant_seq = *s;
-        if !*present {
-            continue;
+        if present {
+            insert_v2_row(&conn, seed, idx, tenant, tenant_seq, auth_hold, outcome);
         }
-        let payload = test_payload(seed, (i + 1) as u64);
-        let sha = sha2::Sha256::digest(&payload);
-        let mut batch_id = [0u8; 16];
-        batch_id[0..8].copy_from_slice(&((i as u64) + 1).to_be_bytes());
-        conn.execute(
-            "INSERT INTO batches(tenant, tenant_seq, batch_id, credential, policy_version, \
-             ingested_ns, n, sha256, payload, state, auth_hold, outcome) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, ?11)",
-            rusqlite::params![
-                tenant,
-                tenant_seq,
-                batch_id.to_vec(),
-                1i64,
-                1i64,
-                1_600_000_000_000_000_000i64,
-                1i64,
-                sha.to_vec(),
-                payload,
-                auth_hold,
-                outcome,
-            ],
-        )
-        .expect("insert v2 row");
+        idx += 1;
+    }
+    for k in 0..extra_rows {
+        let tenant: i64 = 1 + (k % 3) as i64;
+        let s = seq_by_tenant.entry(tenant).or_insert(0);
+        *s += 1;
+        let tenant_seq = *s;
+        insert_v2_row(&conn, seed, idx, tenant, tenant_seq, 0, None);
+        idx += 1;
     }
 
     // tenant_usage.bytes must equal retained payload bytes only; recompute from
@@ -364,6 +417,7 @@ fn build_v2(db: &Path, seed: u64) {
         )
         .expect("v2 usage");
     }
+    conn.execute_batch("COMMIT;").expect("commit");
 }
 
 /// Build a format-2 database, then reopen it so the v2→v3 migration runs and
@@ -376,21 +430,34 @@ fn run_migrate_v3(args: &Args) {
     let _ = std::fs::remove_file(format!("{}-wal", db.display()));
     let _ = std::fs::remove_file(format!("{}-shm", db.display()));
     let _ = std::fs::remove_file(format!("{}.lock", db.display()));
+    let _ = std::fs::remove_file(format!("{}.built", db.display()));
 
-    build_v2(&db, args.seed);
+    build_v2(&db, args.seed, args.rows);
 
-    let point = if args.failpoint.is_empty() {
-        Failpoint::MigrateV3BeforeCommit
+    // `built` marks the v2 file complete and fsynced, so a timed SIGKILL after
+    // it lands during the migration, never during a partial build.
+    let _ = std::fs::write(format!("{}.built", db.display()), b"built");
+
+    // `--failpoint none` disables the pause (timed-SIGKILL trials). An empty
+    // name defaults to the before-commit window; any other name selects that
+    // window.
+    let opts = if args.failpoint == "none" {
+        OpenOptions::default()
     } else {
-        Failpoint::from_name(&args.failpoint).expect("valid failpoint name")
-    };
-    let opts = OpenOptions {
-        failpoint: Some(FailpointConfig::at(point, args.at).with_barrier(barrier)),
-        ..OpenOptions::default()
+        let point = if args.failpoint.is_empty() {
+            Failpoint::MigrateV3BeforeCommit
+        } else {
+            Failpoint::from_name(&args.failpoint).expect("valid failpoint name")
+        };
+        OpenOptions {
+            failpoint: Some(FailpointConfig::at(point, args.at).with_barrier(barrier)),
+            ..OpenOptions::default()
+        }
     };
     let _log = SqliteLog::open(&db, &opts).expect("open db (v3 migration)");
 
-    // Reached only if the failpoint never fired: the migration completed.
+    // Reached only if no failpoint fired (or none was configured): the
+    // migration completed.
     let _ = std::fs::write(format!("{}.done", db.display()), b"done");
 }
 
@@ -404,6 +471,7 @@ fn run_settle_sparse(args: &Args) {
 
     let db = PathBuf::from(&args.db);
     let ledger = PathBuf::from(&args.ledger);
+    let sync_pos = args.sync_pos;
     clean(&db, &ledger);
 
     let opts = OpenOptions {
@@ -419,6 +487,13 @@ fn run_settle_sparse(args: &Args) {
         .open(&ledger)
         .expect("open ledger");
 
+    // One preformatted record per `write_all` + fsync, so a SIGKILL can only
+    // tear the trailing record, never an interior line.
+    fn write_ledger(file: &mut std::fs::File, record: &str) {
+        file.write_all(record.as_bytes()).expect("write ledger");
+        file.sync_all().expect("fsync ledger");
+    }
+
     const N: u64 = 30;
     let mut appended = Vec::with_capacity(N as usize);
     for i in 1..=N {
@@ -432,8 +507,10 @@ fn run_settle_sparse(args: &Args) {
             payload: test_payload(args.seed, i),
         };
         let a = log.append(batch).expect("append");
-        writeln!(ledger_file, "A {} {} {}", a.position, tenant, a.tenant_seq).expect("ledger A");
-        ledger_file.sync_all().expect("fsync A");
+        write_ledger(
+            &mut ledger_file,
+            &format!("A {} {} {}\n", a.position, tenant, a.tenant_seq),
+        );
         appended.push(a);
     }
 
@@ -444,14 +521,18 @@ fn run_settle_sparse(args: &Args) {
             let tenant = ((a.position - 1) % 3 + 1) as u64;
             let n = log.hold_authority(tenant, a.position as u64).expect("hold");
             assert_eq!(n, 1, "unique credential must hold exactly one row");
-            writeln!(ledger_file, "H {} {}", tenant, a.position).expect("ledger H");
-            ledger_file.sync_all().expect("fsync H");
+            write_ledger(&mut ledger_file, &format!("H {} {}\n", tenant, a.position));
             held.insert(a.position);
         }
     }
 
-    // Signal readiness; the parent kills during the settle loop below.
+    // Signal readiness; the parent drives the sync handshake below.
     let _ = std::fs::write(format!("{}.started", ledger.display()), b"started");
+
+    let pre = PathBuf::from(format!("{}.pre", ledger.display()));
+    let post = PathBuf::from(format!("{}.post", ledger.display()));
+    let go = PathBuf::from(format!("{}.go", ledger.display()));
+    let go2 = PathBuf::from(format!("{}.go2", ledger.display()));
 
     // Deterministic pseudo-random settle order (rotate by seed).
     let mut order: Vec<i64> = (1..=N as i64).collect();
@@ -467,11 +548,19 @@ fn run_settle_sparse(args: &Args) {
             'a'
         };
         let a = appended.iter().find(|a| a.position == pos).unwrap();
-        // Attempt log before the settle; the pause keeps the attempted-not-yet-
-        // receipted window observable so the parent's seeded kill lands mid-pass.
-        writeln!(ledger_file, "T {} {}", pos, intent).expect("ledger T");
-        ledger_file.sync_all().expect("fsync T");
-        std::thread::sleep(Duration::from_millis(5));
+        // Attempt record before the settle (one write_all).
+        write_ledger(&mut ledger_file, &format!("T {} {}\n", pos, intent));
+
+        // At the sync position, expose two deterministic kill windows: `.pre`
+        // before the settle (uncommitted) and `.post` after its COMMIT but
+        // before the receipt (committed). Each is gated on a go file the parent
+        // creates, so the one attempted-not-yet-receipted row is deterministically
+        // in one state or the other — no timing luck.
+        if pos == sync_pos {
+            std::fs::write(&pre, b"pre").expect("write pre");
+            wait_for(&go);
+        }
+
         let result = match intent {
             'a' => match log
                 .settle(pos, &a.batch_id, Settlement::accepted())
@@ -497,12 +586,20 @@ fn run_settle_sparse(args: &Args) {
             },
             _ => unreachable!(),
         };
-        // Receipt log after the ACK.
-        writeln!(ledger_file, "R {} {} {}", pos, intent, result).expect("ledger R");
-        ledger_file.sync_all().expect("fsync R");
+
+        if pos == sync_pos {
+            std::fs::write(&post, b"post").expect("write post");
+            wait_for(&go2);
+        }
+
+        // Receipt record after the ACK (one write_all).
+        write_ledger(
+            &mut ledger_file,
+            &format!("R {} {} {}\n", pos, intent, result),
+        );
     }
 
-    // Full pass complete (parent may still SIGKILL before this).
+    // Full pass complete (parent kills before this in every trial).
     let _ = std::fs::write(format!("{}.done", ledger.display()), b"done");
 }
 
@@ -515,6 +612,12 @@ struct Args {
     count: u64,
     seed: u64,
     mode: String,
+    /// Position the settle_sparse child handshakes at (the one in-flight
+    /// attempt); `-1` means "no handshake" (other modes).
+    sync_pos: i64,
+    /// Extra pending rows appended to the v2 fixture (widens the timed-SIGKILL
+    /// migration window).
+    rows: u64,
 }
 
 fn parse_args() -> Args {
@@ -527,6 +630,8 @@ fn parse_args() -> Args {
         count: 1,
         seed: 0,
         mode: "append".to_string(),
+        sync_pos: -1,
+        rows: 0,
     };
     let mut it = std::env::args().skip(1);
     while let Some(key) = it.next() {
@@ -540,6 +645,8 @@ fn parse_args() -> Args {
             "--count" => args.count = value.parse().expect("count"),
             "--seed" => args.seed = value.parse().expect("seed"),
             "--mode" => args.mode = value,
+            "--sync-pos" => args.sync_pos = value.parse().expect("sync-pos"),
+            "--rows" => args.rows = value.parse().expect("rows"),
             other => panic!("unknown arg: {other}"),
         }
     }
@@ -557,6 +664,10 @@ fn parse_args() -> Args {
         }
         "settle_sparse" => {
             assert!(!args.ledger.is_empty(), "--ledger required");
+            assert!(
+                args.sync_pos >= 1,
+                "--sync-pos >= 1 required for settle_sparse"
+            );
         }
         other => panic!("unknown mode: {other}"),
     }

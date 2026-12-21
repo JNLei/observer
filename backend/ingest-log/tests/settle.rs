@@ -717,4 +717,15 @@ fn counter_tamper_refused() {
                 .unwrap();
         },
     );
+    // N1 regression: a huge `retired` must be refused as Corrupt, never panic
+    // (checked arithmetic in the conservation check).
+    reopen_expect_corrupt_after(
+        "a4-retired-max",
+        "UPDATE tenant_usage SET retired = 9223372036854775807;",
+        |log| {
+            for i in 0..5u8 {
+                append(log, 1, 1, i + 1, 1);
+            }
+        },
+    );
 }

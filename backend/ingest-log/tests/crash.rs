@@ -21,7 +21,7 @@ mod common;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
@@ -328,10 +328,21 @@ fn sparse_settle_crash_random() {
     let bin = env!("CARGO_BIN_EXE_crash-child");
     let parent = common::temp_dir("sparse-settle-crash");
     let mut failures = 0u64;
+    let mut uncommitted_seen = false;
+    let mut committed_seen = false;
     for seed in 0..20u64 {
-        if let Err(e) = run_sparse_settle(bin, &parent, seed) {
-            failures += 1;
-            eprintln!("FAIL seed={seed}: {e}");
+        match run_sparse_settle(bin, &parent, seed) {
+            Ok(committed) => {
+                if committed {
+                    committed_seen = true;
+                } else {
+                    uncommitted_seen = true;
+                }
+            }
+            Err(e) => {
+                failures += 1;
+                eprintln!("FAIL seed={seed}: {e}");
+            }
         }
     }
     common::cleanup(&parent);
@@ -339,14 +350,52 @@ fn sparse_settle_crash_random() {
         failures, 0,
         "{failures}/20 sparse-settle crash cases failed"
     );
-    eprintln!("sparse-settle crash suite: 20 seeded SIGKILLs passed");
+    // B1: both in-flight states must actually be exercised — the ambiguous
+    // commit window (committed but not receipted) must not be dead code.
+    assert!(
+        uncommitted_seen,
+        "no uncommitted in-flight attempt (pre-settle kill) was observed"
+    );
+    assert!(
+        committed_seen,
+        "no committed in-flight attempt (post-COMMIT kill) was observed"
+    );
+    eprintln!("sparse-settle crash suite: 20 seeded SIGKILLs passed (both windows)");
 }
 
-fn run_sparse_settle(bin: &str, parent: &Path, seed: u64) -> Result<(), String> {
+/// Wait for a marker file to appear, failing if the child exits first (early
+/// exit, e.g. a child that bails with no settles must fail, not pass).
+fn wait_marker_or_exit(child: &mut Child, marker: &Path) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        if marker.exists() {
+            return Ok(());
+        }
+        if child.try_wait().map_err(|e| e.to_string())?.is_some() {
+            return Err(format!("child exited before {}", marker.display()));
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    Err(format!("timed out waiting for {}", marker.display()))
+}
+
+/// Returns `Ok(true)` when the in-flight attempt was killed after COMMIT
+/// (committed), `Ok(false)` when killed before settle (uncommitted).
+fn run_sparse_settle(bin: &str, parent: &Path, seed: u64) -> Result<bool, String> {
+    const N: i64 = 30;
     let run_dir: PathBuf = parent.join(format!("seed-{seed}"));
     std::fs::create_dir_all(&run_dir).map_err(|e| e.to_string())?;
     let db = run_dir.join("db.sqlite");
     let ledger = run_dir.join("ledger");
+
+    // The sync position must not be first in the settle order, so at least one
+    // acknowledged (receipted) outcome precedes the kill: nonempty ground truth.
+    let rot = (seed % N as u64) as usize;
+    let mut order: Vec<i64> = (1..=N).collect();
+    order.rotate_left(rot);
+    let sync_pos = order[1 + (seed % 20) as usize]; // order index 1..=20, never 0
+
+    let committed = seed % 2 == 1; // even → pre-settle kill; odd → post-COMMIT kill
 
     let mut child = Command::new(bin)
         .arg("--mode")
@@ -357,71 +406,75 @@ fn run_sparse_settle(bin: &str, parent: &Path, seed: u64) -> Result<(), String> 
         .arg(&ledger)
         .arg("--seed")
         .arg(seed.to_string())
+        .arg("--sync-pos")
+        .arg(sync_pos.to_string())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("spawn child: {e}"))?;
 
-    // Wait for the "started" marker: every append and pre-hold is durable.
+    // All appends and pre-holds must be durable before the kill.
     let started = PathBuf::from(format!("{}.started", ledger.display()));
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let mut ready = false;
-    while Instant::now() < deadline {
-        if started.exists() {
-            ready = true;
-            break;
-        }
-        if child.try_wait().map_err(|e| e.to_string())?.is_some() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    if !ready {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err("child did not reach the started marker".into());
+    wait_marker_or_exit(&mut child, &started).map_err(|e| format!("child did not start: {e}"))?;
+
+    let pre = PathBuf::from(format!("{}.pre", ledger.display()));
+    let post = PathBuf::from(format!("{}.post", ledger.display()));
+    let go = PathBuf::from(format!("{}.go", ledger.display()));
+    let go2 = PathBuf::from(format!("{}.go2", ledger.display()));
+
+    if committed {
+        // Drive the child into the post-COMMIT, pre-receipt window.
+        wait_marker_or_exit(&mut child, &pre)
+            .map_err(|e| format!("child did not reach the pre window: {e}"))?;
+        std::fs::write(&go, b"go").map_err(|e| e.to_string())?;
+        wait_marker_or_exit(&mut child, &post)
+            .map_err(|e| format!("child did not reach the post window: {e}"))?;
+    } else {
+        // Kill in the pre-settle window (uncommitted).
+        wait_marker_or_exit(&mut child, &pre)
+            .map_err(|e| format!("child did not reach the pre window: {e}"))?;
     }
 
-    // Kill at a seeded point in the settle pass (target attempt count).
-    let target = 1 + seed % 25;
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while Instant::now() < deadline {
-        if count_attempts(&ledger)? >= target {
-            break;
-        }
-        if child.try_wait().map_err(|e| e.to_string())?.is_some() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(3));
+    // The child must be alive and mid-handshake here; an already-exited child
+    // is an early exit (B1), not a valid kill.
+    if child.try_wait().map_err(|e| e.to_string())?.is_some() {
+        return Err("child exited before the kill (early exit)".into());
     }
-    let _ = child.kill();
-    let _ = child.wait();
+    child.kill().expect("SIGKILL");
+    child.wait().expect("wait");
+    let _ = std::fs::remove_file(&go2);
 
-    reconcile_sparse(&db, &ledger)
+    reconcile_sparse(&db, &ledger, sync_pos, committed)?;
+    Ok(committed)
 }
 
-fn count_attempts(ledger: &Path) -> Result<u64, String> {
-    if !ledger.exists() {
-        return Ok(0);
-    }
-    let text = std::fs::read_to_string(ledger).map_err(|e| e.to_string())?;
-    Ok(text.lines().filter(|l| l.starts_with("T ")).count() as u64)
+/// Parsed ledger. `attempts` is every `T` record, `receipts` every `R` record.
+struct SparseLedger {
+    holds: HashSet<i64>,
+    attempts: HashMap<i64, char>,
+    receipts: HashMap<i64, String>,
+    append_positions: Vec<i64>,
 }
 
-fn reconcile_sparse(db: &Path, ledger: &Path) -> Result<(), String> {
-    const N: i64 = 30;
-    // A successful open already runs the conservation check; any loss or
-    // counter drift would refuse the file here.
-    let log = SqliteLog::open(db, &OpenOptions::default()).map_err(|e| format!("reopen: {e}"))?;
-    let batches = log.read(0, usize::MAX).map_err(|e| format!("read: {e}"))?;
-    let by_pos: HashMap<i64, StoredBatch> = batches.into_iter().map(|b| (b.position, b)).collect();
+/// Parse the ledger byte-exactly. Every record is one `write_all`, so a SIGKILL
+/// can only tear the trailing record: if the file does not end in `\n`, that
+/// final segment is an incomplete fragment and is ignored; every newline-
+/// terminated line must parse in full, so missing interior evidence (a torn or
+/// malformed interior line) is rejected rather than skipped.
+fn parse_sparse_ledger(ledger: &Path) -> Result<SparseLedger, String> {
+    let bytes = std::fs::read(ledger).map_err(|e| format!("read ledger: {e}"))?;
+    let text = String::from_utf8_lossy(&bytes);
+    let mut complete: Vec<&str> = text.split('\n').collect();
+    complete.pop(); // final segment: "" if the file ends with '\n', else torn
 
-    let text = std::fs::read_to_string(ledger).map_err(|e| format!("read ledger: {e}"))?;
-    let mut holds: HashSet<i64> = HashSet::new();
-    let mut attempts: HashMap<i64, char> = HashMap::new();
-    let mut receipts: HashMap<i64, String> = HashMap::new();
+    let mut holds = HashSet::new();
+    let mut attempts = HashMap::new();
+    let mut receipts = HashMap::new();
     let mut append_positions = Vec::new();
-    for line in text.lines() {
+    for line in complete {
+        if line.is_empty() {
+            continue;
+        }
         let mut parts = line.split_whitespace();
         match parts.next() {
             Some("A") => {
@@ -464,22 +517,55 @@ fn reconcile_sparse(db: &Path, ledger: &Path) -> Result<(), String> {
                 let result = parts.next().unwrap_or("").to_string();
                 receipts.insert(p, result);
             }
-            _ => {}
+            other => return Err(format!("unrecognized ledger record {:?}", other)),
         }
     }
+    Ok(SparseLedger {
+        holds,
+        attempts,
+        receipts,
+        append_positions,
+    })
+}
 
-    if append_positions.len() as i64 != N {
+/// Reconcile a sparse-settle crash: conservation already held on open; here we
+/// verify that every acknowledged outcome is exact, every unattempted row is
+/// present and unsettled with its setup hold state, and the one in-flight
+/// attempt (attempt without receipt) is exactly `sync_pos`, observed in the
+/// expected `committed`/uncommitted state.
+fn reconcile_sparse(
+    db: &Path,
+    ledger: &Path,
+    sync_pos: i64,
+    committed: bool,
+) -> Result<(), String> {
+    const N: i64 = 30;
+    let led = parse_sparse_ledger(ledger)?;
+
+    if led.append_positions.len() as i64 != N {
         return Err(format!(
             "append ledger has {} records, expected {N}",
-            append_positions.len()
+            led.append_positions.len()
         ));
     }
+    // Nonempty acknowledged ground truth (B1): the kill must not land before
+    // any receipt, or the test would pass vacuously.
+    if led.receipts.is_empty() {
+        return Err("no acknowledged outcomes (empty ground truth)".into());
+    }
 
+    // A successful open already runs the conservation check; any loss or
+    // counter drift would refuse the file here.
+    let log = SqliteLog::open(db, &OpenOptions::default()).map_err(|e| format!("reopen: {e}"))?;
+    let batches = log.read(0, usize::MAX).map_err(|e| format!("read: {e}"))?;
+    let by_pos: HashMap<i64, StoredBatch> = batches.into_iter().map(|b| (b.position, b)).collect();
+
+    let mut in_flight: Vec<i64> = Vec::new();
     for pos in 1..=N {
-        let held = holds.contains(&pos);
+        let held = led.holds.contains(&pos);
         let batch = by_pos.get(&pos);
-        let intent = attempts.get(&pos).copied();
-        let receipt = receipts.get(&pos).map(|s| s.as_str());
+        let intent = led.attempts.get(&pos).copied();
+        let receipt = led.receipts.get(&pos).map(|s| s.as_str());
 
         if let Some(result) = receipt {
             // Acknowledged: the outcome must be exact.
@@ -509,28 +595,43 @@ fn reconcile_sparse(db: &Path, ledger: &Path) -> Result<(), String> {
                 other => return Err(format!("bad intent {other} at pos {pos}")),
             }
         } else if let Some(i) = intent {
-            // In-flight attempt: either consistent outcome is allowed.
+            // In-flight attempt: exactly `sync_pos`, in the expected state.
+            in_flight.push(pos);
+            if pos != sync_pos {
+                return Err(format!(
+                    "unexpected in-flight attempt at pos {pos} (sync is {sync_pos})"
+                ));
+            }
             match i {
                 'a' => {
-                    if let Some(b) = batch {
+                    if committed {
+                        if batch.is_some() {
+                            return Err(format!("committed accepted pos {pos} still retained"));
+                        }
+                    } else if let Some(b) = batch {
                         if b.outcome.is_some() || b.auth_hold {
-                            return Err(format!("in-flight accepted pos {pos} inconsistent"));
+                            return Err(format!("uncommitted accepted pos {pos} inconsistent"));
                         }
                     }
                 }
                 'r' => {
                     let b = batch.ok_or_else(|| format!("in-flight rejected pos {pos} missing"))?;
-                    if !(b.outcome.is_none() || b.outcome == Some(Outcome::Rejected)) || b.auth_hold
-                    {
-                        return Err(format!("in-flight rejected pos {pos} inconsistent"));
+                    if committed {
+                        if b.outcome != Some(Outcome::Rejected) || b.auth_hold {
+                            return Err(format!("committed rejected pos {pos} inconsistent"));
+                        }
+                    } else if b.outcome.is_some() || b.auth_hold {
+                        return Err(format!("uncommitted rejected pos {pos} inconsistent"));
                     }
                 }
                 'h' => {
                     let b = batch.ok_or_else(|| format!("in-flight held pos {pos} missing"))?;
-                    if !b.auth_hold
-                        || !(b.outcome.is_none() || b.outcome == Some(Outcome::Accepted))
-                    {
-                        return Err(format!("in-flight held pos {pos} inconsistent"));
+                    if committed {
+                        if b.outcome != Some(Outcome::Accepted) || !b.auth_hold {
+                            return Err(format!("committed held pos {pos} inconsistent"));
+                        }
+                    } else if b.outcome.is_some() || !b.auth_hold {
+                        return Err(format!("uncommitted held pos {pos} inconsistent"));
                     }
                 }
                 other => return Err(format!("bad intent {other} at pos {pos}")),
@@ -545,6 +646,13 @@ fn reconcile_sparse(db: &Path, ledger: &Path) -> Result<(), String> {
                 return Err(format!("unattempted pos {pos} hold mismatch"));
             }
         }
+    }
+
+    if in_flight.len() != 1 {
+        return Err(format!(
+            "expected exactly one in-flight attempt, got {}",
+            in_flight.len()
+        ));
     }
     Ok(())
 }

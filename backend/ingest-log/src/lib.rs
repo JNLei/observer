@@ -39,6 +39,21 @@
 //! a unit for durability — copy both, never the database alone, and never
 //! checkpoint a backup that omits the WAL.
 //!
+//! Two migration limitations are worth knowing before relying on the counter:
+//!
+//! * **Conservation counts, it does not identify.** The v3 invariant proves no
+//!   assigned sequence was *lost* (count), but it cannot prove a retained row
+//!   still sits at its original sequence: relabeling a row's `tenant_seq` into
+//!   a deleted slot within range still satisfies `retained + retired == seq`,
+//!   because the stored digest covers the payload, not the position. Detection
+//!   of that relabeling would need per-sequence identity evidence, which v3
+//!   does not carry.
+//! * **v1 → v2 and v2 → v3 are separate transactions.** If a v1 file migrates
+//!   to v2 and the v2 → v3 step then refuses a gap, the file is left at v2 —
+//!   the v1 → v2 transaction has already committed and is not rolled back.
+//!   The file remains openable by this release (which retries v2 → v3), but a
+//!   pre-S4a build would see it at v2 rather than v1.
+//!
 //! # Failure semantics
 //!
 //! An ACK ([`IngestLog::append`] returning `Ok`) is returned only after the

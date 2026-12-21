@@ -1249,7 +1249,10 @@ fn check_conservation_v3(conn: &Connection, per_tenant: &HashMap<i64, TenantAgg>
             ));
         }
         let retained = agg.seqs.len() as i64;
-        if retained + retired != seq {
+        // `retired` is attacker-controlled on-disk data; use checked arithmetic
+        // so a huge value is refused as Corrupt instead of panicking (N1).
+        let (sum, overflowed) = retained.overflowing_add(retired);
+        if overflowed || sum != seq {
             return Err(Error::new(
                 ErrorKind::Corrupt,
                 format!(
@@ -2155,10 +2158,13 @@ fn migrate_v1_v2(conn: &mut Connection, options: &OpenOptions) -> Result<()> {
 /// check (including the in-order pending-suffix invariant), then add the
 /// `retired` column and backfill it as `seq - retained_count` per tenant, then
 /// bump `format_version` to 3. A v2 file that fails the strict check is
-/// refused (file untouched, still v2): the backfill must never launder a gap
-/// into the counter. A crash before COMMIT rolls the whole transaction back
-/// (intact v2, which the next open continues from); after COMMIT the database
-/// is complete v3 — never a mix.
+/// refused (file untouched, still v2): the backfill never launders a gap that
+/// v2 can detect; losses v2 never recorded (a held row below the first pending
+/// row, a quarantined row, a wholly lost tenant, a lost first pending row) are
+/// counted as retired — see the crate docs on v2 evidence limits. A crash
+/// before COMMIT rolls the whole transaction back (intact v2, which the next
+/// open continues from); after COMMIT the database is complete v3 — never a
+/// mix.
 fn migrate_v2_v3(conn: &mut Connection, options: &OpenOptions) -> Result<()> {
     // Refuse a downgrade attempt: a database labeled `format_version=2` that
     // already carries the v3 `retired` column is a v3 database with its version
