@@ -12,7 +12,9 @@
 //!
 //! * The client ACK is the intake's durable `append`; it never waits on the
 //!   sink (this loop is fire-and-forget from the intake's point of view).
-//! * One consumer drains one signal, one batch in flight at a time (bounded).
+//! * One consumer drains one signal with a bounded total of in-flight sends
+//!   (`max_in_flight`) and at most one in flight per tenant; tenants are
+//!   dispatched round-robin (S4c).
 //! * Progress is retirement: a batch is deleted only after the sink confirms a
 //!   terminal outcome. Held batches are never retired and never sent; they are
 //!   retained and skipped, so advancing progress past them loses nothing.
@@ -27,8 +29,8 @@
 //! * Ambiguous and retryable outcomes are never retired and never blindly
 //!   retried without backoff; a replayed ambiguous delivery may duplicate. A
 //!   retryable failure only counts toward the retry-exhausted budget when
-//!   another batch to the same sink completed a full success (200, zero
-//!   rejected) since the batch's previous failure (C13), and a 429
+//!   another batch of the same tenant completed a full success (200, zero
+//!   rejected) since the batch's previous failure (C13′), and a 429
 //!   (throttling) never counts at all — so an outage or throttling never
 //!   quarantines.
 
@@ -107,8 +109,8 @@ pub struct ConsumerConfig {
     /// stops dispatching new batches but never drops a known outcome.
     pub pending_settle_max: usize,
     /// Retryable-failure budget before a batch is quarantined as
-    /// `retry_exhausted` (C13). A failure only counts against this budget when
-    /// another batch to the same sink completed a full success (200, zero
+    /// `retry_exhausted` (C13′). A failure only counts against this budget when
+    /// another batch of the same tenant completed a full success (200, zero
     /// rejected) since the batch's previous failure, and a 429 (throttling)
     /// never counts at all — so a store outage or throttling never exhausts
     /// anything.
@@ -279,9 +281,20 @@ pub async fn run(
         while let Some(res) = sched.in_flight.try_join_next() {
             let res = match res {
                 Ok(r) => r,
-                Err(_) => {
+                Err(e) => {
+                    // A dispatch task panicked: fail closed. Park instead of
+                    // silently wedging the tenant's in-flight slot or
+                    // continuing in an inconsistent state; the unsettled
+                    // batches replay on reopen (crash-class ambiguity).
                     run.stats.log_errors += 1;
-                    continue;
+                    eprintln!(
+                        "observe consumer {}: dispatch task panicked ({e:?}); parking",
+                        signal.name()
+                    );
+                    run.stats.faulted += 1;
+                    park_diagnostic(signal);
+                    sched.in_flight.abort_all();
+                    return run.stats;
                 }
             };
             if handle_result(&ctx, res, &mut run, &mut sched).await == Flow::Park {
@@ -293,25 +306,32 @@ pub async fn run(
         }
 
         // Refresh the tenant set, then dispatch (normal fill or a single probe).
-        sched.sync_tenants(&log).await;
-        let now = Instant::now();
-        let limit = match sched.signal {
-            SignalState::Normal => cfg.max_in_flight.max(1),
-            SignalState::Outage { until, backoff } => {
-                if sched.in_flight.is_empty() && now >= until {
-                    sched.signal = SignalState::Probing { backoff };
-                    1
-                } else {
-                    0
+        // A discovery error keeps the current state and skips dispatch for the
+        // tick: the loop still drains settles/marks and collects results, so no
+        // in-flight or deferred work is lost, and nothing is re-sent on stale
+        // state.
+        if sched.sync_tenants(&log).await.is_ok() {
+            let now = Instant::now();
+            let limit = match sched.signal {
+                SignalState::Normal => cfg.max_in_flight.max(1),
+                SignalState::Outage { until, backoff } => {
+                    if sched.in_flight.is_empty() && now >= until {
+                        sched.signal = SignalState::Probing { backoff };
+                        1
+                    } else {
+                        0
+                    }
                 }
+                SignalState::Probing { .. } => 0,
+            };
+            if limit > 0 && fill(&ctx, &mut run, &mut sched, limit).await == Flow::Park {
+                run.stats.faulted += 1;
+                park_diagnostic(signal);
+                sched.in_flight.abort_all();
+                return run.stats;
             }
-            SignalState::Probing { .. } => 0,
-        };
-        if limit > 0 && fill(&ctx, &mut run, &mut sched, limit).await == Flow::Park {
-            run.stats.faulted += 1;
-            park_diagnostic(signal);
-            sched.in_flight.abort_all();
-            return run.stats;
+        } else {
+            run.stats.log_errors += 1;
         }
 
         // Wait for the next event: a result, shutdown, or the earliest timer.
@@ -332,7 +352,19 @@ pub async fn run(
                                 return run.stats;
                             }
                         }
-                        Err(_) => run.stats.log_errors += 1,
+                        Err(e) => {
+                            // A dispatch task panicked: fail closed (see the
+                            // collect loop above).
+                            run.stats.log_errors += 1;
+                            eprintln!(
+                                "observe consumer {}: dispatch task panicked ({e:?}); parking",
+                                signal.name()
+                            );
+                            run.stats.faulted += 1;
+                            park_diagnostic(signal);
+                            sched.in_flight.abort_all();
+                            return run.stats;
+                        }
                     }
                 }
             }
@@ -566,6 +598,14 @@ impl TenantSched {
         self.in_flight.is_none() && self.pending_mark.is_none() && now >= self.backoff_until
     }
 
+    /// Whether this tenant still holds live scheduler state that must survive a
+    /// prune: an in-flight send or a not-yet-durable ambiguity mark. A tenant
+    /// whose rows are all held mid-flight keeps its state so a late result can
+    /// still mark or settle the held row (C17/G1).
+    fn has_state(&self) -> bool {
+        self.in_flight.is_some() || self.pending_mark.is_some()
+    }
+
     /// Grow and apply a per-tenant backoff (429 or tenant-scoped 5xx), honouring
     /// an explicit `Retry-After` clamped to the floor (C13). Never store-wide.
     fn backoff_for(&mut self, cfg: &ConsumerConfig, now: Instant, retry_after: Option<Duration>) {
@@ -708,15 +748,22 @@ impl Sched {
     }
 
     /// Reconcile the in-memory tenant set with the durable open set, preserving
-    /// round-robin order and pruning tenants with no open rows.
-    async fn sync_tenants(&mut self, log: &Arc<SqliteLog>) {
-        let open = open_tenants(log).await;
+    /// round-robin order. A tenant whose rows are all open-or-held but that
+    /// still has an in-flight send or a pending ambiguity mark is kept with its
+    /// state, so a late result can mark or settle the held row (C17/G1).
+    ///
+    /// Returns `Err(())` when the durable open set could not be read: the
+    /// caller must keep the current state and skip dispatch for the tick
+    /// (never treat a discovery error as "no tenants", which would wipe all
+    /// state and re-dispatch in-flight or deferred work).
+    async fn sync_tenants(&mut self, log: &Arc<SqliteLog>) -> std::result::Result<(), ()> {
+        let open = open_tenants(log).await.map_err(|_| ())?;
         for &t in &open {
             self.tenants.entry(t).or_insert_with(TenantSched::new);
         }
         let mut next: VecDeque<TenantId> = VecDeque::new();
         for &t in &self.rr {
-            if open.contains(&t) {
+            if open.contains(&t) || self.tenants.get(&t).is_some_and(TenantSched::has_state) {
                 next.push_back(t);
             }
         }
@@ -726,8 +773,11 @@ impl Sched {
             }
         }
         self.rr = next;
-        // Prune per-tenant state for tenants with no open rows (bounded memory).
-        self.tenants.retain(|t, _| open.contains(t));
+        // Prune per-tenant state for tenants with neither open rows nor live
+        // in-flight/mark state (bounded memory).
+        self.tenants
+            .retain(|t, s| open.contains(t) || s.has_state());
+        Ok(())
     }
 
     /// Whether dispatching a new batch would overflow the reserved pending
@@ -937,12 +987,14 @@ async fn drain_pending_marks(
 }
 
 /// Read the open tenants (one indexed query per idle tick), on the blocking
-/// pool so the single consumer task never blocks on SQLite I/O.
-async fn open_tenants(log: &Arc<SqliteLog>) -> Vec<TenantId> {
+/// pool so the single consumer task never blocks on SQLite I/O. A SQLite error
+/// or a blocking-pool join error is an error, never an empty set: the caller
+/// must distinguish "no open tenants" from "could not read the open set".
+async fn open_tenants(log: &Arc<SqliteLog>) -> Result<Vec<TenantId>> {
     let log = log.clone();
-    tokio::task::spawn_blocking(move || log.open_tenants().unwrap_or_default())
+    tokio::task::spawn_blocking(move || log.open_tenants().map_err(|_| Error::Internal))
         .await
-        .unwrap_or_default()
+        .map_err(|_| Error::Internal)?
 }
 
 /// Read one tenant's FIFO head (the lowest open row above `after_seq`), or
@@ -1177,9 +1229,11 @@ async fn handle_result(
                 backoff,
             };
             if matches!(outcome, Outcome::Ambiguous { .. }) {
-                if let Some(s) = sched.tenants.get_mut(&tenant) {
-                    s.pending_mark = Some(PendingMark { position, batch_id });
-                }
+                // The tenant may have been held out of the open set while this
+                // probe was in flight; recreate (or reuse) its state so the
+                // held row is still marked (C17/G1).
+                let s = sched.tenants.entry(tenant).or_insert_with(TenantSched::new);
+                s.pending_mark = Some(PendingMark { position, batch_id });
             }
             return Flow::Continue;
         }
@@ -1192,7 +1246,11 @@ async fn handle_result(
         Outcome::Success => {
             run.stats.dispatched += 1;
             let flags = run.retry.record_success(tenant, position);
-            sched.failed_tenants.remove(&tenant);
+            // C13′ amendment: any full success is evidence the store is up, so
+            // clear the whole cross-tenant failure streak. A stale entry from a
+            // long-ago single-tenant failure must not combine with a fresh
+            // failure into a false store-wide outage.
+            sched.failed_tenants.clear();
             let so = apply_settle(
                 ctx.log,
                 position,
@@ -1358,17 +1416,26 @@ async fn handle_ambiguous(
         return apply_settle_outcome(sched, b.tenant, so);
     }
     if first {
-        if let Some(s) = sched.tenants.get_mut(&b.tenant) {
-            s.pending_mark = Some(PendingMark {
-                position: b.position,
-                batch_id: b.batch_id,
-            });
-        }
+        // The tenant may have been held out of the open set while this send was
+        // in flight; recreate (or reuse) its state so the held row is marked
+        // before any hold or redispatch (C17/G1).
+        let s = sched
+            .tenants
+            .entry(b.tenant)
+            .or_insert_with(TenantSched::new);
+        s.pending_mark = Some(PendingMark {
+            position: b.position,
+            batch_id: b.batch_id,
+        });
     }
     let store = connect || store_wide(sched, b.tenant);
     if store {
         enter_outage(sched, ctx.cfg);
-    } else if let Some(s) = sched.tenants.get_mut(&b.tenant) {
+    } else {
+        let s = sched
+            .tenants
+            .entry(b.tenant)
+            .or_insert_with(TenantSched::new);
         s.backoff_for(ctx.cfg, Instant::now(), None);
     }
     Flow::Continue

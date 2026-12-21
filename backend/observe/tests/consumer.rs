@@ -1714,8 +1714,11 @@ async fn spawn_routing_sink() -> RoutingSink {
                     .entry(tenant.clone())
                     .and_modify(|n| *n += 1)
                     .or_insert(1);
-                if let Some(d) = d.lock().await.get(&tenant) {
-                    tokio::time::sleep(*d).await;
+                // Copy the delay out and release the lock before sleeping: a
+                // delayed tenant must not block every other request's reply.
+                let delay = d.lock().await.get(&tenant).copied();
+                if let Some(delay) = delay {
+                    tokio::time::sleep(delay).await;
                 }
                 let mode = m.lock().await.get(&tenant).copied().unwrap_or(SinkMode::Ok);
                 let (status, retry_after, resp) = match mode {
@@ -1783,8 +1786,55 @@ async fn run_to_drain_s4c(app: &Arc<App>, url: String, cfg: ConsumerConfig) -> C
     handle.await.unwrap()
 }
 
+/// Run the logs consumer with `cfg` until every batch is settled or held (the
+/// S3 done state: a quarantine or held row is a stable endpoint), then shut it
+/// down and return its stats. Used for C8/C9 where the endpoint is a partial
+/// outcome or an authority hold, not a full drain.
+async fn run_until_settled_s4c(app: &Arc<App>, url: String, cfg: ConsumerConfig) -> ConsumerStats {
+    let (tx, rx) = watch::channel(false);
+    let handle = tokio::spawn(consumer::run(
+        Signal::Logs,
+        app.logs().clone(),
+        app.authority().clone(),
+        url,
+        cfg,
+        rx,
+    ));
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !settled(app.logs().as_ref()) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let _ = tx.send(true);
+    handle.await.unwrap()
+}
+
+/// Bind a trivial 200-responder on a specific port and serve until dropped.
+/// Used by C4b to bring the sink back up on the exact port it earlier refused
+/// connections on, proving the consumer recovers without restart.
+async fn spawn_fixed_port_200_sink(port: u16) -> tokio::task::JoinHandle<()> {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let Some(_body) = read_request(&mut stream).await else {
+                    return;
+                };
+                let _ = write_response(&mut stream, 200, None, &encode_logs_response(0)).await;
+            });
+        }
+    })
+}
+
 /// C1: three comparable tenants, sink healthy. Each tenant's delivered count
-/// stays within ±1 batch of the others while all are backlogged (round-robin).
+/// stays within a small spread of the others *while all three are still
+/// backlogged* (round-robin), sampled mid-drain — the fairness check is not
+/// vacuous. A strict-priority scheduler (drain one tenant before the next)
+/// would spread by ~39 here, so the mid-drain bound is the negative control.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn c1_round_robin_share_across_tenants() {
     let dir = TempDir::new();
@@ -1792,22 +1842,70 @@ async fn c1_round_robin_share_across_tenants() {
     let (port, app) = spawn(&dir.0, Config::default()).await;
     let (beta_token, _) = provision_second_tenant(&app, &p.owner_token, "beta").await;
     let (gamma_token, _) = provision_second_tenant(&app, &p.owner_token, "gamma").await;
-    ingest_logs(port, &p.token, 30);
-    ingest_logs(port, &beta_token, 30);
-    ingest_logs(port, &gamma_token, 30);
+    ingest_logs(port, &p.token, 40);
+    ingest_logs(port, &beta_token, 40);
+    ingest_logs(port, &gamma_token, 40);
+    // A per-batch sink delay keeps all three tenants backlogged long enough to
+    // sample delivered counts mid-drain; every tenant stays eligible and
+    // comparable (same delay, same backlog).
     let sink = spawn_routing_sink().await;
+    for name in ["alpha", "beta", "gamma"] {
+        sink.set_delay(name, Duration::from_millis(10)).await;
+    }
     let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
+    let (tx, rx) = watch::channel(false);
+    let handle = tokio::spawn(consumer::run(
+        Signal::Logs,
+        app.logs().clone(),
+        app.authority().clone(),
+        url,
+        s4c_cfg(4),
+        rx,
+    ));
 
-    let stats = run_to_drain_s4c(&app, url, s4c_cfg(4)).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let mut samples = 0usize;
+    let mut max_spread = 0usize;
+    while std::time::Instant::now() < deadline {
+        let a = sink.ok("alpha").await;
+        let b = sink.ok("beta").await;
+        let g = sink.ok("gamma").await;
+        if a + b + g >= 120 {
+            break;
+        }
+        let hi = a.max(b).max(g);
+        let lo = a.min(b).min(g);
+        max_spread = max_spread.max(hi - lo);
+        samples += 1;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert!(
+        samples >= 50,
+        "must sample while backlogged (samples={samples})"
+    );
+    assert!(
+        max_spread <= 2,
+        "unfair share while backlogged: max spread {max_spread}"
+    );
 
-    assert_eq!(stats.retired, 90);
+    // "Delivered" (sink 200s) lags "retired" (local settle): wait for the last
+    // settles before shutting down.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !drained(app.logs().as_ref()) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let _ = tx.send(true);
+    let stats = handle.await.unwrap();
+    assert_eq!(stats.retired, 120);
     let a = sink.ok("alpha").await;
     let b = sink.ok("beta").await;
     let g = sink.ok("gamma").await;
-    assert_eq!(a + b + g, 90);
-    let hi = a.max(b).max(g);
-    let lo = a.min(b).min(g);
-    assert!(hi - lo <= 1, "unfair share: alpha={a} beta={b} gamma={g}");
+    assert_eq!(a + b + g, 120);
+    assert_eq!(
+        (a, b, g),
+        (40, 40, 40),
+        "each tenant delivers exactly its share"
+    );
     assert!(drained(app.logs().as_ref()));
 }
 
@@ -2005,6 +2103,66 @@ async fn c4_store_outage_bounded_probe_recovers() {
     assert!(drained(app.logs().as_ref()));
 }
 
+/// C4b: the post-detection probe bound holds when the failure is a refused
+/// connection (no listener), not just a 503. During a bounded window the
+/// consumer fires backoff-limited probes — never a hot loop, never a
+/// quarantine — and recovers without restart once a real sink comes up on the
+/// same port.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn c4b_refused_connection_probe_bound_recovers() {
+    let dir = TempDir::new();
+    let p = provision(&dir.0, Capture::Full);
+    let (port, app) = spawn(&dir.0, Config::default()).await;
+    // Reserve a port, then free it so the consumer sees connect-refused.
+    let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sink_port = probe.local_addr().unwrap().port();
+    drop(probe);
+    ingest_logs(port, &p.token, 2);
+    let url = format!("http://127.0.0.1:{sink_port}/v1/logs");
+    let (tx, rx) = watch::channel(false);
+    let handle = tokio::spawn(consumer::run(
+        Signal::Logs,
+        app.logs().clone(),
+        app.authority().clone(),
+        url,
+        s4c_cfg(4),
+        rx,
+    ));
+
+    // Bounded refused-connection window: the consumer detects the outage and
+    // fires only backoff-limited probes.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        app.logs()
+            .read(0, usize::MAX)
+            .unwrap()
+            .iter()
+            .filter(|b| b.outcome.is_some())
+            .count(),
+        0,
+        "an outage never quarantines"
+    );
+
+    // Bring a real sink up on the same port: the same consumer recovers.
+    let _sink = spawn_fixed_port_200_sink(sink_port).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !drained(app.logs().as_ref()) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let _ = tx.send(true);
+    let stats = handle.await.unwrap();
+    assert_eq!(stats.retired, 2, "recovers without restart, no loss");
+    assert_eq!(stats.quarantined, 0);
+    // The refused-connection window produced backoff-limited probes (2..=50),
+    // never a hot loop (which would fire hundreds).
+    assert!(
+        (2..=50).contains(&stats.ambiguous),
+        "probe bound: ambiguous={} {stats:?}",
+        stats.ambiguous
+    );
+    assert!(drained(app.logs().as_ref()));
+}
+
 /// C5: a delayed sink with 6 tenants. Total in-flight never exceeds
 /// `max_in_flight`, and no tenant has more than one batch in flight.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2043,48 +2201,64 @@ async fn c5_concurrency_bounds() {
     assert!(drained(app.logs().as_ref()));
 }
 
-/// C8: the lost-reply fixtures stay correct when pinned to `max_in_flight = 1`
-/// (the single-flight assumption), on the S4c scheduler. The existing
-/// lost-reply tests run at the default bound of 4; this pins the bound.
+/// C8: the lost-reply fixture (`fetch_add` return value, single-flight per
+/// tenant) stays correct at both `max_in_flight = 1` and `4`. Each run does
+/// exactly two sends — the lost reply, then the partial retry, never a third —
+/// and the ambiguity flags survive into the terminal settle.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn c8_lost_reply_single_flight_pinned_to_one() {
-    let dir = TempDir::new();
-    let p = provision(&dir.0, Capture::Full);
-    let (port, app) = spawn(&dir.0, Config::default()).await;
-    let sink = spawn_sink().await;
-    ingest_logs(port, &p.token, 1);
-    *sink.mode.lock().await = SinkMode::DropFirstThenPartial(1);
+async fn c8_lost_reply_at_concurrency_one_and_four() {
+    for max_in_flight in [1usize, 4] {
+        let dir = TempDir::new();
+        let p = provision(&dir.0, Capture::Full);
+        let (port, app) = spawn(&dir.0, Config::default()).await;
+        let sink = spawn_sink().await;
+        ingest_logs(port, &p.token, 1);
+        *sink.mode.lock().await = SinkMode::DropFirstThenPartial(1);
 
-    let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
-    let stats = run_to_drain_s4c(&app, url, s4c_cfg(1)).await;
+        let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
+        let stats = run_until_settled_s4c(&app, url, s4c_cfg(max_in_flight)).await;
 
-    // Exactly two sends: the lost reply and the partial retry, never a third.
-    assert_eq!(sink.requests.load(Ordering::SeqCst), 2);
-    assert_eq!(stats.ambiguous, 1);
-    assert_eq!(stats.partial, 1);
-    assert_eq!(stats.retired, 0);
-    let batches = app.logs().read(0, usize::MAX).unwrap();
-    assert_eq!(batches.len(), 1);
-    assert_eq!(batches[0].outcome, Some(Outcome::Partial));
-    assert_ne!(batches[0].flags & FLAG_AMBIGUOUS_ATTEMPT, 0);
-    assert_ne!(batches[0].flags & FLAG_POSSIBLY_IN_SINK, 0);
+        assert_eq!(
+            sink.requests.load(Ordering::SeqCst),
+            2,
+            "max_in_flight={max_in_flight}: lost reply + partial, never a third"
+        );
+        assert_eq!(stats.ambiguous, 1);
+        assert_eq!(stats.partial, 1);
+        assert_eq!(stats.retired, 0);
+        let batches = app.logs().read(0, usize::MAX).unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].outcome, Some(Outcome::Partial));
+        assert_ne!(batches[0].flags & FLAG_AMBIGUOUS_ATTEMPT, 0);
+        assert_ne!(batches[0].flags & FLAG_POSSIBLY_IN_SINK, 0);
+    }
 }
 
-/// C9: the C17 revoke-while-in-flight race under real concurrency. Two tenants
-/// dispatch concurrently; alpha is revoked while its batch is in flight, and
-/// its 2xx still lands as accepted+held with the revoked-after-dispatch flag,
-/// while beta keeps delivering. The 4xx case is the same race with a 400.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn c9_revoke_in_flight_two_tenants() {
+/// C9: the C17 revoke-while-in-flight race under real concurrency, for every
+/// outcome class. Alpha is revoked while its batch is in flight; beta keeps
+/// delivering. The held row must carry the right flags and never be re-sent.
+struct C9Fixture {
+    dir: TempDir,
+    serve: tokio::task::JoinHandle<()>,
+    app: Arc<App>,
+    sink: RoutingSink,
+    tx: watch::Sender<bool>,
+    handle: Option<tokio::task::JoinHandle<ConsumerStats>>,
+}
+
+/// Set up two tenants (alpha + healthy beta), dispatch alpha with the given
+/// sink mode and delay, revoke alpha while its batch is in flight, and return
+/// the live fixture.
+async fn c9_begin(alpha_mode: SinkMode, alpha_delay: Duration) -> C9Fixture {
     let dir = TempDir::new();
     let p = provision(&dir.0, Capture::Full);
-    let (port, app) = spawn(&dir.0, Config::default()).await;
+    let (port, app, serve) = spawn_controlled(&dir.0, Config::default()).await;
     let (beta_token, _) = provision_second_tenant(&app, &p.owner_token, "beta").await;
     ingest_logs(port, &p.token, 1);
     ingest_logs(port, &beta_token, 1);
     let sink = spawn_routing_sink().await;
-    // Alpha's reply is delayed so its batch stays in flight while we revoke.
-    sink.set_delay("alpha", Duration::from_millis(100)).await;
+    sink.set_mode("alpha", alpha_mode).await;
+    sink.set_delay("alpha", alpha_delay).await;
     let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
     let (tx, rx) = watch::channel(false);
     let handle = tokio::spawn(consumer::run(
@@ -2095,8 +2269,8 @@ async fn c9_revoke_in_flight_two_tenants() {
         s4c_cfg(4),
         rx,
     ));
-
-    // Wait until alpha's batch is in flight (sink received it), then revoke.
+    // Wait until alpha's batch is in flight (the sink received it), then
+    // revoke while it is still active.
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while sink.attempts("alpha").await < 1 && std::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(5)).await;
@@ -2104,37 +2278,160 @@ async fn c9_revoke_in_flight_two_tenants() {
     let owner = Key::from_token(&p.owner_token).unwrap();
     app.revoke_and_hold(&owner, &p.tenant, &p.credential_id)
         .unwrap();
+    C9Fixture {
+        dir,
+        serve,
+        app,
+        sink,
+        tx,
+        handle: Some(handle),
+    }
+}
 
-    // Beta delivers; alpha's delayed 2xx lands as accepted+hold.
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while sink.ok("beta").await < 1 && std::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        let batches = app.logs().read(0, usize::MAX).unwrap();
-        if batches.len() == 1
-            && batches[0].outcome == Some(Outcome::Accepted)
-            && batches[0].auth_hold
-        {
-            assert_ne!(batches[0].flags & FLAG_REVOKED_AFTER_DISPATCH, 0);
-            break;
+impl C9Fixture {
+    /// Wait for beta to deliver and for alpha's held row to satisfy `pred`,
+    /// then shut the consumer down and return its stats.
+    async fn finish(&mut self, pred: impl Fn(&StoredBatch) -> bool) -> ConsumerStats {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while self.sink.ok("beta").await < 1 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "alpha accepted+hold not recorded"
-        );
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let batches = self.app.logs().read(0, usize::MAX).unwrap();
+            if batches.iter().any(&pred) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "alpha's held row never reached the expected state"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let _ = self.tx.send(true);
+        self.handle.take().unwrap().await.unwrap()
     }
-    let _ = tx.send(true);
-    let stats = handle.await.unwrap();
-    assert_eq!(sink.ok("alpha").await, 1, "alpha delivered exactly once");
-    assert_eq!(sink.ok("beta").await, 1, "beta delivered");
+}
+
+/// C9a: a 2xx lands on the held row as accepted+hold with the
+/// revoked-after-dispatch flag; beta delivers; nothing is re-sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn c9_revoke_in_flight_success() {
+    let mut fx = c9_begin(SinkMode::Ok, Duration::from_millis(100)).await;
+    let stats = fx
+        .finish(|b| b.auth_hold && b.outcome == Some(Outcome::Accepted))
+        .await;
+    assert_eq!(fx.sink.attempts("alpha").await, 1, "no resend");
+    assert_eq!(fx.sink.ok("beta").await, 1, "beta progresses");
     assert_eq!(stats.retired, 1, "only beta retired");
-    let batches = app.logs().read(0, usize::MAX).unwrap();
-    assert_eq!(batches.len(), 1, "alpha's accepted+held row retained");
+    let batches = fx.app.logs().read(0, usize::MAX).unwrap();
+    assert_eq!(batches.len(), 1);
     assert_eq!(batches[0].outcome, Some(Outcome::Accepted));
     assert!(batches[0].auth_hold);
+    assert_eq!(
+        batches[0].flags & FLAG_REVOKED_AFTER_DISPATCH,
+        FLAG_REVOKED_AFTER_DISPATCH
+    );
+}
+
+/// C9b: a terminal 4xx or partial reply lands on the held row as a quarantine
+/// plus hold, with the revoked-after-dispatch flag; nothing is re-sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn c9_revoke_in_flight_terminal() {
+    for (mode, expect) in [
+        (SinkMode::Serve400, Outcome::Rejected),
+        (SinkMode::Partial(1), Outcome::Partial),
+    ] {
+        let mut fx = c9_begin(mode, Duration::from_millis(100)).await;
+        let stats = fx
+            .finish(|b| b.auth_hold && b.outcome == Some(expect))
+            .await;
+        assert_eq!(fx.sink.attempts("alpha").await, 1, "no resend");
+        assert_eq!(fx.sink.ok("beta").await, 1, "beta progresses");
+        assert_eq!(stats.retired, 1, "only beta retired");
+        let batches = fx.app.logs().read(0, usize::MAX).unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].outcome, Some(expect));
+        assert!(batches[0].auth_hold);
+        assert_eq!(
+            batches[0].flags & FLAG_REVOKED_AFTER_DISPATCH,
+            FLAG_REVOKED_AFTER_DISPATCH
+        );
+    }
+}
+
+/// C9c: a retryable 429 or 5xx lands on the held row. There is no terminal
+/// outcome and no ambiguity flags, the row stays held and is never re-sent,
+/// and beta keeps delivering (a single tenant's 5xx never becomes an outage).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn c9_revoke_in_flight_retryable() {
+    for mode in [SinkMode::Serve429, SinkMode::Serve503NoRetry] {
+        let mut fx = c9_begin(mode, Duration::from_millis(100)).await;
+        let stats = fx.finish(|b| b.auth_hold && b.outcome.is_none()).await;
+        // A bounded window for any would-be redispatch: the held row must stay
+        // unsent.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(fx.sink.attempts("alpha").await, 1, "held row never re-sent");
+        assert_eq!(fx.sink.ok("beta").await, 1, "beta progresses");
+        assert_eq!(stats.retired, 1, "only beta retired");
+        let batches = fx.app.logs().read(0, usize::MAX).unwrap();
+        assert_eq!(batches.len(), 1);
+        assert!(batches[0].auth_hold);
+        assert_eq!(batches[0].outcome, None);
+    }
+}
+
+/// C9d: a lost reply (dropped connection) or a client timeout while revoked
+/// lands as held + `AMBIGUOUS_ATTEMPT|POSSIBLY_IN_SINK` (exact flags 3), the
+/// row is never re-sent, beta keeps delivering, and the exact flags survive a
+/// real reopen (the G1 regression: the mark must not be lost when the tenant's
+/// rows are all held mid-flight).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn c9_revoke_in_flight_ambiguous_reopens_flags3() {
+    for (mode, delay) in [
+        (SinkMode::DropReply, Duration::from_millis(100)),
+        // 600ms exceeds request_timeout (300ms): the consumer times out and
+        // the 200 never arrives in time.
+        (SinkMode::Ok, Duration::from_millis(600)),
+    ] {
+        let mut fx = c9_begin(mode, delay).await;
+        let stats = fx
+            .finish(|b| {
+                b.auth_hold
+                    && b.outcome.is_none()
+                    && b.flags & (FLAG_AMBIGUOUS_ATTEMPT | FLAG_POSSIBLY_IN_SINK)
+                        == FLAG_AMBIGUOUS_ATTEMPT | FLAG_POSSIBLY_IN_SINK
+            })
+            .await;
+        assert_eq!(fx.sink.attempts("alpha").await, 1, "no resend after revoke");
+        assert_eq!(fx.sink.ok("beta").await, 1, "beta progresses");
+        assert_eq!(stats.ambiguous, 1);
+        assert_eq!(stats.retired, 1, "only beta retired");
+        let batches = fx.app.logs().read(0, usize::MAX).unwrap();
+        assert_eq!(batches.len(), 1);
+        assert!(batches[0].auth_hold);
+        assert_eq!(batches[0].outcome, None);
+        assert_eq!(
+            batches[0].flags,
+            FLAG_AMBIGUOUS_ATTEMPT | FLAG_POSSIBLY_IN_SINK,
+            "exact held flags 3"
+        );
+
+        // Reopen: the durable mark and the hold survive, still exact flags 3.
+        fx.serve.abort();
+        let _ = fx.serve.await;
+        drop(fx.app);
+        let app2 = Arc::new(App::open(&fx.dir.0, Config::default()).unwrap());
+        let reopened = app2.logs().read(0, usize::MAX).unwrap();
+        assert_eq!(reopened.len(), 1);
+        assert!(reopened[0].auth_hold);
+        assert_eq!(reopened[0].outcome, None);
+        assert_eq!(
+            reopened[0].flags,
+            FLAG_AMBIGUOUS_ATTEMPT | FLAG_POSSIBLY_IN_SINK,
+            "exact held flags 3 after reopen"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3106,9 +3403,12 @@ mod failpoint_tests {
         );
     }
 
-    /// C6: 4 batches in flight (4 tenants), `SettleRejectOnce` × 4. Each batch
-    /// is delivered exactly once (no redispatch), the pending set never
-    /// overflows, and only the local settle is retried.
+    /// C6: 4 tenants × 2 rows, `SettleRejectOnce` × 4 (one refusal per first
+    /// row). The deferred settle must advance past the refused row so the
+    /// second row is dispatched and the refused row is never re-read: each row
+    /// is delivered exactly once. This is the negative control for the mutant
+    /// that drops the `after_seq` advance on a deferred settle (which would
+    /// re-dispatch the refused row — 3 attempts for that tenant).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn c6_settle_reject_once_under_concurrency() {
         let dir = TempDir::new();
@@ -3121,7 +3421,7 @@ mod failpoint_tests {
             tokens.push(t);
         }
         for t in &tokens {
-            ingest_logs(port, t, 1);
+            ingest_logs(port, t, 2);
         }
         let sink = spawn_routing_sink().await;
         for name in ["alpha", "b", "c", "d"] {
@@ -3130,16 +3430,49 @@ mod failpoint_tests {
         let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
         let stats = run_to_drain_cfg(&app, url, s4c_cfg(4)).await;
 
-        assert_eq!(stats.retired, 4, "all four accepted: {stats:?}");
+        assert_eq!(stats.retired, 8, "all eight accepted: {stats:?}");
         assert!(stats.settle_retries >= 4, "N settle refusals: {stats:?}");
         assert_eq!(stats.faulted, 0);
         for name in ["alpha", "b", "c", "d"] {
             assert_eq!(
                 sink.attempts(name).await,
-                1,
-                "{name} delivered once, 0 redispatches"
+                2,
+                "{name} delivered each of its 2 rows exactly once (0 redispatches)"
             );
+            assert_eq!(sink.ok(name).await, 2, "{name} accepted both rows");
         }
+        assert!(drained(app.logs().as_ref()));
+    }
+
+    /// Finding 2: a transient tenant-discovery read failure must keep scheduler
+    /// state — it is never treated as an empty tenant set. While a batch is in
+    /// flight, `open_tenants` fails once; the consumer counts the error, skips
+    /// dispatch for that tick, and the in-flight batch is delivered exactly
+    /// once (never re-dispatched, never lost, never a fault).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn discovery_failure_keeps_in_flight_state() {
+        let dir = TempDir::new();
+        let p = provision(&dir.0, Capture::Full);
+        let fp = Some(FailpointConfig::at(Failpoint::OpenTenantsError, 2));
+        let (port, app) = spawn_with_failpoint(&dir.0, fp, None).await;
+        let sink = spawn_routing_sink().await;
+        // Hold the batch in flight long enough for the 2nd discovery read
+        // (the next loop tick) to fail while it is still dispatched, but well
+        // under request_timeout (300ms) so the reply is not lost to a timeout.
+        sink.set_delay("alpha", Duration::from_millis(150)).await;
+        ingest_logs(port, &p.token, 1);
+
+        let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
+        let stats = run_to_drain_cfg(&app, url, s4c_cfg(4)).await;
+
+        assert_eq!(
+            sink.attempts("alpha").await,
+            1,
+            "no redispatch on a discovery error"
+        );
+        assert_eq!(stats.retired, 1, "no loss");
+        assert_eq!(stats.faulted, 0, "a discovery error is not a fault");
+        assert!(stats.log_errors >= 1, "discovery error counted: {stats:?}");
         assert!(drained(app.logs().as_ref()));
     }
 

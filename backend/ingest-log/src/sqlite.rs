@@ -895,6 +895,10 @@ impl IngestLog for SqliteLog {
     }
 
     fn open_tenants(&self) -> Result<Vec<TenantId>> {
+        // A transient discovery read failure is injected here (failpoints
+        // feature only) so the consumer can prove it treats it as an error,
+        // not an empty tenant set.
+        failpoint::maybe_trigger(&self.inner.failpoint, Failpoint::OpenTenantsError)?;
         let conn = self.read_connection()?;
         let mut stmt = conn.prepare(OPEN_TENANTS_SQL).map_err(Error::from_sqlite)?;
         let mut rows = stmt.query([]).map_err(Error::from_sqlite)?;

@@ -74,6 +74,11 @@ pub enum Failpoint {
     /// Pause after the v2→v3 migration's COMMIT (kill window: the migration is
     /// durable and complete, but the open has not yet finished).
     MigrateV3AfterCommit,
+    /// Inject a transient read failure (`Io`) in `open_tenants` exactly once
+    /// (or the first N times). The consumer must treat it as a discovery
+    /// error, not an empty tenant set: keep scheduler state, count the error
+    /// and skip dispatch for the tick.
+    OpenTenantsError,
 }
 
 impl Failpoint {
@@ -94,6 +99,7 @@ impl Failpoint {
             "migrate_after_commit" => Failpoint::MigrateAfterCommit,
             "migrate_v3_before_commit" => Failpoint::MigrateV3BeforeCommit,
             "migrate_v3_after_commit" => Failpoint::MigrateV3AfterCommit,
+            "open_tenants_error" => Failpoint::OpenTenantsError,
             _ => return None,
         })
     }
@@ -115,6 +121,7 @@ impl Failpoint {
             Failpoint::MigrateAfterCommit => "migrate_after_commit",
             Failpoint::MigrateV3BeforeCommit => "migrate_v3_before_commit",
             Failpoint::MigrateV3AfterCommit => "migrate_v3_after_commit",
+            Failpoint::OpenTenantsError => "open_tenants_error",
         }
     }
 
@@ -126,6 +133,7 @@ impl Failpoint {
                 | Failpoint::ProgressCommitError
                 | Failpoint::SettleRejectOnce
                 | Failpoint::MarkRejectOnce
+                | Failpoint::OpenTenantsError
         )
     }
 }
@@ -229,6 +237,10 @@ fn trigger(cfg: &FailpointConfig, point: Failpoint) -> Result<()> {
         Failpoint::MarkRejectOnce => Err(Error::new(
             ErrorKind::Full,
             "failpoint: injected ambiguity-mark refusal",
+        )),
+        Failpoint::OpenTenantsError => Err(Error::new(
+            ErrorKind::Io,
+            "failpoint: injected tenant-discovery read failure",
         )),
         _ => {
             if let Some(dir) = &cfg.barrier_dir {
