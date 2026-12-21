@@ -5,7 +5,7 @@
 mod common;
 
 use common::*;
-use observer_ingest_log::{BatchState, IngestLog, Outcome, StoredBatch};
+use observer_ingest_log::{Batch, BatchState, IngestLog, Outcome, StoredBatch};
 use observer_observe::{
     authority::{Action, Capture, CredentialConfig, Key, TenantConfig},
     consumer::{self, ConsumerConfig, ConsumerStats, Signal},
@@ -32,6 +32,9 @@ enum SinkMode {
     Ok,
     Partial(usize),
     Serve503,
+    /// 503 without a `Retry-After` header, so the consumer's bounded
+    /// exponential backoff (not a fixed `Retry-After`) governs the retries.
+    Serve503NoRetry,
     Serve400,
     DropReply,
 }
@@ -141,6 +144,7 @@ async fn spawn_sink() -> FakeSink {
                     SinkMode::Ok => (200, None, encode_logs_response(0)),
                     SinkMode::Partial(n) => (200, None, encode_logs_response(n)),
                     SinkMode::Serve503 => (503, Some("1"), Vec::new()),
+                    SinkMode::Serve503NoRetry => (503, None, Vec::new()),
                     SinkMode::Serve400 => (400, None, Vec::new()),
                     SinkMode::DropReply => return, // commit-then-drop: no response
                 };
@@ -205,9 +209,22 @@ async fn run_to_drain(app: &Arc<App>, url: String) -> ConsumerStats {
     handle.await.unwrap()
 }
 
-/// Run the logs consumer until it stops (fail-closed terminal outcome) or a
-/// deadline passes, then shut it down and return its stats.
-async fn run_until_stopped(app: &Arc<App>, url: String) -> ConsumerStats {
+/// True when no unsettled, un-held batch remains: every retained row is either
+/// settled (a quarantine or a retained accepted-with-hold row) or
+/// authority-held. This is the S3 "done" state — the consumer never stops on a
+/// quarantine, it continues past it.
+fn settled(log: &dyn IngestLog) -> bool {
+    log.read(0, usize::MAX)
+        .map(|b| {
+            b.iter()
+                .all(|x| x.outcome.is_some() || x.state == BatchState::Held)
+        })
+        .unwrap_or(false)
+}
+
+/// Run the logs consumer until every batch is settled or held, or a deadline
+/// passes, then shut it down and return its stats.
+async fn run_until_settled(app: &Arc<App>, url: String) -> ConsumerStats {
     let (tx, rx) = watch::channel(false);
     let handle = tokio::spawn(consumer::run(
         Signal::Logs,
@@ -217,12 +234,12 @@ async fn run_until_stopped(app: &Arc<App>, url: String) -> ConsumerStats {
         fast_cfg(),
         rx,
     ));
-    let stats = tokio::time::timeout(Duration::from_secs(5), handle)
-        .await
-        .expect("consumer did not stop within deadline")
-        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !settled(app.logs().as_ref()) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     let _ = tx.send(true);
-    stats
+    handle.await.unwrap()
 }
 
 /// Run the logs consumer for a bounded wall-clock, then shut it down and
@@ -383,60 +400,339 @@ async fn ambiguous_drop_reply_is_not_retired() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn partial_success_is_preserved_and_fails_closed() {
+async fn partial_success_is_quarantined_and_continues() {
     let dir = TempDir::new();
     let p = provision(&dir.0, Capture::Full);
     let (port, app) = spawn(&dir.0, Config::default()).await;
     let sink = spawn_sink().await;
-    ingest_logs(port, &p.token, 2);
+
+    // Batch 1 returns partial (1 rejected); a later same-tenant batch delivers.
+    ingest_logs(port, &p.token, 1);
     *sink.mode.lock().await = SinkMode::Partial(1);
 
     let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
-    let stats = run_until_stopped(&app, url).await;
+    let (tx, rx) = watch::channel(false);
+    let handle = tokio::spawn(consumer::run(
+        Signal::Logs,
+        app.logs().clone(),
+        app.authority().clone(),
+        url,
+        fast_cfg(),
+        rx,
+    ));
+    // The partial batch is quarantined and the consumer keeps running (no Stop).
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let batches = app.logs().read(0, usize::MAX).unwrap();
+        if batches.len() == 1 && batches[0].outcome == Some(Outcome::Partial) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "partial batch not quarantined"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 
-    // The first batch is dispatched once, preserved (held) and the consumer
-    // fails closed: the second batch is never dispatched.
-    assert_eq!(stats.dispatched, 1);
+    // Flip to healthy and add a later batch from the same credential.
+    *sink.mode.lock().await = SinkMode::Ok;
+    ingest_logs(port, &p.token, 1);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let batches = app.logs().read(0, usize::MAX).unwrap();
+        if batches.len() == 1 && batches[0].outcome == Some(Outcome::Partial) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "later batch did not deliver"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let _ = tx.send(true);
+    let stats = handle.await.unwrap();
+
     assert_eq!(stats.partial, 1);
-    assert_eq!(stats.terminal_held, 1);
-    assert_eq!(stats.retired, 0);
-    // Never retried: exactly one request.
-    assert_eq!(sink.requests.load(Ordering::SeqCst), 1);
+    assert_eq!(stats.quarantined, 1);
+    assert_eq!(stats.dispatched, 2, "partial + later success");
+    assert_eq!(stats.retired, 1, "later batch delivered");
+    // Never retried: exactly two requests (partial + later batch), no resend.
+    assert_eq!(sink.requests.load(Ordering::SeqCst), 2);
+
     let batches = app.logs().read(0, usize::MAX).unwrap();
-    // The partial batch is settled (quarantined) with the raw rejected count
-    // and no authority hold; the second batch stays unsettled.
+    assert_eq!(batches.len(), 1, "only the quarantined batch remains");
     assert_eq!(batches[0].outcome, Some(Outcome::Partial));
     assert_eq!(batches[0].rejected_count, Some(1));
     assert!(!batches[0].auth_hold);
     assert_eq!(batches[0].state, BatchState::Pending);
-    assert_eq!(batches[1].outcome, None);
-    assert!(!batches[1].auth_hold);
-    assert_eq!(batches[1].state, BatchState::Pending);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn permanent_rejection_is_preserved_and_fails_closed() {
+async fn permanent_rejection_is_quarantined_and_continues() {
+    let dir = TempDir::new();
+    let p = provision(&dir.0, Capture::Full);
+    let (port, app) = spawn(&dir.0, Config::default()).await;
+    let sink = spawn_sink().await;
+
+    // Batch 1 is permanently rejected (400); a later same-tenant batch delivers.
+    ingest_logs(port, &p.token, 1);
+    *sink.mode.lock().await = SinkMode::Serve400;
+
+    let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
+    let (tx, rx) = watch::channel(false);
+    let handle = tokio::spawn(consumer::run(
+        Signal::Logs,
+        app.logs().clone(),
+        app.authority().clone(),
+        url,
+        fast_cfg(),
+        rx,
+    ));
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let batches = app.logs().read(0, usize::MAX).unwrap();
+        if batches.len() == 1 && batches[0].outcome == Some(Outcome::Rejected) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "rejected batch not quarantined"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    *sink.mode.lock().await = SinkMode::Ok;
+    ingest_logs(port, &p.token, 1);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let batches = app.logs().read(0, usize::MAX).unwrap();
+        if batches.len() == 1 && batches[0].outcome == Some(Outcome::Rejected) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "later batch did not deliver"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let _ = tx.send(true);
+    let stats = handle.await.unwrap();
+
+    assert_eq!(stats.permanent, 1);
+    assert_eq!(stats.quarantined, 1);
+    assert_eq!(stats.retired, 1, "later batch delivered");
+    assert_eq!(
+        sink.requests.load(Ordering::SeqCst),
+        2,
+        "no resend of the 400"
+    );
+
+    let batches = app.logs().read(0, usize::MAX).unwrap();
+    assert_eq!(batches.len(), 1, "only the quarantined batch remains");
+    assert_eq!(batches[0].outcome, Some(Outcome::Rejected));
+    assert_eq!(batches[0].http_status, Some(400));
+    assert!(!batches[0].auth_hold);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn quarantine_continues_to_later_same_and_other_tenant() {
+    let dir = TempDir::new();
+    let p = provision(&dir.0, Capture::Full);
+    let (port, app) = spawn(&dir.0, Config::default()).await;
+    let sink = spawn_sink().await;
+    let (beta_token, _) = provision_second_tenant(&app, &p.owner_token, "beta").await;
+
+    // Alpha batch 1 is permanently rejected (quarantined).
+    ingest_logs(port, &p.token, 1);
+    *sink.mode.lock().await = SinkMode::Serve400;
+
+    let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
+    let (tx, rx) = watch::channel(false);
+    let handle = tokio::spawn(consumer::run(
+        Signal::Logs,
+        app.logs().clone(),
+        app.authority().clone(),
+        url,
+        fast_cfg(),
+        rx,
+    ));
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let batches = app.logs().read(0, usize::MAX).unwrap();
+        if batches.len() == 1 && batches[0].outcome == Some(Outcome::Rejected) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "alpha batch 1 not quarantined"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // Healthy again: a later same-credential batch and an other-tenant batch
+    // both deliver without restart.
+    *sink.mode.lock().await = SinkMode::Ok;
+    ingest_logs(port, &p.token, 1); // alpha batch 2 (same credential)
+    ingest_logs(port, &beta_token, 1); // beta batch 1 (other tenant)
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let batches = app.logs().read(0, usize::MAX).unwrap();
+        if batches.len() == 1 && batches[0].outcome == Some(Outcome::Rejected) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "later batches did not deliver"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let _ = tx.send(true);
+    let stats = handle.await.unwrap();
+
+    assert_eq!(stats.permanent, 1);
+    assert_eq!(stats.quarantined, 1);
+    assert_eq!(
+        stats.retired, 2,
+        "same-credential and other-tenant batches delivered"
+    );
+    assert_eq!(sink.requests.load(Ordering::SeqCst), 3);
+
+    let batches = app.logs().read(0, usize::MAX).unwrap();
+    assert_eq!(batches.len(), 1, "only the quarantined batch remains");
+    assert_eq!(batches[0].outcome, Some(Outcome::Rejected));
+    assert_eq!(batches[0].http_status, Some(400));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn corrupt_batch_is_quarantined_and_continues() {
+    let dir = TempDir::new();
+    let p = provision(&dir.0, Capture::Full);
+    let (port, app) = spawn(&dir.0, Config::default()).await;
+    let sink = spawn_sink().await;
+
+    // Append a non-decodable batch directly (the HTTP intake would refuse it);
+    // a healthy later batch from the same tenant follows.
+    let (tenant_id, credential_id) = app
+        .authority()
+        .resolve(&p.tenant, &p.credential_id)
+        .unwrap();
+    app.logs()
+        .append(Batch {
+            tenant: tenant_id,
+            credential: credential_id,
+            policy_version: 1,
+            n: 1,
+            payload: vec![0xDE, 0xAD, 0xBE, 0xEF],
+        })
+        .unwrap();
+    ingest_logs(port, &p.token, 1);
+
+    let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
+    let stats = run_until_settled(&app, url).await;
+
+    assert_eq!(stats.corrupt, 1);
+    assert_eq!(stats.quarantined, 1);
+    assert_eq!(stats.retired, 1, "later batch delivered");
+    assert_eq!(
+        sink.requests.load(Ordering::SeqCst),
+        1,
+        "corrupt never sent; only the healthy batch dispatches"
+    );
+
+    let batches = app.logs().read(0, usize::MAX).unwrap();
+    assert_eq!(batches.len(), 1, "only the corrupt batch remains");
+    assert_eq!(batches[0].outcome, Some(Outcome::Corrupt));
+    assert_eq!(batches[0].state, BatchState::Pending);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn outage_past_threshold_recovers_without_quarantine() {
     let dir = TempDir::new();
     let p = provision(&dir.0, Capture::Full);
     let (port, app) = spawn(&dir.0, Config::default()).await;
     let sink = spawn_sink().await;
     ingest_logs(port, &p.token, 1);
-    *sink.mode.lock().await = SinkMode::Serve400;
+    *sink.mode.lock().await = SinkMode::Serve503NoRetry;
 
     let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
-    let stats = run_until_stopped(&app, url).await;
+    // Run long enough for far more retryable failures than the poison budget
+    // (default 8), with no intervening terminal response: the store is down.
+    let stats = run_briefly(&app, url.clone(), Duration::from_millis(800)).await;
+    assert!(stats.retryable >= 8, "expected many retries: {stats:?}");
+    assert_eq!(stats.quarantined, 0, "an outage must never quarantine");
 
-    assert_eq!(stats.permanent, 1);
-    assert_eq!(stats.terminal_held, 1);
-    assert_eq!(stats.dispatched, 0);
-    assert_eq!(stats.retired, 0);
-    assert_eq!(sink.requests.load(Ordering::SeqCst), 1);
+    // The batch is still unsettled (not retry_exhausted).
     let batches = app.logs().read(0, usize::MAX).unwrap();
-    // The permanent rejection is settled with the sink's HTTP status and no
-    // authority hold.
-    assert_eq!(batches[0].outcome, Some(Outcome::Rejected));
-    assert_eq!(batches[0].http_status, Some(400));
-    assert!(!batches[0].auth_hold);
+    assert_eq!(batches.len(), 1);
+    assert_eq!(
+        batches[0].outcome, None,
+        "an outage never settles retry_exhausted"
+    );
+
+    // Recover: the batch delivers and retires.
+    *sink.mode.lock().await = SinkMode::Ok;
+    let stats2 = run_to_drain(&app, url).await;
+    assert_eq!(stats2.retired, 1, "recovered batch delivers");
+    assert_eq!(stats2.quarantined, 0);
+    assert!(drained(app.logs().as_ref()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn quarantine_on_logs_does_not_block_spans() {
+    let dir = TempDir::new();
+    let p = provision(&dir.0, Capture::Full);
+    let (port, app) = spawn(&dir.0, Config::default()).await;
+    let logs_sink = spawn_sink().await;
+    let spans_sink = spawn_sink().await;
+
+    // Logs batch is permanently rejected; the spans batch is healthy. The
+    // signals are independent sinks: a logs quarantine must never stall spans.
+    ingest_logs(port, &p.token, 1);
+    assert_eq!(
+        post_spans(port, &p.token, traces_request(vec![make_span(1)], vec![])).status,
+        200
+    );
+    *logs_sink.mode.lock().await = SinkMode::Serve400;
+
+    let (tx, rx) = watch::channel(false);
+    let logs_handle = tokio::spawn(consumer::run(
+        Signal::Logs,
+        app.logs().clone(),
+        app.authority().clone(),
+        format!("http://127.0.0.1:{}/v1/logs", logs_sink.port),
+        fast_cfg(),
+        rx.clone(),
+    ));
+    let spans_handle = tokio::spawn(consumer::run(
+        Signal::Spans,
+        app.spans().clone(),
+        app.authority().clone(),
+        format!("http://127.0.0.1:{}/v1/traces", spans_sink.port),
+        fast_cfg(),
+        rx.clone(),
+    ));
+
+    // Both signals reach their done state: spans drains, logs settles the
+    // quarantine and keeps polling (no Stop).
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while (!drained(app.spans().as_ref()) || !settled(app.logs().as_ref()))
+        && std::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let _ = tx.send(true);
+    let logs_stats = logs_handle.await.unwrap();
+    let spans_stats = spans_handle.await.unwrap();
+
+    assert_eq!(logs_stats.permanent, 1);
+    assert_eq!(logs_stats.quarantined, 1);
+    assert_eq!(logs_sink.requests.load(Ordering::SeqCst), 1);
+    assert_eq!(spans_stats.retired, 1);
+    assert_eq!(spans_stats.quarantined, 0, "spans signal unaffected");
+    assert_eq!(spans_sink.requests.load(Ordering::SeqCst), 1);
+    assert!(drained(app.spans().as_ref()));
+    assert!(settled(app.logs().as_ref()));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -859,11 +1155,10 @@ async fn spawn_controlled(
     (port, app, handle)
 }
 
-/// A terminal 400 quarantines the first batch and Stops the consumer; a real
-/// reopen, then delivery of the remaining batches, then another reopen must
-/// all succeed, with the quarantined row preserved and never re-sent. This is
-/// the B1 review finding: the settled row used to make `verify_integrity`
-/// report a false `gap` on the second reopen.
+/// A terminal 400 quarantines each batch and the consumer continues in order
+/// (no Stop). A real reopen preserves the quarantines and never re-sends them;
+/// a second reopen must not report a false `gap` in `verify_integrity` (the B1
+/// review finding).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn quarantine_restart_deliver_then_reopen() {
     let dir = TempDir::new();
@@ -873,20 +1168,22 @@ async fn quarantine_restart_deliver_then_reopen() {
     ingest_logs(port, &p.token, 3);
     *sink.mode.lock().await = SinkMode::Serve400;
 
-    // First run: the 400 quarantines batch 1 and the consumer Stops.
+    // First run: the 400 quarantines all three batches and the consumer keeps
+    // going in order (no Stop), so every batch is settled exactly once.
     let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
-    let stats = run_until_stopped(&app, url.clone()).await;
-    assert_eq!(stats.permanent, 1);
-    assert_eq!(sink.requests.load(Ordering::SeqCst), 1);
+    let stats = run_until_settled(&app, url.clone()).await;
+    assert_eq!(stats.permanent, 3);
+    assert_eq!(stats.quarantined, 3);
+    assert_eq!(stats.retired, 0);
+    assert_eq!(sink.requests.load(Ordering::SeqCst), 3);
 
-    // Quarantine is durable: batch 1 rejected, the rest still unsettled.
+    // Quarantine is durable: all three rejected, in order.
     {
         let batches = app.logs().read(0, usize::MAX).unwrap();
         assert_eq!(batches.len(), 3);
-        assert_eq!(batches[0].outcome, Some(Outcome::Rejected));
-        assert_eq!(batches[0].http_status, Some(400));
-        assert!(!batches[0].auth_hold);
-        assert!(batches[1..].iter().all(|b| b.outcome.is_none()));
+        assert!(batches.iter().all(|b| b.outcome == Some(Outcome::Rejected)));
+        assert!(batches.iter().all(|b| b.http_status == Some(400)));
+        assert!(batches.iter().all(|b| !b.auth_hold));
     }
 
     // Drop the App (serve task first) for a clean reopen.
@@ -894,16 +1191,15 @@ async fn quarantine_restart_deliver_then_reopen() {
     let _ = serve_handle.await; // ensure the serve task's Arc is dropped
     drop(app);
 
-    // Reopen right after the Stop: must succeed and preserve the quarantine.
+    // Reopen: the quarantines survive and are never re-sent.
     let app2 = Arc::new(App::open(&dir.0, Config::default()).unwrap());
     {
         let batches = app2.logs().read(0, usize::MAX).unwrap();
         assert_eq!(batches.len(), 3);
-        assert_eq!(batches[0].outcome, Some(Outcome::Rejected));
+        assert!(batches.iter().all(|b| b.outcome == Some(Outcome::Rejected)));
     }
 
-    // Deliver the remaining batches with a healthy sink: exactly the two
-    // unsettled batches deliver once, and the quarantined row is not re-sent.
+    // Run the consumer again: quarantined rows are skipped, nothing re-sent.
     *sink.mode.lock().await = SinkMode::Ok;
     let (tx, rx) = watch::channel(false);
     let handle = tokio::spawn(consumer::run(
@@ -914,38 +1210,22 @@ async fn quarantine_restart_deliver_then_reopen() {
         fast_cfg(),
         rx,
     ));
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        let remaining = app2.logs().read(0, usize::MAX).unwrap();
-        if remaining.len() == 1 && remaining[0].outcome == Some(Outcome::Rejected) {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "later batches did not drain: {:?}",
-            remaining
-                .iter()
-                .map(|b| (b.position, b.outcome))
-                .collect::<Vec<_>>()
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
     let _ = tx.send(true);
     let stats2 = handle.await.unwrap();
-    assert_eq!(stats2.dispatched, 2, "only the unsettled batches deliver");
-    assert_eq!(stats2.retired, 2);
+    assert_eq!(stats2.dispatched, 0, "no quarantine is ever re-sent");
+    assert_eq!(stats2.retired, 0);
 
-    // Total sink requests: the one 400 plus the two deliveries. No resend.
+    // Total sink requests stay at 3: no resend across the restart.
     assert_eq!(sink.requests.load(Ordering::SeqCst), 3);
 
-    // Drop and reopen again: the quarantine + delivered gap must not corrupt.
+    // Drop and reopen again: the quarantines must not corrupt `verify_integrity`.
     drop(app2);
     let app3 = App::open(&dir.0, Config::default()).unwrap();
     let batches = app3.logs().read(0, usize::MAX).unwrap();
-    assert_eq!(batches.len(), 1, "only the quarantined batch remains");
-    assert_eq!(batches[0].outcome, Some(Outcome::Rejected));
-    assert_eq!(batches[0].http_status, Some(400));
-    assert!(!batches[0].auth_hold);
+    assert_eq!(batches.len(), 3, "all quarantined rows survive");
+    assert!(batches.iter().all(|b| b.outcome == Some(Outcome::Rejected)));
+    assert!(batches.iter().all(|b| b.http_status == Some(400)));
 }
 
 // ---------------------------------------------------------------------------
@@ -1019,9 +1299,10 @@ mod failpoint_tests {
         handle.await.unwrap()
     }
 
-    /// Run the logs consumer with `cfg` until it stops (fail-closed terminal
-    /// outcome), then return its stats.
-    async fn run_until_stopped_cfg(
+    /// Run the logs consumer with `cfg` until every batch is settled or held
+    /// (the S3 done state: the consumer never stops on a quarantine), then
+    /// return its stats.
+    async fn run_until_settled_cfg(
         app: &Arc<App>,
         url: String,
         cfg: ConsumerConfig,
@@ -1035,12 +1316,12 @@ mod failpoint_tests {
             cfg,
             rx,
         ));
-        let stats = tokio::time::timeout(Duration::from_secs(10), handle)
-            .await
-            .expect("consumer did not stop within deadline")
-            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !settled(app.logs().as_ref()) && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         let _ = tx.send(true);
-        stats
+        handle.await.unwrap()
     }
 
     /// N local settle refusals, then recovery, for an accepted outcome: the
@@ -1073,8 +1354,8 @@ mod failpoint_tests {
         assert!(drained(app.logs().as_ref()));
     }
 
-    /// A partial outcome with N settle refusals: one send, preserved once
-    /// settled, and the consumer still fails closed (S2 keeps the stop).
+    /// A partial outcome with N settle refusals: one send, quarantined once
+    /// the deferred settle lands, and the consumer keeps going (no Stop).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn settle_retry_partial_one_send() {
         let dir = TempDir::new();
@@ -1086,11 +1367,11 @@ mod failpoint_tests {
         *sink.mode.lock().await = SinkMode::Partial(1);
 
         let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
-        let stats = run_until_stopped_cfg(&app, url, settle_cfg()).await;
+        let stats = run_until_settled_cfg(&app, url, settle_cfg()).await;
 
         assert_eq!(sink.requests.load(Ordering::SeqCst), 1);
         assert_eq!(stats.partial, 1);
-        assert_eq!(stats.terminal_held, 1);
+        assert_eq!(stats.quarantined, 1);
         assert!(stats.settle_retries >= 2);
         let batches = app.logs().read(0, usize::MAX).unwrap();
         assert_eq!(batches[0].outcome, Some(Outcome::Partial));
@@ -1098,8 +1379,8 @@ mod failpoint_tests {
         assert!(!batches[0].auth_hold);
     }
 
-    /// A permanent rejection with N settle refusals: one send, preserved with
-    /// the sink's HTTP status.
+    /// A permanent rejection with N settle refusals: one send, quarantined with
+    /// the sink's HTTP status once the deferred settle lands.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn settle_retry_permanent_one_send() {
         let dir = TempDir::new();
@@ -1111,11 +1392,11 @@ mod failpoint_tests {
         *sink.mode.lock().await = SinkMode::Serve400;
 
         let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
-        let stats = run_until_stopped_cfg(&app, url, settle_cfg()).await;
+        let stats = run_until_settled_cfg(&app, url, settle_cfg()).await;
 
         assert_eq!(sink.requests.load(Ordering::SeqCst), 1);
         assert_eq!(stats.permanent, 1);
-        assert_eq!(stats.terminal_held, 1);
+        assert_eq!(stats.quarantined, 1);
         assert!(stats.settle_retries >= 2);
         let batches = app.logs().read(0, usize::MAX).unwrap();
         assert_eq!(batches[0].outcome, Some(Outcome::Rejected));
@@ -1149,7 +1430,7 @@ mod failpoint_tests {
             .unwrap();
 
         let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
-        let stats = run_until_stopped_cfg(&app, url, settle_cfg()).await;
+        let stats = run_until_settled_cfg(&app, url, settle_cfg()).await;
 
         assert_eq!(
             sink.requests.load(Ordering::SeqCst),
@@ -1157,7 +1438,7 @@ mod failpoint_tests {
             "corrupt data is never dispatched"
         );
         assert_eq!(stats.corrupt, 1);
-        assert_eq!(stats.terminal_held, 1);
+        assert_eq!(stats.quarantined, 1);
         assert!(stats.settle_retries >= 2);
         let batches = app.logs().read(0, usize::MAX).unwrap();
         assert_eq!(batches[0].outcome, Some(Outcome::Corrupt));

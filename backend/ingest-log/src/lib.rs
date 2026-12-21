@@ -245,6 +245,15 @@ impl Settlement {
             flags: 0,
         }
     }
+
+    pub fn retry_exhausted(http_status: Option<u16>, flags: u32) -> Self {
+        Self {
+            outcome: Outcome::RetryExhausted,
+            http_status,
+            rejected_count: None,
+            flags,
+        }
+    }
 }
 
 /// Result of [`IngestLog::settle`]. Only `Deleted` and `Recorded` indicate the

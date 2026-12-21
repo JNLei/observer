@@ -16,11 +16,19 @@
 //! * Progress is retirement: a batch is deleted only after the sink confirms a
 //!   terminal outcome. Held batches are never retired and never sent; they are
 //!   retained and skipped, so advancing progress past them loses nothing.
+//! * A terminal outcome (partial, permanent, corrupt or retry-exhausted) is
+//!   quarantined — settled and retained, never retired, never re-sent — and the
+//!   consumer continues with the next eligible batch in order, including later
+//!   batches from the same tenant and credential (C12). No quarantine stops the
+//!   signal.
 //! * Before dispatch the batch's credential is re-checked against the
 //!   authority; a revoked credential is held (idempotent) and skipped, never
 //!   sent. Holds survive reopen via the intake's hold reconciliation.
 //! * Ambiguous and retryable outcomes are never retired and never blindly
-//!   retried without backoff; a replayed ambiguous delivery may duplicate.
+//!   retried without backoff; a replayed ambiguous delivery may duplicate. A
+//!   retryable failure only counts toward the retry-exhausted budget when
+//!   another dispatch to the same sink reached a terminal outcome since the
+//!   batch's previous failure (C13); a store outage never quarantines.
 
 use crate::{authority::Authority, stored, Error, Result};
 use bytes::Bytes;
@@ -29,7 +37,7 @@ use hyper::{body::Incoming, client::conn::http1, header, Method, Request, Respon
 use hyper_util::rt::TokioIo;
 use observer_ingest_log::{
     BatchState, Error as LogError, ErrorKind as LogErrorKind, IngestLog, Position, Settled,
-    Settlement, SqliteLog, StoredBatch,
+    Settlement, SqliteLog, StoredBatch, FLAG_AMBIGUOUS_ATTEMPT, FLAG_POSSIBLY_IN_SINK,
 };
 use opentelemetry_proto::tonic::collector::{
     logs::v1::ExportLogsServiceRequest, trace::v1::ExportTraceServiceRequest,
@@ -38,7 +46,7 @@ use opentelemetry_proto::tonic::common::v1::{
     any_value::Value as AnyValueKind, AnyValue, KeyValue,
 };
 use prost::Message;
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
@@ -95,6 +103,11 @@ pub struct ConsumerConfig {
     /// successful local settle (`pending_settle`, C11). When full, the consumer
     /// stops dispatching new batches but never drops a known outcome.
     pub pending_settle_max: usize,
+    /// Retryable-failure budget before a batch is quarantined as
+    /// `retry_exhausted` (C13). A failure only counts against this budget when
+    /// another dispatch to the same sink succeeded since the batch's previous
+    /// failure, so a store outage or throttling never exhausts anything.
+    pub max_poison_attempts: u32,
 }
 
 impl Default for ConsumerConfig {
@@ -108,6 +121,7 @@ impl Default for ConsumerConfig {
             stamp_identity: false,
             max_response_bytes: 64 * 1024,
             pending_settle_max: 64,
+            max_poison_attempts: 8,
         }
     }
 }
@@ -154,9 +168,9 @@ pub struct ConsumerStats {
     pub ambiguous: u64,
     pub held_skipped: u64,
     pub revoked_held: u64,
-    /// A partial/permanent/corrupt batch was preserved (held) and the consumer
-    /// failed closed, rather than being retired or blindly replayed.
-    pub terminal_held: u64,
+    /// A partial/permanent/corrupt/retry-exhausted batch was quarantined
+    /// (settled and retained), rather than retired or blindly replayed.
+    pub quarantined: u64,
     pub corrupt: u64,
     pub authority_errors: u64,
     pub log_errors: u64,
@@ -180,7 +194,10 @@ pub async fn run(
     cfg: ConsumerConfig,
     mut shutdown: watch::Receiver<bool>,
 ) -> ConsumerStats {
-    let mut stats = ConsumerStats::default();
+    let mut run = Run {
+        stats: ConsumerStats::default(),
+        retry: RetryEvidence::new(cfg.max_poison_attempts),
+    };
     let mut from: Position = 0;
     let mut backoff = cfg.backoff_min;
     let mut settle_backoff = cfg.backoff_min;
@@ -197,9 +214,9 @@ pub async fn run(
             &log,
             &mut pending,
             signal,
-            &mut stats,
             &cfg,
             &mut settle_backoff,
+            &mut run,
         )
         .await
         {
@@ -209,14 +226,13 @@ pub async fn run(
                 continue;
             }
             Drain::Faulted => {
-                stats.faulted += 1;
+                run.stats.faulted += 1;
                 eprintln!(
                     "observe consumer {}: partition faulted; parking until restart",
                     signal.name()
                 );
-                return stats;
+                return run.stats;
             }
-            Drain::TerminalSettled => return stats,
         }
 
         // Never dispatch while the settle backlog is at its bound: known
@@ -229,7 +245,7 @@ pub async fn run(
         let page = match read_page(&log, from, cfg.read_page_bytes).await {
             Ok(page) => page,
             Err(e) => {
-                stats.log_errors += 1;
+                run.stats.log_errors += 1;
                 eprintln!("observe consumer {}: read failed: {e:?}", signal.name());
                 sleep(cfg.poll_interval, &mut shutdown).await;
                 continue;
@@ -240,16 +256,12 @@ pub async fn run(
             continue;
         }
         let mut blocked_retry: Option<Option<Duration>> = None;
-        let attempts_before = attempts(&stats);
+        let attempts_before = attempts(&run.stats);
         for batch in page {
             if *shutdown.borrow() {
                 break;
             }
-            match process(
-                signal, &log, &authority, &sink_url, &cfg, &batch, &mut stats,
-            )
-            .await
-            {
+            match process(signal, &log, &authority, &sink_url, &cfg, &batch, &mut run).await {
                 Step::Advance(next) => {
                     from = next;
                     backoff = cfg.backoff_min;
@@ -267,32 +279,32 @@ pub async fn run(
                     backoff = cfg.backoff_min;
                     break;
                 }
-                Step::Stop => return stats,
                 Step::Park => {
-                    stats.faulted += 1;
+                    run.stats.faulted += 1;
                     eprintln!(
                         "observe consumer {}: partition faulted; parking until restart",
                         signal.name()
                     );
-                    return stats;
+                    return run.stats;
                 }
             }
         }
         if let Some(retry_after) = blocked_retry {
             // Honour an explicit Retry-After (429/503) when the sink sends one,
-            // clamped to the backoff floor so `Retry-After: 0` cannot hot-loop;
-            // otherwise fall back to the exponential schedule.
+            // clamped to the backoff floor so `Retry-After: 0` cannot hot-loop.
+            // The backoff still grows from the floor rather than resetting to
+            // it (C13), so a `Retry-After` cannot keep retries pinned at the
+            // floor.
             let wait = retry_delay(retry_after, backoff, cfg.backoff_min);
             sleep(wait, &mut shutdown).await;
-            backoff =
-                retry_after.map_or_else(|| (backoff * 2).min(cfg.backoff_max), |_| cfg.backoff_min);
-        } else if attempts(&stats) == attempts_before {
+            backoff = grow_backoff(backoff, cfg.backoff_max);
+        } else if attempts(&run.stats) == attempts_before {
             // The page dispatched nothing and did not block (a page of held
             // skips): pause before re-reading so a held tail cannot spin a core.
             sleep(cfg.poll_interval, &mut shutdown).await;
         }
     }
-    stats
+    run.stats
 }
 
 /// Total sink dispatch attempts made so far (every network attempt counts).
@@ -305,6 +317,146 @@ fn attempts(s: &ConsumerStats) -> u64 {
 /// loop.
 fn retry_delay(retry_after: Option<Duration>, backoff: Duration, floor: Duration) -> Duration {
     retry_after.unwrap_or(backoff).max(floor)
+}
+
+/// The next exponential backoff: doubles from the current value, capped at
+/// `max`. Never resets to the floor (C13: the backoff grows from the floor
+/// rather than resetting to it), so a `Retry-After` cannot restart the
+/// sequence and keep retries pinned at the floor.
+fn grow_backoff(backoff: Duration, max: Duration) -> Duration {
+    (backoff * 2).min(max)
+}
+
+/// Evidence-gated retry budget (C13). A batch accrues a poison attempt only
+/// when it fails retryably while another dispatch to the same sink reached a
+/// terminal outcome since its previous failure — evidence the failure belongs
+/// to the batch, not the store. A store outage or throttling (no intervening
+/// terminal response) never accrues poison and never quarantines. Ambiguous
+/// attempts are tracked only for the `possibly_in_sink` flag; they are not
+/// evidence of batch poison.
+///
+/// Activation dependency (S4): the S3 consumer is strictly in-order, so a
+/// retryable failure blocks every later dispatch to the same sink and no
+/// intervening terminal response can occur — the budget can never be reached
+/// in-process until the S4 fair scheduler introduces concurrency and
+/// per-tenant 429 backoff. It is verified now by the explicit-sequence unit
+/// tests; an outage or throttle can never trip it in any slice.
+///
+/// Counts are in-memory: a restart resets them (bounded by restart
+/// frequency). This is the stated C13 limit.
+#[derive(Debug)]
+struct RetryEvidence {
+    /// Terminal sink responses seen so far (Success/Partial/Permanent): the
+    /// "the store is answering" evidence counter.
+    responses: u64,
+    /// Poison attempts accrued per batch, keyed by position.
+    poison: HashMap<Position, u32>,
+    /// The `responses` value at each batch's last retryable failure.
+    last_fail_responses: HashMap<Position, u64>,
+    /// Positions that have had at least one ambiguous attempt.
+    ambiguous: HashSet<Position>,
+    /// Retryable-failure budget before `retry_exhausted` quarantine.
+    max_poison: u32,
+}
+
+impl RetryEvidence {
+    fn new(max_poison: u32) -> Self {
+        Self {
+            responses: 0,
+            poison: HashMap::new(),
+            last_fail_responses: HashMap::new(),
+            ambiguous: HashSet::new(),
+            max_poison: max_poison.max(1),
+        }
+    }
+
+    /// Record a terminal sink response for a batch. The store is answering, so
+    /// later retryable failures of *other* batches accrue poison. Also drops
+    /// this batch's own accrued state (it settled).
+    fn record_terminal(&mut self, position: Position) {
+        self.responses += 1;
+        self.poison.remove(&position);
+        self.last_fail_responses.remove(&position);
+        self.ambiguous.remove(&position);
+    }
+
+    /// Record a retryable failure (429/502/503/504) for a batch. Returns
+    /// `Some(flags)` when the poison budget is exhausted and the batch must be
+    /// quarantined `retry_exhausted`; `None` keeps retrying.
+    fn record_retryable(&mut self, position: Position) -> Option<u32> {
+        match self.last_fail_responses.get(&position).copied() {
+            // First failure: no previous failure to compare against; no accrual.
+            None => {
+                self.last_fail_responses.insert(position, self.responses);
+                self.poison.entry(position).or_insert(0);
+            }
+            Some(last) => {
+                if self.responses > last {
+                    *self.poison.entry(position).or_insert(0) += 1;
+                    self.last_fail_responses.insert(position, self.responses);
+                }
+            }
+        }
+        self.exhausted(position)
+    }
+
+    /// Record an ambiguous attempt (transport error, timeout, lost reply) for a
+    /// batch. Tracked only for the `possibly_in_sink` flag; ambiguity is not
+    /// evidence the batch itself is failing, so it never accrues poison.
+    fn record_ambiguous(&mut self, position: Position) -> Option<u32> {
+        self.ambiguous.insert(position);
+        self.exhausted(position)
+    }
+
+    fn exhausted(&self, position: Position) -> Option<u32> {
+        if self.poison.get(&position).copied().unwrap_or(0) >= self.max_poison {
+            let mut flags = 0;
+            if self.ambiguous.contains(&position) {
+                flags |= FLAG_AMBIGUOUS_ATTEMPT | FLAG_POSSIBLY_IN_SINK;
+            }
+            Some(flags)
+        } else {
+            None
+        }
+    }
+}
+
+/// Mutable per-run consumer state: aggregate stats plus the retry-evidence
+/// tracker. Bundled so the dispatch helpers stay under the argument budget and
+/// later slices can add per-tenant state alongside them.
+struct Run {
+    stats: ConsumerStats,
+    retry: RetryEvidence,
+}
+
+/// One safe quarantine-transition diagnostic, written once per terminal
+/// outcome. Names the signal, the numeric tenant, the position, the reason
+/// class and (for a partial) the raw rejected count. It never contains payload
+/// bytes or sink body text.
+fn quarantine_diagnostic(
+    signal: Signal,
+    tenant: u64,
+    position: Position,
+    reason: &str,
+    rejected: Option<u64>,
+) {
+    match rejected {
+        Some(n) => eprintln!(
+            "observe consumer {}: quarantined tenant={} position={} reason={} rejected={}",
+            signal.name(),
+            tenant,
+            position,
+            reason,
+            n
+        ),
+        None => eprintln!(
+            "observe consumer {}: quarantined tenant={} position={} reason={} rejected=none",
+            signal.name(),
+            tenant,
+            position,
+            reason
+        ),
+    }
 }
 
 /// One batch's handling result.
@@ -320,9 +472,6 @@ enum Step {
     /// settle to the bounded pending set and advance past the row, so it is
     /// never re-read for dispatch (C11: no redispatch after a known outcome).
     Defer(PendingSettle),
-    /// Fail closed: a partial/permanent/corrupt batch was preserved (held) and
-    /// this signal's consumer stops, so nothing is blindly replayed.
-    Stop,
     /// The partition faulted (commit ambiguous) during a settle: park this
     /// signal until restart. The other signal's consumer is unaffected.
     Park,
@@ -336,9 +485,6 @@ struct PendingSettle {
     position: Position,
     batch_id: [u8; 16],
     settlement: Settlement,
-    /// Terminal outcomes (partial/permanent/corrupt) still fail closed in S2
-    /// once settled; S3 replaces the stop with quarantine-and-continue.
-    terminal: bool,
 }
 
 /// Bounded FIFO of known outcomes awaiting a successful settle.
@@ -388,8 +534,6 @@ enum Drain {
     Retry(Duration),
     /// A settle faulted the partition (commit ambiguous): park the signal.
     Faulted,
-    /// A terminal (partial/permanent/corrupt) settle completed: fail closed.
-    TerminalSettled,
 }
 
 /// Non-faulting settle refusals (the partition stays live): retry only the
@@ -402,11 +546,10 @@ fn is_non_faulting(kind: LogErrorKind) -> bool {
 }
 
 /// Count a completed settlement. `retired` only for an accepted batch whose
-/// row was deleted; every other (quarantine) outcome is a preserved terminal
-/// batch.
+/// row was deleted; every other (quarantine) outcome is a retained batch.
 fn record_settle(stats: &mut ConsumerStats, result: Settled, settlement: Settlement) {
     if settlement.outcome.is_quarantine() {
-        stats.terminal_held += 1;
+        stats.quarantined += 1;
     } else if result == Settled::Deleted {
         stats.retired += 1;
     }
@@ -418,28 +561,20 @@ async fn drain_pending(
     log: &Arc<SqliteLog>,
     pending: &mut PendingSet,
     signal: Signal,
-    stats: &mut ConsumerStats,
     cfg: &ConsumerConfig,
     settle_backoff: &mut Duration,
+    run: &mut Run,
 ) -> Drain {
     while let Some(entry) = pending.front() {
-        let (position, batch_id, settlement, terminal) = (
-            entry.position,
-            entry.batch_id,
-            entry.settlement,
-            entry.terminal,
-        );
+        let (position, batch_id, settlement) = (entry.position, entry.batch_id, entry.settlement);
         match settle(log, position, batch_id, settlement).await {
             Ok(result) => {
-                record_settle(stats, result, settlement);
+                record_settle(&mut run.stats, result, settlement);
                 pending.pop();
                 *settle_backoff = cfg.backoff_min;
-                if terminal {
-                    return Drain::TerminalSettled;
-                }
             }
             Err(e) if is_non_faulting(e.kind) => {
-                stats.settle_retries += 1;
+                run.stats.settle_retries += 1;
                 eprintln!(
                     "observe consumer {}: settle refused ({:?}); retrying only the settle",
                     signal.name(),
@@ -450,7 +585,7 @@ async fn drain_pending(
                 return Drain::Retry(wait);
             }
             Err(e) => {
-                stats.log_errors += 1;
+                run.stats.log_errors += 1;
                 eprintln!(
                     "observe consumer {}: settle faulted ({:?}); parking until restart",
                     signal.name(),
@@ -483,13 +618,13 @@ async fn process(
     sink_url: &str,
     cfg: &ConsumerConfig,
     batch: &StoredBatch,
-    stats: &mut ConsumerStats,
+    run: &mut Run,
 ) -> Step {
     // Held batches are retained, never sent and never retired. Advancing
     // strictly past them (`position + 1`) loses nothing: they stay in the log
     // and retirement excludes held rows.
     if batch.state == BatchState::Held {
-        stats.held_skipped += 1;
+        run.stats.held_skipped += 1;
         return Step::Advance(batch.position + 1);
     }
     // A batch settled in a prior run (crash replay of a quarantine, or a
@@ -507,11 +642,11 @@ async fn process(
             // A failed hold must not advance the cursor.
             match hold_authority(log, batch.tenant, batch.credential).await {
                 Ok(_) => {
-                    stats.revoked_held += 1;
+                    run.stats.revoked_held += 1;
                     return Step::Advance(batch.position + 1);
                 }
                 Err(e) => {
-                    stats.log_errors += 1;
+                    run.stats.log_errors += 1;
                     eprintln!("observe consumer {}: hold failed: {e:?}", signal.name());
                     return Step::Block(None);
                 }
@@ -519,7 +654,7 @@ async fn process(
         }
         Err(e) => {
             // Indeterminate authority read: do not send, do not drop.
-            stats.authority_errors += 1;
+            run.stats.authority_errors += 1;
             eprintln!(
                 "observe consumer {}: authority recheck failed: {e:?}",
                 signal.name()
@@ -531,17 +666,13 @@ async fn process(
     // Decode the sanitized envelope; a corrupt batch is never sent downstream.
     let stored = match stored::decode(&batch.payload) {
         Ok(s) => s,
-        Err(e) => {
-            stats.corrupt += 1;
-            eprintln!(
-                "observe consumer {}: corrupt batch {}: {e:?}",
-                signal.name(),
-                batch.position
-            );
-            // Preserve and fail closed: settle the corrupt batch so it is
-            // never re-dispatched, never retired. A corrupt batch is never
-            // sent downstream.
-            return settle_known(log, batch, Settlement::corrupt(), true, signal, stats).await;
+        Err(_) => {
+            run.stats.corrupt += 1;
+            // Quarantine the corrupt batch: settle it so it is never
+            // re-dispatched, never retired, and continue in order. A corrupt
+            // batch is never sent downstream.
+            quarantine_diagnostic(signal, batch.tenant, batch.position, "corrupt", None);
+            return settle_known(log, batch, Settlement::corrupt(), signal, run).await;
         }
     };
 
@@ -554,7 +685,7 @@ async fn process(
         {
             Ok(r) => r,
             Err(e) => {
-                stats.log_errors += 1;
+                run.stats.log_errors += 1;
                 eprintln!(
                     "observe consumer {}: identity stamp failed for batch {}: {e:?}",
                     signal.name(),
@@ -576,97 +707,125 @@ async fn process(
     .await
     {
         Outcome::Success => {
-            stats.dispatched += 1;
-            settle_known(log, batch, Settlement::accepted(), false, signal, stats).await
+            run.stats.dispatched += 1;
+            run.retry.record_terminal(batch.position);
+            settle_known(log, batch, Settlement::accepted(), signal, run).await
         }
         Outcome::Partial { rejected } => {
-            // Terminal: never retried. The rejected count is surfaced.
-            stats.dispatched += 1;
-            stats.partial += 1;
-            eprintln!(
-                "observe consumer {}: batch {} partial success ({} rejected)",
-                signal.name(),
+            // Terminal: never retried, never bisected (the OTLP partial
+            // contract). The raw rejected count is surfaced and stored;
+            // failed-record IDs are never invented.
+            run.stats.dispatched += 1;
+            run.stats.partial += 1;
+            run.retry.record_terminal(batch.position);
+            quarantine_diagnostic(
+                signal,
+                batch.tenant,
                 batch.position,
-                rejected
+                "partial",
+                Some(rejected as u64),
             );
             settle_known(
                 log,
                 batch,
                 Settlement::partial(rejected as u64),
-                true,
                 signal,
-                stats,
+                run,
             )
             .await
         }
         Outcome::Permanent { status } => {
-            stats.permanent += 1;
-            eprintln!(
-                "observe consumer {}: batch {} permanently rejected (HTTP {status})",
-                signal.name(),
-                batch.position
-            );
-            settle_known(
-                log,
-                batch,
-                Settlement::rejected(status),
-                true,
-                signal,
-                stats,
-            )
-            .await
+            run.stats.permanent += 1;
+            run.retry.record_terminal(batch.position);
+            quarantine_diagnostic(signal, batch.tenant, batch.position, "rejected", None);
+            settle_known(log, batch, Settlement::rejected(status), signal, run).await
         }
         Outcome::Retryable {
             status,
             retry_after,
         } => {
-            stats.retryable += 1;
+            run.stats.retryable += 1;
             eprintln!(
                 "observe consumer {}: batch {} retryable (HTTP {status})",
                 signal.name(),
                 batch.position
             );
-            Step::Block(retry_after)
+            match run.retry.record_retryable(batch.position) {
+                None => Step::Block(retry_after),
+                Some(flags) => {
+                    // Retry budget exhausted (C13): quarantine, never retried
+                    // again.
+                    quarantine_diagnostic(
+                        signal,
+                        batch.tenant,
+                        batch.position,
+                        "retry_exhausted",
+                        None,
+                    );
+                    settle_known(
+                        log,
+                        batch,
+                        Settlement::retry_exhausted(Some(status), flags),
+                        signal,
+                        run,
+                    )
+                    .await
+                }
+            }
         }
         Outcome::Ambiguous => {
-            stats.ambiguous += 1;
+            run.stats.ambiguous += 1;
             eprintln!(
                 "observe consumer {}: batch {} outcome ambiguous",
                 signal.name(),
                 batch.position
             );
-            Step::Block(None)
+            match run.retry.record_ambiguous(batch.position) {
+                None => Step::Block(None),
+                Some(flags) => {
+                    quarantine_diagnostic(
+                        signal,
+                        batch.tenant,
+                        batch.position,
+                        "retry_exhausted",
+                        None,
+                    );
+                    settle_known(
+                        log,
+                        batch,
+                        Settlement::retry_exhausted(None, flags),
+                        signal,
+                        run,
+                    )
+                    .await
+                }
+            }
         }
     }
 }
 
-/// Settle one known outcome (accepted or terminal) scoped to
-/// `(position, batch_id)`. On success it advances past the row (and, for a
-/// terminal outcome, fails closed — S3 replaces the stop with
-/// quarantine-and-continue). A non-faulting refusal defers the settle so it is
-/// retried alone (never a redispatch); a fault parks the signal.
+/// Settle one known outcome (accepted or quarantine) scoped to
+/// `(position, batch_id)`. On success it advances past the row: an accepted
+/// batch is retired, a quarantine is retained and the consumer continues with
+/// the next eligible batch (C12). A non-faulting refusal defers the settle so
+/// it is retried alone (never a redispatch); a fault parks the signal.
 async fn settle_known(
     log: &Arc<SqliteLog>,
     batch: &StoredBatch,
     settlement: Settlement,
-    terminal: bool,
     signal: Signal,
-    stats: &mut ConsumerStats,
+    run: &mut Run,
 ) -> Step {
     match settle(log, batch.position, batch.batch_id, settlement).await {
         Ok(result) => {
-            record_settle(stats, result, settlement);
-            if terminal {
-                Step::Stop
-            } else {
-                Step::Advance(batch.position + 1)
-            }
+            record_settle(&mut run.stats, result, settlement);
+            Step::Advance(batch.position + 1)
         }
         Err(e) if is_non_faulting(e.kind) => {
             // Delivered but not settled: defer the settle (bounded pending
             // set), advance past the row so it is never re-read for dispatch,
             // and retry only the settle with backoff.
-            stats.settle_retries += 1;
+            run.stats.settle_retries += 1;
             eprintln!(
                 "observe consumer {}: settle refused for batch {} ({:?}); retrying only the settle",
                 signal.name(),
@@ -677,11 +836,10 @@ async fn settle_known(
                 position: batch.position,
                 batch_id: batch.batch_id,
                 settlement,
-                terminal,
             })
         }
         Err(e) => {
-            stats.log_errors += 1;
+            run.stats.log_errors += 1;
             eprintln!(
                 "observe consumer {}: settle faulted for batch {} ({:?}); parking until restart",
                 signal.name(),
@@ -979,6 +1137,18 @@ mod tests {
         };
         assert_eq!(rejected_count(&traces.encode_to_vec()), Some(5));
         assert_eq!(rejected_count(&[]), None);
+
+        // A zero-reject warning (partial_success present, rejected=0, with an
+        // error message) must decode as `Some(0)`, which `classify` maps to
+        // `Outcome::Success` (accepted) — never a fabricated partial, and the
+        // warning text is never read or stored.
+        let zero = ExportLogsServiceResponse {
+            partial_success: Some(ExportLogsPartialSuccess {
+                rejected_log_records: 0,
+                error_message: "store accepted everything, non-fatal warning".into(),
+            }),
+        };
+        assert_eq!(rejected_count(&zero.encode_to_vec()), Some(0));
     }
 
     #[test]
@@ -1068,5 +1238,90 @@ mod tests {
             1
         );
         assert_eq!(attrs.iter().filter(|kv| kv.key == RECORD_ID_KEY).count(), 1);
+    }
+
+    #[test]
+    fn backoff_grows_from_floor_and_caps() {
+        let floor = Duration::from_millis(50);
+        let max = Duration::from_millis(400);
+        let mut b = floor;
+        b = grow_backoff(b, max);
+        assert_eq!(b, Duration::from_millis(100));
+        b = grow_backoff(b, max);
+        assert_eq!(b, Duration::from_millis(200));
+        b = grow_backoff(b, max);
+        assert_eq!(b, Duration::from_millis(400));
+        b = grow_backoff(b, max);
+        assert_eq!(b, Duration::from_millis(400), "growth caps at max");
+    }
+
+    #[test]
+    fn poison_accrues_only_after_intervening_success() {
+        let mut r = RetryEvidence::new(8);
+        // First retryable failure: no previous failure, no accrual.
+        assert_eq!(r.record_retryable(1), None);
+        // A retry with no intervening success (store outage): no accrual.
+        assert_eq!(r.record_retryable(1), None);
+        assert_eq!(r.record_retryable(1), None);
+        // A different batch reaches a terminal response: evidence the store is
+        // up. The next retryable failure of batch 1 now accrues.
+        r.record_terminal(2);
+        assert_eq!(r.record_retryable(1), None); // poison 1
+                                                 // Six more (success then failure) pairs bring poison to 7.
+        for _ in 0..6 {
+            r.record_terminal(2);
+            assert_eq!(r.record_retryable(1), None);
+        }
+        // One final intervening success + failure hits the budget: exhausted,
+        // with no ambiguity flags (no ambiguous attempt).
+        r.record_terminal(2);
+        assert_eq!(r.record_retryable(1), Some(0));
+    }
+
+    #[test]
+    fn store_outage_never_accrues_poison() {
+        let mut r = RetryEvidence::new(8);
+        // A batch that keeps failing with no intervening terminal response
+        // (a store outage) never exhausts, however many failures accumulate.
+        for _ in 0..100 {
+            assert_eq!(r.record_retryable(1), None);
+        }
+    }
+
+    #[test]
+    fn ambiguous_attempt_flags_possibly_in_sink_on_exhaustion() {
+        let mut r = RetryEvidence::new(2);
+        assert_eq!(r.record_retryable(1), None); // first failure
+        assert_eq!(r.record_ambiguous(1), None); // ambiguous, no poison accrual
+        r.record_terminal(2); // intervening success
+        assert_eq!(r.record_retryable(1), None); // poison 1
+        r.record_terminal(2);
+        let flags = r.record_retryable(1).expect("budget exhausted");
+        assert_ne!(flags & FLAG_POSSIBLY_IN_SINK, 0);
+        assert_ne!(flags & FLAG_AMBIGUOUS_ATTEMPT, 0);
+    }
+
+    #[test]
+    fn ambiguous_alone_never_exhausts() {
+        let mut r = RetryEvidence::new(2);
+        // Only ambiguous attempts (no retryable failures): never exhausts,
+        // because ambiguity is not evidence of batch poison.
+        for _ in 0..100 {
+            assert_eq!(r.record_ambiguous(1), None);
+        }
+    }
+
+    #[test]
+    fn terminal_response_clears_own_poison_state() {
+        let mut r = RetryEvidence::new(2);
+        r.record_terminal(2); // responses = 1
+        assert_eq!(r.record_retryable(1), None); // first failure
+        r.record_terminal(2); // responses = 2
+        assert_eq!(r.record_retryable(1), None); // poison 1
+                                                 // Batch 1 recovers with a terminal response: its poison state clears.
+        r.record_terminal(1);
+        // A fresh failure starts over with no poison and no ambiguous flag.
+        assert_eq!(r.record_retryable(1), None);
+        assert_eq!(r.poison.get(&1).copied(), Some(0));
     }
 }
