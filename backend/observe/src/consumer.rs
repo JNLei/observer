@@ -1030,14 +1030,16 @@ impl Orphans {
             .count()
     }
 
-    /// Whether one of a tenant's lanes has an outstanding orphan blocking its
-    /// head. An orphan is always the lane's head (FIFO: the cursor never
-    /// advances past it), so a blocked lane is ineligible while the other lane
-    /// proceeds (work-conserving).
-    fn lane_has_orphan(&self, tenant: TenantId, lane: usize) -> bool {
+    /// Whether `position` is an outstanding orphan for `tenant`, identified by
+    /// its **position**, not by the lane it was dispatched from (N2). After an
+    /// outage re-floor a live-lane orphan's row moves into the old-lane range,
+    /// so the blocked head must be found by position; a lane-label check would
+    /// leave the former lane reading the orphan as a fresh candidate and
+    /// `begin_attempts` would then refuse the whole tick with `Conflict`.
+    fn position_orphaned(&self, tenant: TenantId, position: Position) -> bool {
         self.by_attempt
             .values()
-            .any(|e| e.b.tenant == tenant && e.b.lane == lane)
+            .any(|e| e.b.tenant == tenant && e.b.position == position)
     }
 
     fn get(&self, id: &AttemptId) -> Option<&OrphanEntry> {
@@ -1865,48 +1867,44 @@ async fn fill(ctx: &Ctx<'_>, run: &mut Run, sched: &mut Sched, limit: usize) -> 
 
         // Read each lane's head. The old lane is rows `(old_after, floor]`; the
         // live lane is rows `(max(live_after, floor), ∞)`, so the two never
-        // overlap and the same row is never dispatched twice. An orphan-blocked
-        // lane (B2) has its head skipped: the orphan blocks only its own lane,
-        // so the other lane proceeds while FIFO within each lane is preserved.
-        let old_head = if sched.orphans.lane_has_orphan(tenant, LANE_OLD) {
-            Vec::new()
-        } else {
+        // overlap and the same row is never dispatched twice.
+        let old_head =
             match read_open_head(ctx.log, tenant, old_after, ctx.cfg.read_page_bytes).await {
                 Ok(h) => h,
                 Err(_) => {
                     run.stats.log_errors += 1;
                     continue;
                 }
+            };
+        let live_head = match read_open_head(
+            ctx.log,
+            tenant,
+            live_after.max(floor),
+            ctx.cfg.read_page_bytes,
+        )
+        .await
+        {
+            Ok(h) => h,
+            Err(_) => {
+                run.stats.log_errors += 1;
+                continue;
             }
         };
-        let live_head = if sched.orphans.lane_has_orphan(tenant, LANE_LIVE) {
-            Vec::new()
-        } else {
-            match read_open_head(
-                ctx.log,
-                tenant,
-                live_after.max(floor),
-                ctx.cfg.read_page_bytes,
-            )
-            .await
-            {
-                Ok(h) => h,
-                Err(_) => {
-                    run.stats.log_errors += 1;
-                    continue;
-                }
-            }
-        };
-        // Exclude any head whose known outcome is still pending a local settle
-        // (B2): after a re-floor a deferred live-lane row can fall into the old
-        // lane's range, and it must never be re-read for dispatch while its
-        // settle is outstanding (drain_pending settles it next tick).
-        let old_batch = old_head
-            .into_iter()
-            .find(|b| b.tenant_seq <= floor && !sched.pending.contains(b.position));
-        let live_batch = live_head
-            .into_iter()
-            .find(|b| !sched.pending.contains(b.position));
+        // Exclude, without advancing the cursor, any head whose position is an
+        // outstanding orphan (B2/N2): an orphan blocks only its own head row,
+        // found by position so a re-floored live-lane orphan blocks the old
+        // lane's head without freezing the former lane, and the other lane
+        // proceeds. Also exclude any head whose known outcome is still pending
+        // a local settle (drain_pending settles it next tick).
+        let old_batch = old_head.into_iter().find(|b| {
+            b.tenant_seq <= floor
+                && !sched.pending.contains(b.position)
+                && !sched.orphans.position_orphaned(tenant, b.position)
+        });
+        let live_batch = live_head.into_iter().find(|b| {
+            !sched.pending.contains(b.position)
+                && !sched.orphans.position_orphaned(tenant, b.position)
+        });
 
         let (batch, lane) = match (old_batch, live_batch) {
             (Some(o), Some(l)) => {
@@ -2434,13 +2432,28 @@ async fn handle_result(
                                 return Flow::Park;
                             }
                         }
-                        Outcome::Ambiguous { connect: false } => {
-                            let _ = run.retry.record_ambiguous(position);
-                            admit_orphan(sched, ctx.cfg, id, b);
-                        }
-                        Outcome::Ambiguous { connect: true } => {
-                            if let Release::Fault = release_attempt(ctx, run, sched, id, b).await {
-                                return Flow::Park;
+                        Outcome::Ambiguous { connect } => {
+                            // First ambiguity during the outage probe: durably
+                            // mark the batch (S4b) before it is released
+                            // (connect refusal) or re-admitted as an orphan
+                            // (lost reply), identical to the normal path, so a
+                            // later revoke or crash keeps the flags (C17/G1).
+                            let (first, _exhausted) = run.retry.record_ambiguous(position);
+                            if first {
+                                let s = sched
+                                    .tenants
+                                    .entry(tenant)
+                                    .or_insert_with(|| TenantSched::new(0));
+                                s.pending_mark = Some(PendingMark { position, batch_id });
+                            }
+                            if connect {
+                                if let Release::Fault =
+                                    release_attempt(ctx, run, sched, id, b).await
+                                {
+                                    return Flow::Park;
+                                }
+                            } else {
+                                admit_orphan(sched, ctx.cfg, id, b);
                             }
                         }
                         _ => {}
@@ -2454,10 +2467,10 @@ async fn handle_result(
                 until: Instant::now() + backoff,
                 backoff,
             };
-            if matches!(outcome, Outcome::Ambiguous { .. }) {
-                // The tenant may have been held out of the open set while this
-                // probe was in flight; recreate (or reuse) its state so the
-                // held row is still marked (C17/G1).
+            // Legacy mode has no attempt identity; still mark a held row that
+            // went ambiguous during the probe so the flags survive (C17/G1).
+            // Probe mode marked the first ambiguity inline above.
+            if !probe && matches!(outcome, Outcome::Ambiguous { .. }) {
                 let s = sched
                     .tenants
                     .entry(tenant)

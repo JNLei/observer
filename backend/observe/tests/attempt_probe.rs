@@ -16,7 +16,9 @@ use std::time::{Duration, Instant};
 
 use common::attempt_sink::{AttemptPhase, AttemptSink, SinkMode};
 use common::*;
-use observer_ingest_log::{AttemptId, IngestLog, SqliteLog};
+use observer_ingest_log::{
+    AttemptId, IngestLog, SqliteLog, FLAG_AMBIGUOUS_ATTEMPT, FLAG_POSSIBLY_IN_SINK,
+};
 use observer_observe::{
     authority::{Action, Capture, CredentialConfig, Key, TenantConfig},
     consumer::{self, AttemptAccounting, ConsumerConfig, Signal},
@@ -392,11 +394,9 @@ async fn test_066_in_process_attempt_probe() {
         "outstanding peak {} not near-saturated (>=10) within bound (<=12)",
         stats.outstanding_peak
     );
-    assert!(
-        stats.overflow_peak > 0,
-        "overflow never engaged: {}",
-        stats.overflow_peak
-    );
+    // Overflow and the full 12-outstanding bound are proven deterministically
+    // in the pressure subcase (N1), not here: in this six-tenant scenario
+    // overflow is incidental and timing-dependent, so it is not asserted.
     assert!(
         sample.max_attempts >= 10 && sample.max_attempts <= 12,
         "sampled max attempts {} not near-saturated",
@@ -539,6 +539,210 @@ async fn test_066_pressure_outstanding_12() {
         "sampled max attempts {}",
         sample.max_attempts
     );
+}
+
+// ---------------------------------------------------------------------------
+// N2 (Q5a): after an outage re-floor, an orphaned live-lane row moves into the
+// old-lane range. It must block only its own head (by position), never stall
+// the whole signal, and unrelated tenants must keep making progress while the
+// orphan stays unresolved — no conflicting begin loop, no bypass, and a safe
+// drain once the orphan resolves.
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn test_066_refloor_orphan_progress() {
+    let dir = TempDir::new();
+    let p = provision(&dir.0, Capture::Full);
+    let (port, app) = spawn(&dir.0, Config::default()).await;
+
+    let u = provision_tenant(&app, &p.owner_token, "u").await;
+    let v = provision_tenant(&app, &p.owner_token, "v").await;
+    let w = provision_tenant(&app, &p.owner_token, "w").await;
+
+    let sink = AttemptSink::spawn().await;
+    // Hang long enough that the orphan stays unresolved through the whole
+    // re-floor + progress window (deterministic, not timing-marginal).
+    sink.set_max_handle_ms(2500).await;
+
+    // Seed every tenant so each is discovered with a delivered first row.
+    let mut seq = 0u64;
+    for (tok, _) in [(&p.token, "alpha"), (&u.0, "u"), (&v.0, "v"), (&w.0, "w")] {
+        ingest_n(port, tok, 1, &mut seq);
+    }
+
+    let probe_addr: SocketAddr = format!("127.0.0.1:{}", sink.probe_port()).parse().unwrap();
+    let cfg = probe_cfg(probe_addr);
+    let url = format!("http://127.0.0.1:{}/v1/logs", sink.http_port());
+    let (tx, rx) = watch::channel(false);
+    let consumer = tokio::spawn(consumer::run(
+        Signal::Logs,
+        app.logs().clone(),
+        app.authority().clone(),
+        url,
+        cfg,
+        rx,
+    ));
+
+    // All four seeds deliver.
+    wait_for(
+        || async { sink.deliveries_for("alpha").await == 1 && sink.deliveries_for("w").await == 1 },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    // alpha's next row is ingested after discovery: it lands in the live lane
+    // and hangs, becoming a live-lane orphan.
+    sink.set_mode("alpha", SinkMode::Hang).await;
+    ingest_n(port, &p.token, 1, &mut seq);
+    wait_for(
+        || async { sink.attempts_for("alpha").await == 2 },
+        Duration::from_secs(5),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(150)).await; // request timed out -> orphan
+
+    // u and v return 503 (store-wide outage), recover, and re-floor on their
+    // full success: alpha's live-lane orphan row now sits in the old-lane
+    // range.
+    sink.set_mode("u", SinkMode::Serve503).await;
+    sink.set_mode("v", SinkMode::Serve503).await;
+    ingest_n(port, &u.0, 1, &mut seq);
+    ingest_n(port, &v.0, 1, &mut seq);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    sink.set_mode("u", SinkMode::Ok).await;
+    sink.set_mode("v", SinkMode::Ok).await;
+    wait_for(
+        || async { sink.deliveries_for("u").await == 2 && sink.deliveries_for("v").await == 2 },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    // While alpha's orphan is still unresolved (max_handle 2500 ms), w must
+    // make independent progress: 5 fresh rows deliver well inside the orphan's
+    // hang window. The old behaviour stalled the whole signal on a begin-loop
+    // Conflict until the orphan aborted.
+    let t_w = Instant::now();
+    ingest_n(port, &w.0, 5, &mut seq);
+    wait_for(
+        || async { sink.deliveries_for("w").await == 6 },
+        Duration::from_millis(1500),
+    )
+    .await;
+    assert!(
+        t_w.elapsed() < Duration::from_millis(1500),
+        "w made no progress while the orphan was unresolved"
+    );
+
+    // No bypass: alpha's orphan row is still unresolved (2 attempts, 1
+    // delivery), and w's rows were not duplicated or overlapped.
+    assert_eq!(sink.attempts_for("alpha").await, 2, "alpha orphan bypassed");
+    assert_eq!(sink.deliveries_for("alpha").await, 1);
+
+    // Safe drain: once alpha goes ok, its orphan aborts, is redelivered exactly
+    // once, and the durable attempt set then drains to empty (measured after
+    // the abort so the bound is the settle drain, not the remaining hang).
+    sink.set_mode("alpha", SinkMode::Ok).await;
+    wait_for(
+        || async { sink.deliveries_for("alpha").await == 2 },
+        Duration::from_secs(6),
+    )
+    .await;
+    let t_drain = Instant::now();
+    let recovery = wait_empty(&app, t_drain, RECOVERY_BOUND).await;
+
+    let _ = tx.send(true);
+    let stats = consumer.await.unwrap();
+
+    let snap = sink.snapshot().await;
+    assert!(
+        snap.delivered.values().all(|v| v.len() == 1),
+        "duplicate delivery"
+    );
+    assert_eq!(stats.faulted, 0, "no park expected");
+    assert!(recovery < RECOVERY_BOUND, "drain {recovery:?}");
+}
+
+// ---------------------------------------------------------------------------
+// m3: a first ambiguity during the outage probe (Probing state) must get the
+// same durable `AMBIGUOUS_ATTEMPT | POSSIBLY_IN_SINK` mark before any release
+// or retry. A single Hang tenant orphans its first row (normal path), then the
+// outage half-open probe dispatches the second row and loses its reply; the
+// second row's first ambiguity happens inside Probing.
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn test_066_probing_ambiguous_mark() {
+    let dir = TempDir::new();
+    let p = provision(&dir.0, Capture::Full);
+    let (port, app) = spawn(&dir.0, Config::default()).await;
+    let sink = AttemptSink::spawn().await;
+    sink.set_max_handle_ms(10_000).await;
+    sink.set_mode("alpha", SinkMode::Hang).await;
+
+    // Row 1 ingested before the consumer starts: discovery fixes the floor, so
+    // row 1 is the old-lane head.
+    let mut seq = 0u64;
+    ingest_n(port, &p.token, 1, &mut seq);
+
+    let probe_addr: SocketAddr = format!("127.0.0.1:{}", sink.probe_port()).parse().unwrap();
+    let cfg = probe_cfg(probe_addr);
+    let url = format!("http://127.0.0.1:{}/v1/logs", sink.http_port());
+    let (tx, rx) = watch::channel(false);
+    let consumer = tokio::spawn(consumer::run(
+        Signal::Logs,
+        app.logs().clone(),
+        app.authority().clone(),
+        url,
+        cfg,
+        rx,
+    ));
+
+    // Row 1 hangs -> first ambiguity in Normal state -> orphan + outage
+    // (single-tenant, single-lane witness).
+    wait_for(
+        || async { sink.attempts_for("alpha").await == 1 },
+        Duration::from_secs(5),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await; // timeout -> orphan, outage armed
+
+    // Row 2 lands in the live lane while the signal is in outage; the next
+    // half-open probe dispatches it and loses the reply -> first ambiguity in
+    // Probing state.
+    ingest_n(port, &p.token, 1, &mut seq);
+
+    // The durable ambiguity mark must land on row 2 while it is still open
+    // (never settled/retired): the first-ambiguous mark precedes any release
+    // or redispatch.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut row2_flags = 0u32;
+    let mut row2_open = false;
+    while Instant::now() < deadline {
+        let batches = app.logs().read(0, usize::MAX).unwrap();
+        if let Some(b) = batches.iter().find(|b| b.tenant_seq == 2) {
+            row2_flags = b.flags;
+            row2_open = b.outcome.is_none();
+            if row2_flags & FLAG_AMBIGUOUS_ATTEMPT != 0 && row2_flags & FLAG_POSSIBLY_IN_SINK != 0 {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        row2_flags & FLAG_AMBIGUOUS_ATTEMPT != 0,
+        "row 2 ambiguous flag missing: {row2_flags:#x}"
+    );
+    assert!(
+        row2_flags & FLAG_POSSIBLY_IN_SINK != 0,
+        "row 2 possibly-in-sink flag missing: {row2_flags:#x}"
+    );
+    assert!(row2_open, "row 2 settled before the ambiguity mark");
+
+    let _ = tx.send(true);
+    let stats = consumer.await.unwrap();
+    assert_eq!(stats.faulted, 0, "no park expected");
+    // The hang never commits: both rows stay charged as orphans (no release).
+    assert!(!app.logs().attempts().unwrap().is_empty());
 }
 
 // ---------------------------------------------------------------------------
