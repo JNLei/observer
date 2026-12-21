@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use observer_ingest_log::{
     test_payload, Appended, Batch, BatchState, DurabilityClass, Error, ErrorKind, IngestLog,
     Outcome, Position, Result, Settled, Settlement, Stats, StoredBatch, TenantId, TenantSeq,
-    TenantStats, FLAG_INVALID_PARTIAL,
+    TenantStats, FLAG_AMBIGUOUS_ATTEMPT, FLAG_INVALID_PARTIAL, FLAG_POSSIBLY_IN_SINK,
 };
 
 // ---------------------------------------------------------------------------
@@ -177,6 +177,22 @@ impl IngestLog for MemLog {
         } else {
             Ok(Settled::Recorded)
         }
+    }
+
+    fn mark_flags(&self, position: Position, batch_id: &[u8; 16], flags: u32) -> Result<Settled> {
+        let mut s = self.inner.lock().unwrap();
+        let Some(idx) = s
+            .batches
+            .iter()
+            .position(|b| b.position == position && &b.batch_id == batch_id)
+        else {
+            return Ok(Settled::Absent);
+        };
+        if s.batches[idx].outcome.is_some() {
+            return Ok(Settled::AlreadySettled);
+        }
+        s.batches[idx].flags |= flags;
+        Ok(Settled::Recorded)
     }
 
     fn hold_authority(&self, tenant: TenantId, credential: u64) -> Result<u64> {
@@ -344,12 +360,72 @@ fn stats_and_class(log: &dyn IngestLog) {
     assert_eq!(s.syncs, 5, "one commit per append in this sequential test");
 }
 
+/// S4b scoped idempotence (B5): `mark_flags` ORs onto the single unsettled row
+/// keyed by `(position, batch_id)`, never changes a settled row, and marks a
+/// held-but-unsettled row too (the authority-hold value is irrelevant).
+fn mark_flags_scoped(log: &dyn IngestLog) {
+    let a = log.append(common::batch(1, vec![7u8; 8])).unwrap();
+    let wrong = [0xAAu8; 16];
+    // Wrong identity: Absent, nothing written.
+    assert_eq!(
+        log.mark_flags(a.position, &wrong, FLAG_AMBIGUOUS_ATTEMPT)
+            .unwrap(),
+        Settled::Absent
+    );
+    // Unsettled row: Recorded, flags OR'd (idempotent across calls).
+    assert_eq!(
+        log.mark_flags(a.position, &a.batch_id, FLAG_AMBIGUOUS_ATTEMPT)
+            .unwrap(),
+        Settled::Recorded
+    );
+    assert_eq!(
+        log.mark_flags(a.position, &a.batch_id, FLAG_POSSIBLY_IN_SINK)
+            .unwrap(),
+        Settled::Recorded
+    );
+    let got = log.read(0, usize::MAX).unwrap();
+    assert_eq!(got[0].flags, FLAG_AMBIGUOUS_ATTEMPT | FLAG_POSSIBLY_IN_SINK);
+
+    // A settled row is never changed by mark_flags.
+    log.settle(
+        a.position,
+        &a.batch_id,
+        Settlement::retry_exhausted(None, FLAG_POSSIBLY_IN_SINK),
+    )
+    .unwrap();
+    assert_eq!(
+        log.mark_flags(a.position, &a.batch_id, FLAG_INVALID_PARTIAL)
+            .unwrap(),
+        Settled::AlreadySettled
+    );
+    let got = log.read(0, usize::MAX).unwrap();
+    assert_eq!(
+        got[0].flags & FLAG_INVALID_PARTIAL,
+        0,
+        "mark never rewrites a settled row"
+    );
+
+    // A held-but-unsettled row is still marked (auth_hold is irrelevant).
+    let b = log.append(common::batch(1, vec![8u8; 8])).unwrap();
+    log.hold_authority(1, 1).unwrap();
+    assert_eq!(
+        log.mark_flags(b.position, &b.batch_id, FLAG_AMBIGUOUS_ATTEMPT)
+            .unwrap(),
+        Settled::Recorded
+    );
+    let got = log.read(0, usize::MAX).unwrap();
+    assert!(got
+        .iter()
+        .any(|x| { x.position == b.position && x.auth_hold && x.flags == FLAG_AMBIGUOUS_ATTEMPT }));
+}
+
 fn run_contract(make: &dyn Fn() -> Box<dyn IngestLog>) {
     roundtrip(&*make());
     positions_monotonic(&*make());
     tenant_sequence_gap_free(&*make());
     checkpoint_and_retire(&*make());
     stats_and_class(&*make());
+    mark_flags_scoped(&*make());
 }
 
 // ---------------------------------------------------------------------------

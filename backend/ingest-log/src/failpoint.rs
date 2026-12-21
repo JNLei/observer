@@ -54,6 +54,14 @@ pub enum Failpoint {
     /// live, so the S2 consumer retries only the settle and never re-dispatches
     /// after a known sink outcome.
     SettleRejectOnce,
+    /// Inject a non-faulting ambiguity-mark refusal (`Full`) exactly once (or
+    /// the first N times). The partition stays live, so the S4b consumer
+    /// retries only the mark and never re-dispatches the ambiguous batch.
+    MarkRejectOnce,
+    /// Pause after the S4b ambiguity mark commits but before the reply (kill
+    /// window: the flags are durable, the consumer never sees the reply and
+    /// never re-dispatches).
+    MarkAfterCommit,
     /// Pause between the v1→v2 migration's classification and its COMMIT (kill
     /// window: either the whole migration is rolled back or it is complete).
     MigrateBeforeCommit,
@@ -80,6 +88,8 @@ impl Failpoint {
             "sync_error" => Failpoint::SyncError,
             "progress_commit_error" => Failpoint::ProgressCommitError,
             "settle_reject_once" => Failpoint::SettleRejectOnce,
+            "mark_reject_once" => Failpoint::MarkRejectOnce,
+            "mark_after_commit" => Failpoint::MarkAfterCommit,
             "migrate_before_commit" => Failpoint::MigrateBeforeCommit,
             "migrate_after_commit" => Failpoint::MigrateAfterCommit,
             "migrate_v3_before_commit" => Failpoint::MigrateV3BeforeCommit,
@@ -99,6 +109,8 @@ impl Failpoint {
             Failpoint::SyncError => "sync_error",
             Failpoint::ProgressCommitError => "progress_commit_error",
             Failpoint::SettleRejectOnce => "settle_reject_once",
+            Failpoint::MarkRejectOnce => "mark_reject_once",
+            Failpoint::MarkAfterCommit => "mark_after_commit",
             Failpoint::MigrateBeforeCommit => "migrate_before_commit",
             Failpoint::MigrateAfterCommit => "migrate_after_commit",
             Failpoint::MigrateV3BeforeCommit => "migrate_v3_before_commit",
@@ -113,6 +125,7 @@ impl Failpoint {
                 | Failpoint::SyncError
                 | Failpoint::ProgressCommitError
                 | Failpoint::SettleRejectOnce
+                | Failpoint::MarkRejectOnce
         )
     }
 }
@@ -212,6 +225,10 @@ fn trigger(cfg: &FailpointConfig, point: Failpoint) -> Result<()> {
         Failpoint::SettleRejectOnce => Err(Error::new(
             ErrorKind::Full,
             "failpoint: injected settle refusal",
+        )),
+        Failpoint::MarkRejectOnce => Err(Error::new(
+            ErrorKind::Full,
+            "failpoint: injected ambiguity-mark refusal",
         )),
         _ => {
             if let Some(dir) = &cfg.barrier_dir {

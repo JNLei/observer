@@ -33,6 +33,11 @@ default = []
 # with failpoints enabled.
 failpoints = ["observer-ingest-log/failpoints"]
 
+[[bin]]
+name = "consumer-crash-child"
+path = "src/bin/consumer_crash_child.rs"
+required-features = ["failpoints"]
+
 [dev-dependencies]
 flate2 = "1"
 observer-ingest-log = { path = "../ingest-log" }

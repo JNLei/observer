@@ -2072,4 +2072,300 @@ mod failpoint_tests {
         assert_eq!(stats2.retired, 1, "the replayed batch is retired");
         assert!(drained(app2.logs().as_ref()));
     }
+
+    // -----------------------------------------------------------------------
+    // S4b: durable ambiguity (C17′, G1). A first ambiguous reply is durably
+    // marked before the batch is retried or held; a refusal retries only the
+    // mark; a fault parks; the mark is scoped and idempotent.
+    // -----------------------------------------------------------------------
+
+    /// B1: a lost reply marks the ambiguity durably (flags 3); a later revoke
+    /// holds the row without touching the flags, and nothing is sent again.
+    /// The mark-refusal failpoint widens the window between the first send and
+    /// the durable mark so the revoke deterministically lands while the
+    /// consumer is off the network retrying only the mark.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn lost_reply_then_revoke_hold_keeps_flags() {
+        let dir = TempDir::new();
+        let p = provision(&dir.0, Capture::Full);
+        let fp = Some(FailpointConfig::first_n(Failpoint::MarkRejectOnce, 3));
+        let (port, app, serve_handle) = spawn_controlled_fp(&dir.0, fp, None).await;
+        let sink = spawn_sink().await;
+        *sink.mode.lock().await = SinkMode::DropReply;
+        ingest_logs(port, &p.token, 1);
+
+        let mut cfg = settle_cfg();
+        cfg.backoff_min = Duration::from_millis(100);
+        cfg.backoff_max = Duration::from_millis(200);
+
+        let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
+        let (tx, rx) = watch::channel(false);
+        let handle = tokio::spawn(consumer::run(
+            Signal::Logs,
+            app.logs().clone(),
+            app.authority().clone(),
+            url,
+            cfg,
+            rx,
+        ));
+
+        // Wait for the single dispatch (lost reply -> ambiguous, then mark
+        // refusals), then revoke+hold while the mark is still being retried.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while sink.requests.load(Ordering::SeqCst) < 1 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(sink.requests.load(Ordering::SeqCst), 1);
+        let owner = Key::from_token(&p.owner_token).unwrap();
+        app.revoke_and_hold(&owner, &p.tenant, &p.credential_id)
+            .unwrap();
+
+        // The mark eventually lands on the now-held row (auth_hold irrelevant);
+        // the held row is then skipped, never re-sent.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let batches = app.logs().read(0, usize::MAX).unwrap();
+            if batches.len() == 1
+                && batches[0].auth_hold
+                && batches[0].flags & (FLAG_AMBIGUOUS_ATTEMPT | FLAG_POSSIBLY_IN_SINK)
+                    == FLAG_AMBIGUOUS_ATTEMPT | FLAG_POSSIBLY_IN_SINK
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "held row never marked"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let _ = tx.send(true);
+        let stats = handle.await.unwrap();
+
+        let batches = app.logs().read(0, usize::MAX).unwrap();
+        assert_eq!(batches.len(), 1);
+        assert!(batches[0].auth_hold, "revoke must hold the row");
+        assert_eq!(batches[0].outcome, None);
+        assert_eq!(
+            batches[0].flags,
+            FLAG_AMBIGUOUS_ATTEMPT | FLAG_POSSIBLY_IN_SINK
+        );
+        // 0 sends after the revoke.
+        assert_eq!(sink.requests.load(Ordering::SeqCst), 1);
+        assert_eq!(stats.ambiguous, 1);
+        assert!(stats.mark_retries >= 3, "mark must be retried: {stats:?}");
+
+        // Reopen: the durable mark survives, the row stays held.
+        serve_handle.abort();
+        let _ = serve_handle.await;
+        drop(app);
+        let app2 = Arc::new(App::open(&dir.0, Config::default()).unwrap());
+        let reopened = app2.logs().read(0, usize::MAX).unwrap();
+        assert_eq!(reopened.len(), 1);
+        assert!(reopened[0].auth_hold);
+        assert_eq!(reopened[0].outcome, None);
+        assert_eq!(
+            reopened[0].flags,
+            FLAG_AMBIGUOUS_ATTEMPT | FLAG_POSSIBLY_IN_SINK
+        );
+    }
+
+    /// B2: an owned child is SIGKILLed between the durable mark and the retry;
+    /// an offline revoke then reopens and reconciles the hold, and the flags
+    /// survive the crash.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn lost_reply_crash_then_offline_revoke() {
+        let dir = TempDir::new();
+        let p = provision(&dir.0, Capture::Full);
+        let (port, app, serve_handle) = spawn_controlled_fp(&dir.0, None, None).await;
+        ingest_logs(port, &p.token, 1);
+        // Release the exclusive SQLite lock so the crash child can open it.
+        serve_handle.abort();
+        let _ = serve_handle.await;
+        drop(app);
+
+        let barrier = dir.0.join("mark-barrier");
+        std::fs::create_dir_all(&barrier).unwrap();
+        let sink = spawn_sink().await;
+        *sink.mode.lock().await = SinkMode::DropReply;
+        let sink_url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
+
+        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_consumer-crash-child"))
+            .arg(&dir.0)
+            .arg(&sink_url)
+            .arg(&barrier)
+            .spawn()
+            .expect("spawn consumer crash child");
+
+        let marker = barrier.join("mark_after_commit.reached");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !marker.exists() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(marker.exists(), "mark pause failpoint never reached");
+        // Kill between the durable mark and the retry.
+        let _ = child.kill();
+        let _ = child.wait();
+
+        // Offline revoke + reopen: reconcile_holds holds the committed batch
+        // while the ambiguity flags survive the crash.
+        let app2 = Arc::new(App::open(&dir.0, Config::default()).unwrap());
+        let owner = Key::from_token(&p.owner_token).unwrap();
+        app2.revoke_and_hold(&owner, &p.tenant, &p.credential_id)
+            .unwrap();
+
+        let batches = app2.logs().read(0, usize::MAX).unwrap();
+        assert_eq!(batches.len(), 1);
+        assert!(batches[0].auth_hold, "offline revoke must hold the row");
+        assert_eq!(batches[0].outcome, None);
+        assert_eq!(
+            batches[0].flags,
+            FLAG_AMBIGUOUS_ATTEMPT | FLAG_POSSIBLY_IN_SINK,
+            "the durable mark must survive the crash"
+        );
+        // Exactly one send ever (the lost reply); nothing after the crash.
+        assert_eq!(sink.requests.load(Ordering::SeqCst), 1);
+    }
+
+    /// B3: a lost reply marks the ambiguity; a later success landing on an
+    /// authority-held row keeps the ambiguity flags plus the revoked flag (7).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn lost_reply_then_success_on_held() {
+        let dir = TempDir::new();
+        let p = provision(&dir.0, Capture::Full);
+        let fp = Some(FailpointConfig::first_n(Failpoint::SettleRejectOnce, 4));
+        let (port, app) = spawn_with_failpoint(&dir.0, fp, None).await;
+        let sink = spawn_sink().await;
+        // Exactly one lost reply (ambiguous), then a full success.
+        *sink.mode.lock().await = SinkMode::DropFirstThenPartial(0);
+        ingest_logs(port, &p.token, 1);
+
+        let mut cfg = settle_cfg();
+        cfg.backoff_min = Duration::from_millis(50);
+        cfg.backoff_max = Duration::from_millis(100);
+
+        let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
+        let (tx, rx) = watch::channel(false);
+        let handle = tokio::spawn(consumer::run(
+            Signal::Logs,
+            app.logs().clone(),
+            app.authority().clone(),
+            url,
+            cfg,
+            rx,
+        ));
+
+        // Two sends: the lost reply and the success. The accepted settle is now
+        // being refused (SettleRejectOnce), off the network.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while sink.requests.load(Ordering::SeqCst) < 2 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(sink.requests.load(Ordering::SeqCst), 2);
+
+        // Revoke+hold while the accepted settle is still backing off.
+        let owner = Key::from_token(&p.owner_token).unwrap();
+        app.revoke_and_hold(&owner, &p.tenant, &p.credential_id)
+            .unwrap();
+
+        // The settle eventually records accepted+hold with the ambiguity flags
+        // plus the revoked-after-dispatch flag: 1|2|4 == 7.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let batches = app.logs().read(0, usize::MAX).unwrap();
+            if batches.len() == 1
+                && batches[0].outcome == Some(Outcome::Accepted)
+                && batches[0].auth_hold
+            {
+                assert_eq!(
+                    batches[0].flags,
+                    FLAG_AMBIGUOUS_ATTEMPT | FLAG_POSSIBLY_IN_SINK | FLAG_REVOKED_AFTER_DISPATCH
+                );
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "settle did not record accepted+hold"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let _ = tx.send(true);
+        let stats = handle.await.unwrap();
+        assert_eq!(
+            sink.requests.load(Ordering::SeqCst),
+            2,
+            "no redispatch: lost reply + success only"
+        );
+        assert_eq!(stats.ambiguous, 1);
+        assert_eq!(stats.dispatched, 1);
+        assert_eq!(stats.retired, 0, "held accepted row is not retired");
+        assert!(stats.settle_retries >= 4);
+    }
+
+    /// B4 (part 1): N ambiguity-mark refusals retry only the mark — never a
+    /// redispatch — and the batch is re-dispatched only once the mark is
+    /// durable.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn mark_reject_once_blocks_redispatch() {
+        let dir = TempDir::new();
+        let p = provision(&dir.0, Capture::Full);
+        let fp = Some(FailpointConfig::first_n(Failpoint::MarkRejectOnce, 3));
+        let (port, app) = spawn_with_failpoint(&dir.0, fp, None).await;
+        let sink = spawn_sink().await;
+        // One lost reply (ambiguous), then a full success on the re-dispatch.
+        *sink.mode.lock().await = SinkMode::DropFirstThenPartial(0);
+        ingest_logs(port, &p.token, 1);
+
+        let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
+        let stats = run_to_drain_cfg(&app, url, settle_cfg()).await;
+
+        // Exactly two sends: the lost reply and, only after the mark is
+        // durable, the re-dispatched success. The three mark refusals never
+        // touched the network.
+        assert_eq!(sink.requests.load(Ordering::SeqCst), 2);
+        assert_eq!(stats.ambiguous, 1);
+        assert_eq!(stats.dispatched, 1);
+        assert_eq!(stats.retired, 1, "the success is retired");
+        assert!(stats.mark_retries >= 3, "mark must be retried: {stats:?}");
+        assert_eq!(stats.faulted, 0);
+        assert!(drained(app.logs().as_ref()));
+    }
+
+    /// B4 (part 2): a commit fault during the ambiguity mark parks only the
+    /// logs consumer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn mark_fault_parks_consumer() {
+        let dir = TempDir::new();
+        let p = provision(&dir.0, Capture::Full);
+        let fp = Some(FailpointConfig::at(Failpoint::ProgressCommitError, 1));
+        let (port, app) = spawn_with_failpoint(&dir.0, fp, None).await;
+        let sink = spawn_sink().await;
+        *sink.mode.lock().await = SinkMode::DropReply;
+        ingest_logs(port, &p.token, 1);
+
+        let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
+        let (_tx, rx) = watch::channel(false);
+        let handle = tokio::spawn(consumer::run(
+            Signal::Logs,
+            app.logs().clone(),
+            app.authority().clone(),
+            url,
+            fast_cfg(),
+            rx,
+        ));
+
+        let stats = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("consumer should park on the mark fault")
+            .unwrap();
+        assert_eq!(stats.faulted, 1, "{stats:?}");
+        assert!(app.logs().stats().faulted, "partition latched faulted");
+        assert_eq!(
+            sink.requests.load(Ordering::SeqCst),
+            1,
+            "one dispatch before the fault"
+        );
+        let batches = app.logs().read(0, usize::MAX).unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].outcome, None);
+    }
 }

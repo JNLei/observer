@@ -516,6 +516,21 @@ pub trait IngestLog: Send + Sync {
         settlement: Settlement,
     ) -> Result<Settled>;
 
+    /// Durably OR `flags` into `delivery_flags` of the single unsettled row at
+    /// `(position, batch_id)` (S4b, C17′). The authority-hold value is
+    /// irrelevant: a held-but-unsettled row is marked too, so ambiguity flags
+    /// survive a revoke that raced the in-flight send.
+    ///
+    /// One transaction on the writer thread:
+    /// * an unsettled row gets `delivery_flags | flags` ([`Settled::Recorded`]);
+    /// * a row already settled is never changed ([`Settled::AlreadySettled`]);
+    /// * a missing `(position, batch_id)` changes nothing ([`Settled::Absent`]).
+    ///
+    /// It never sets `outcome`, never deletes, and never counts as delivery
+    /// progress: it only records, durably, that an attempt may already be in
+    /// flight (a lost reply means the sink may hold the data).
+    fn mark_flags(&self, position: Position, batch_id: &[u8; 16], flags: u32) -> Result<Settled>;
+
     /// Authority hold for one credential (position-free). Sets `auth_hold = 1`
     /// on every not-yet-held row of that credential, whatever its outcome, so
     /// a revocation is orthogonal to settlement. Returns the number of rows

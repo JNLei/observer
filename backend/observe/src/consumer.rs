@@ -191,6 +191,10 @@ pub struct ConsumerStats {
     /// A non-faulting settle refusal was retried (settle-only, never a
     /// redispatch).
     pub settle_retries: u64,
+    /// A non-faulting ambiguity-mark refusal was retried (mark-only, never a
+    /// redispatch, never a cursor skip). The mark is durably retried before the
+    /// ambiguous batch can be re-dispatched (S4b).
+    pub mark_retries: u64,
 }
 
 /// Drain one signal's log into its sink until `shutdown` flips true.
@@ -208,10 +212,12 @@ pub async fn run(
     let mut run = Run {
         stats: ConsumerStats::default(),
         retry: RetryEvidence::new(cfg.max_poison_attempts),
+        pending_mark: None,
     };
     let mut from: Position = 0;
     let mut backoff = cfg.backoff_min;
     let mut settle_backoff = cfg.backoff_min;
+    let mut mark_backoff = cfg.backoff_min;
     let mut pending = PendingSet::new(cfg.pending_settle_max);
     loop {
         if *shutdown.borrow() {
@@ -231,6 +237,26 @@ pub async fn run(
         )
         .await
         {
+            Drain::Cleared => {}
+            Drain::Retry(wait) => {
+                sleep(wait, &mut shutdown).await;
+                continue;
+            }
+            Drain::Faulted => {
+                run.stats.faulted += 1;
+                eprintln!(
+                    "observe consumer {}: partition faulted; parking until restart",
+                    signal.name()
+                );
+                return run.stats;
+            }
+        }
+
+        // S4b: a first-ambiguous batch's flags must be durably marked before it
+        // is re-dispatched or held (a lost reply means the sink may already
+        // hold the data). Retry only the mark, never a redispatch, never a
+        // cursor skip.
+        match drain_pending_mark(&log, &mut run, signal, &cfg, &mut mark_backoff).await {
             Drain::Cleared => {}
             Drain::Retry(wait) => {
                 sleep(wait, &mut shutdown).await;
@@ -385,10 +411,13 @@ impl RetryEvidence {
 
     /// Record a complete success for a batch: the only evidence that the store
     /// is healthy, so later retryable failures of *other* batches accrue
-    /// poison. Also drops this batch's own accrued state (F5).
-    fn record_success(&mut self, position: Position) {
+    /// poison. Also drops this batch's own accrued state (F5) and returns any
+    /// ambiguity flags to carry into the accepted settlement (F2, S4b
+    /// defence-in-depth: the durable mark already holds them, but a settlement
+    /// must never drop them if a mark has not yet landed).
+    fn record_success(&mut self, position: Position) -> u32 {
         self.successes += 1;
-        let _ = self.forget(position);
+        self.forget(position)
     }
 
     /// Record a terminal-but-not-success outcome (partial, permanent, invalid
@@ -439,11 +468,15 @@ impl RetryEvidence {
     }
 
     /// Record an ambiguous attempt (transport error, timeout, lost reply) for a
-    /// batch. Tracked only for the `possibly_in_sink` flag; ambiguity is not
+    /// batch. Returns `(first, exhausted)`: `first` is true the first time the
+    /// batch goes ambiguous, which is exactly when the caller must durably mark
+    /// the ambiguity before the batch can be retried or held (S4b); `exhausted`
+    /// is `Some(flags)` only when the poison budget was already reached, so the
+    /// flags are carried into the `retry_exhausted` settlement. Ambiguity is not
     /// evidence the batch itself is failing, so it never accrues poison.
-    fn record_ambiguous(&mut self, position: Position) -> Option<u32> {
-        self.ambiguous.insert(position);
-        self.exhausted(position)
+    fn record_ambiguous(&mut self, position: Position) -> (bool, Option<u32>) {
+        let first = self.ambiguous.insert(position);
+        (first, self.exhausted(position))
     }
 
     /// When the poison budget is exhausted, the batch is terminal: drop its
@@ -464,6 +497,11 @@ impl RetryEvidence {
 struct Run {
     stats: ConsumerStats,
     retry: RetryEvidence,
+    /// A first-ambiguous batch whose ambiguity flags are not yet durably
+    /// marked. At most one exists (strict in-order single flight): it must be
+    /// marked before the batch is re-dispatched or held, so a revoke race or a
+    /// crash after the lost reply keeps the flags.
+    pending_mark: Option<PendingMark>,
 }
 
 /// One safe quarantine-transition diagnostic, written once per terminal
@@ -522,6 +560,15 @@ struct PendingSettle {
     position: Position,
     batch_id: [u8; 16],
     settlement: Settlement,
+}
+
+/// A first-ambiguous batch whose `AMBIGUOUS_ATTEMPT | POSSIBLY_IN_SINK` flags
+/// have not yet been durably written. The batch is blocked until the mark
+/// lands, so a revoke or a crash after the lost reply keeps the flags.
+#[derive(Debug, Clone, Copy)]
+struct PendingMark {
+    position: Position,
+    batch_id: [u8; 16],
 }
 
 /// Bounded FIFO of known outcomes awaiting a successful settle.
@@ -636,6 +683,56 @@ async fn drain_pending(
     Drain::Cleared
 }
 
+/// Retry only the durable ambiguity mark for a first-ambiguous batch, with
+/// bounded exponential backoff, before any re-dispatch. The mark is a scoped
+/// `delivery_flags` OR: it never sets `outcome`, never deletes and never
+/// advances the cursor, so a refusal retries the mark alone (S4b).
+async fn drain_pending_mark(
+    log: &Arc<SqliteLog>,
+    run: &mut Run,
+    signal: Signal,
+    cfg: &ConsumerConfig,
+    mark_backoff: &mut Duration,
+) -> Drain {
+    let Some(mark) = run.pending_mark else {
+        return Drain::Cleared;
+    };
+    match mark_flags(
+        log,
+        mark.position,
+        mark.batch_id,
+        FLAG_AMBIGUOUS_ATTEMPT | FLAG_POSSIBLY_IN_SINK,
+    )
+    .await
+    {
+        Ok(_) => {
+            run.pending_mark = None;
+            *mark_backoff = cfg.backoff_min;
+            Drain::Cleared
+        }
+        Err(e) if is_non_faulting(e.kind) => {
+            run.stats.mark_retries += 1;
+            eprintln!(
+                "observe consumer {}: ambiguity mark refused ({:?}); retrying only the mark",
+                signal.name(),
+                e.kind
+            );
+            let wait = *mark_backoff;
+            *mark_backoff = (*mark_backoff * 2).min(cfg.backoff_max);
+            Drain::Retry(wait)
+        }
+        Err(e) => {
+            run.stats.log_errors += 1;
+            eprintln!(
+                "observe consumer {}: ambiguity mark faulted ({:?}); parking until restart",
+                signal.name(),
+                e.kind
+            );
+            Drain::Faulted
+        }
+    }
+}
+
 async fn read_page(
     log: &Arc<SqliteLog>,
     from: Position,
@@ -662,6 +759,10 @@ async fn process(
     // and retirement excludes held rows.
     if batch.state == BatchState::Held {
         run.stats.held_skipped += 1;
+        // The batch is held and never dispatched again: drop any accrued
+        // retry/ambiguity evidence (F5). The durable ambiguity flags survive
+        // the hold (S4b), because `hold_authority` never touches flags.
+        let _ = run.retry.forget(batch.position);
         return Step::Advance(batch.position + 1);
     }
     // A batch settled in a prior run (crash replay of a quarantine, or a
@@ -749,8 +850,15 @@ async fn process(
     {
         Outcome::Success => {
             run.stats.dispatched += 1;
-            run.retry.record_success(batch.position);
-            settle_known(log, batch, Settlement::accepted(), signal, run).await
+            let flags = run.retry.record_success(batch.position);
+            settle_known(
+                log,
+                batch,
+                Settlement::accepted().with_flags(flags),
+                signal,
+                run,
+            )
+            .await
         }
         Outcome::Partial { rejected } => {
             // Terminal: never retried, never bisected (the OTLP partial
@@ -855,25 +963,64 @@ async fn process(
                 signal.name(),
                 batch.position
             );
-            match run.retry.record_ambiguous(batch.position) {
-                None => Step::Block(None),
-                Some(flags) => {
-                    quarantine_diagnostic(
-                        signal,
-                        batch.tenant,
-                        batch.position,
-                        "retry_exhausted",
-                        None,
-                    );
-                    settle_known(
-                        log,
-                        batch,
-                        Settlement::retry_exhausted(None, flags),
-                        signal,
-                        run,
-                    )
-                    .await
+            let (first, exhausted) = run.retry.record_ambiguous(batch.position);
+            if let Some(flags) = exhausted {
+                quarantine_diagnostic(
+                    signal,
+                    batch.tenant,
+                    batch.position,
+                    "retry_exhausted",
+                    None,
+                );
+                settle_known(
+                    log,
+                    batch,
+                    Settlement::retry_exhausted(None, flags),
+                    signal,
+                    run,
+                )
+                .await
+            } else if first {
+                // First ambiguous reply: durably mark the ambiguity before the
+                // batch can be re-dispatched or held, so a revoke race or a
+                // crash after the lost reply keeps the flags (S4b). A
+                // non-faulting refusal retries only the mark; a fault parks.
+                match mark_flags(
+                    log,
+                    batch.position,
+                    batch.batch_id,
+                    FLAG_AMBIGUOUS_ATTEMPT | FLAG_POSSIBLY_IN_SINK,
+                )
+                .await
+                {
+                    Ok(_) => Step::Block(None),
+                    Err(e) if is_non_faulting(e.kind) => {
+                        run.stats.mark_retries += 1;
+                        eprintln!(
+                            "observe consumer {}: ambiguity mark refused for batch {} ({:?}); retrying only the mark",
+                            signal.name(),
+                            batch.position,
+                            e.kind
+                        );
+                        run.pending_mark = Some(PendingMark {
+                            position: batch.position,
+                            batch_id: batch.batch_id,
+                        });
+                        Step::Block(None)
+                    }
+                    Err(e) => {
+                        run.stats.log_errors += 1;
+                        eprintln!(
+                            "observe consumer {}: ambiguity mark faulted for batch {} ({:?}); parking until restart",
+                            signal.name(),
+                            batch.position,
+                            e.kind
+                        );
+                        Step::Park
+                    }
                 }
+            } else {
+                Step::Block(None)
             }
         }
     }
@@ -1005,6 +1152,21 @@ async fn settle(
     tokio::task::spawn_blocking(move || log.settle(position, &batch_id, settlement))
         .await
         .map_err(|_| LogError::new(LogErrorKind::Closed, "settle task join failed"))?
+}
+
+/// Durably OR ambiguity flags onto one unsettled batch, scoped to
+/// `(position, batch_id)`. Returns the raw ingest-log error so the caller can
+/// distinguish a non-faulting refusal (retry only the mark) from a fault (park).
+async fn mark_flags(
+    log: &Arc<SqliteLog>,
+    position: Position,
+    batch_id: [u8; 16],
+    flags: u32,
+) -> std::result::Result<Settled, LogError> {
+    let log = log.clone();
+    tokio::task::spawn_blocking(move || log.mark_flags(position, &batch_id, flags))
+        .await
+        .map_err(|_| LogError::new(LogErrorKind::Closed, "mark_flags task join failed"))?
 }
 
 /// Authority-hold one credential (position-free); see [`IngestLog::hold_authority`].
@@ -1435,7 +1597,7 @@ mod tests {
     fn ambiguous_attempt_flags_possibly_in_sink_on_exhaustion() {
         let mut r = RetryEvidence::new(2);
         assert_eq!(r.record_retryable(1, 503), None); // first failure
-        assert_eq!(r.record_ambiguous(1), None); // ambiguous, no poison accrual
+        assert_eq!(r.record_ambiguous(1), (true, None)); // first ambiguous, no accrual
         r.record_success(2); // intervening success
         assert_eq!(r.record_retryable(1, 503), None); // poison 1
         r.record_success(2);
@@ -1453,8 +1615,9 @@ mod tests {
         let mut r = RetryEvidence::new(2);
         // Only ambiguous attempts (no retryable failures): never exhausts,
         // because ambiguity is not evidence of batch poison.
-        for _ in 0..100 {
-            assert_eq!(r.record_ambiguous(1), None);
+        assert_eq!(r.record_ambiguous(1), (true, None));
+        for _ in 0..99 {
+            assert_eq!(r.record_ambiguous(1), (false, None));
         }
     }
 
@@ -1463,7 +1626,7 @@ mod tests {
         let mut r = RetryEvidence::new(8);
         // A lost reply marks the batch ambiguous; a following partial/rejected
         // settlement must carry those flags (F2).
-        assert_eq!(r.record_ambiguous(1), None);
+        assert_eq!(r.record_ambiguous(1), (true, None));
         let flags = r.record_terminal_non_success(1);
         assert_ne!(flags & FLAG_AMBIGUOUS_ATTEMPT, 0);
         assert_ne!(flags & FLAG_POSSIBLY_IN_SINK, 0);
