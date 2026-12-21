@@ -4037,21 +4037,36 @@ async fn f1_stale_held_witness_replaced_by_new_episode() {
         .unwrap();
     wait_delivered(&sink, 3, 10).await;
 
-    // The sink records seq 3's delivery before the consumer's local settle
-    // deletes the row: the 200 lands in the sink ahead of the SQLite settle
-    // that lets the tenant be pruned and re-discovered with a fresh lane
-    // boundary. If episode 2 starts while seq 3 is still only sink-delivered,
-    // the stale `live_floor` keeps seq 4 and seq 5 in the same lane, so the
-    // witness seq 4 blocks seq 5 and it is never attempted (the CI flake "seq 5
-    // not attempted"). Wait for the durable drain so the boundary reset
-    // precedes episode 2.
+    // seq 3's sink delivery can precede its local settle (the 200 lands in the
+    // sink ahead of the SQLite delete), and the tenant prune only happens on
+    // the scheduler's next `sync_tenants` pass — the durable-log `settled()`
+    // check cannot see that pass. Wait for seq 3's durable settle, then drive a
+    // distinct second-tenant sentinel: its batch can only be dispatched through
+    // a fresh `sync_tenants` discovery that, in the same pass, prunes the
+    // now-empty first tenant. The sentinel's delivery is therefore proof the
+    // prune ran, so the stale `live_floor` cannot survive into episode 2 (where
+    // it would put seq 4 and seq 5 in one lane and let the witness block seq 5).
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while !settled(app.logs().as_ref()) && std::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     assert!(
         settled(app.logs().as_ref()),
-        "episode 1 durably settled before episode 2"
+        "episode 1 durably settled before the sentinel"
+    );
+    let (sentinel_token, _) = provision_second_tenant(&app, &p.owner_token, "sentinel").await;
+    ingest_one(port, &sentinel_token, 9000);
+    wait_delivered(&sink, 9000, 10).await;
+    // Drain the sentinel tenant too: its durable settle lets the seq-4
+    // discovery prune it in the same pass that re-floors the first tenant, so
+    // seq 4's failure is still classified single-lane (one tenant eligible).
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !settled(app.logs().as_ref()) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        settled(app.logs().as_ref()),
+        "sentinel durably settled before episode 2"
     );
 
     // Episode 2: a new single-lane witness (seq 4), outage rows 5..10.
