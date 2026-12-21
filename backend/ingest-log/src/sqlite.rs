@@ -29,7 +29,11 @@ use crate::{
 
 /// Minimum linked SQLite version (WAL-reset fix and the WAL contract used here).
 const MIN_SUPPORTED_SQLITE: &str = "3.51.3";
-const FORMAT_VERSION: i64 = 2;
+const FORMAT_VERSION: i64 = 3;
+/// Format version stamped by the v1 → v2 migration. It is always immediately
+/// followed by the v2 → v3 migration on the same open, so it only ever appears
+/// transiently (or after a crash between the two migration transactions).
+const FORMAT_VERSION_V2: i64 = 2;
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 const SCHEMA_SQL: &str = r#"
@@ -74,7 +78,8 @@ CREATE TABLE IF NOT EXISTS checkpoints (
 CREATE TABLE IF NOT EXISTS tenant_usage (
     tenant INTEGER PRIMARY KEY,
     bytes INTEGER NOT NULL DEFAULT 0,
-    seq INTEGER NOT NULL DEFAULT 0
+    seq INTEGER NOT NULL DEFAULT 0,
+    retired INTEGER NOT NULL DEFAULT 0
 );
 "#;
 
@@ -110,8 +115,11 @@ const SETTLE_UPDATE_SQL: &str = "UPDATE batches SET outcome = ?1, outcome_ns = ?
     http_status = ?3, rejected_count = ?4, delivery_flags = delivery_flags | ?5 \
     WHERE pos = ?6 AND batch_id = ?7 AND outcome IS NULL";
 const SETTLE_DELETE_SQL: &str = "DELETE FROM batches WHERE pos = ?1 AND batch_id = ?2";
+/// Reclaim the settled row's bytes and count it as retired in the same
+/// statement (one writer, one IMMEDIATE transaction: the counter can never
+/// drift from the delete).
 const SETTLE_RECLAIM_SQL: &str =
-    "UPDATE tenant_usage SET bytes = MAX(0, bytes - ?1) WHERE tenant = ?2";
+    "UPDATE tenant_usage SET bytes = MAX(0, bytes - ?1), retired = retired + 1 WHERE tenant = ?2";
 const MIGRATE_V1_V2_SQL: &str = r#"
 ALTER TABLE batches ADD COLUMN auth_hold INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE batches ADD COLUMN auth_hold_ns INTEGER;
@@ -468,11 +476,10 @@ impl SqliteLog {
             .map(|s| s.parse().unwrap_or(-1));
         match existing {
             None => {
-                // No `format_version` row: either a fresh v2 file or a v1 file
-                // that crashed after creating its schema but before writing the
-                // meta row. Distinguish by the v2 `outcome` column rather than
-                // stamping a version that the index then contradicts (which
-                // would leave a v1-schema file permanently unopenable by both).
+                // No `format_version` row: either a fresh file or one that
+                // crashed after creating its schema but before writing the meta
+                // row. Distinguish by the v2 `outcome` and v3 `retired` columns
+                // rather than stamping a version that the schema contradicts.
                 let has_outcome: i64 = conn
                     .query_row(
                         "SELECT COUNT(*) FROM pragma_table_info('batches') \
@@ -482,25 +489,42 @@ impl SqliteLog {
                     )
                     .map_err(Error::from_sqlite)?;
                 if has_outcome == 0 {
-                    // v1 schema with missing meta: migrate (atomic, adds the
-                    // columns and stamps the version) instead of partial
-                    // stamping.
+                    // v1 schema with missing meta: migrate v1→v2→v3.
                     migrate_v1_v2(&mut conn, options)?;
+                    migrate_v2_v3(&mut conn, options)?;
                 } else {
-                    conn.execute(
-                        "INSERT INTO meta(key, value) VALUES('format_version', ?1)",
-                        params![FORMAT_VERSION.to_string()],
-                    )
-                    .map_err(Error::from_sqlite)?;
-                    conn.execute_batch(OPEN_INDEX_SQL)
+                    let has_retired: i64 = conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM pragma_table_info('tenant_usage') \
+                             WHERE name = 'retired'",
+                            [],
+                            |r| r.get(0),
+                        )
                         .map_err(Error::from_sqlite)?;
+                    if has_retired == 0 {
+                        // v2 schema with missing meta: backfill via migration.
+                        migrate_v2_v3(&mut conn, options)?;
+                    } else {
+                        // Fresh v3 (or v3 crashed before its meta row): stamp
+                        // and index directly, never re-baseline the counter.
+                        conn.execute(
+                            "INSERT INTO meta(key, value) VALUES('format_version', ?1)",
+                            params![FORMAT_VERSION.to_string()],
+                        )
+                        .map_err(Error::from_sqlite)?;
+                        conn.execute_batch(OPEN_INDEX_SQL)
+                            .map_err(Error::from_sqlite)?;
+                    }
                 }
             }
             Some(1) => {
-                // v1 → v2 migration: one IMMEDIATE transaction covering the
-                // new columns, the partial index, the legacy-row
-                // classification and the format-version bump.
+                // v1 → v2 migration, then v2 → v3.
                 migrate_v1_v2(&mut conn, options)?;
+                migrate_v2_v3(&mut conn, options)?;
+            }
+            Some(2) => {
+                // v2 → v3 migration.
+                migrate_v2_v3(&mut conn, options)?;
             }
             Some(v) if v == FORMAT_VERSION => {
                 conn.execute_batch(OPEN_INDEX_SQL)
@@ -867,17 +891,19 @@ impl IngestLog for SqliteLog {
 
     fn tenant_stats(&self, tenant: TenantId) -> Result<TenantStats> {
         let conn = self.read_connection()?;
-        let (seq, bytes, batches) = conn
+        let (seq, bytes, batches, retired) = conn
             .query_row(
                 "SELECT COALESCE((SELECT seq FROM tenant_usage WHERE tenant = ?1), 0), \
                  COALESCE((SELECT bytes FROM tenant_usage WHERE tenant = ?1), 0), \
-                 COALESCE((SELECT COUNT(*) FROM batches WHERE tenant = ?1), 0)",
+                 COALESCE((SELECT COUNT(*) FROM batches WHERE tenant = ?1), 0), \
+                 COALESCE((SELECT retired FROM tenant_usage WHERE tenant = ?1), 0)",
                 params![tenant as i64],
                 |r| {
                     Ok((
                         r.get::<_, i64>(0)?,
                         r.get::<_, i64>(1)?,
                         r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?,
                     ))
                 },
             )
@@ -886,6 +912,7 @@ impl IngestLog for SqliteLog {
             tenant_seq: seq,
             bytes: bytes as u64,
             batches: batches as u64,
+            retired: retired as u64,
         })
     }
 
@@ -1003,30 +1030,22 @@ fn stored_batch_from_row(row: &rusqlite::Row<'_>) -> Result<StoredBatch> {
     })
 }
 
+/// Per-tenant aggregate gathered while scanning retained rows.
+struct TenantAgg {
+    seqs: Vec<i64>,    // retained tenant_seq, sorted ascending
+    pending: Vec<i64>, // retained pending tenant_seq, sorted ascending
+    bytes: i64,
+}
+
 /// Scan every retained row and validate its digest, field lengths and metadata
-/// (per-tenant sequence/coverage and `tenant_usage` consistency). Refuses to
-/// open a corrupted database instead of serving bad bytes later.
+/// (per-tenant sequence range and `tenant_usage` byte consistency), plus the
+/// v2 settlement invariants. Refuses to open a corrupted database instead of
+/// serving bad bytes later.
 ///
-/// The sequence invariant is derived from the actual semantics, not from a
-/// "retained rows are consecutive" assumption:
-///
-/// * A tenant's `tenant_seq` is assigned strictly increasing in append order,
-///   so sequence order equals global position order.
-/// * Retirement deletes non-held rows by a global-position *prefix*, so the
-///   surviving *pending* rows are a suffix of the tenant's rows; *held* rows
-///   may sit anywhere below that suffix (sparse, interleaved, or as the newest
-///   record before retirement).
-/// * `tenant_usage.seq` is the tenant high-water mark (never decremented by
-///   retirement) and `tenant_usage.bytes` is the retained byte total.
-///
-/// Therefore, for every tenant:
-///  1. every retained `tenant_seq` is in `[1, high_water]` (uniqueness is a
-///     schema constraint), so a moved/fabricated tenant or sequence is caught;
-///  2. retained bytes equal `tenant_usage.bytes`;
-///  3. if any pending row exists, the range `[first_pending, high_water]` must
-///     be fully covered by retained rows (pending or held); older held rows
-///     below `first_pending` may be sparse.
-fn verify_integrity(conn: &Connection) -> Result<()> {
+/// Format-independent. The v2→v3 migration then runs the strict suffix check;
+/// every v3 open runs the conservation check. Returns the per-tenant aggregate
+/// for the caller's format-specific invariant.
+fn verify_rows_common(conn: &Connection) -> Result<HashMap<i64, TenantAgg>> {
     let mut stmt = conn
         .prepare(
             "SELECT pos, tenant, tenant_seq, batch_id, credential, policy_version, \
@@ -1036,11 +1055,6 @@ fn verify_integrity(conn: &Connection) -> Result<()> {
         )
         .map_err(Error::from_sqlite)?;
     let mut rows = stmt.query([]).map_err(Error::from_sqlite)?;
-    struct TenantAgg {
-        seqs: Vec<i64>,    // retained tenant_seq, sorted ascending
-        pending: Vec<i64>, // retained pending tenant_seq, sorted ascending
-        bytes: i64,
-    }
     let mut per_tenant: HashMap<i64, TenantAgg> = HashMap::new();
     while let Some(row) = rows.next().map_err(Error::from_sqlite)? {
         let b = stored_batch_from_row(row)?;
@@ -1076,7 +1090,8 @@ fn verify_integrity(conn: &Connection) -> Result<()> {
             )
             .map_err(Error::from_sqlite)?;
 
-        // (1) Every retained sequence is at or below the high-water mark.
+        // (1) Every retained sequence is in `[1, high_water]`: the upper bound
+        // here, the lower bound (and uniqueness) enforced by the scan/schema.
         let max_seq = agg.seqs.last().copied().unwrap_or(0);
         if max_seq > high_water {
             return Err(Error::new(
@@ -1095,33 +1110,6 @@ fn verify_integrity(conn: &Connection) -> Result<()> {
                     agg.bytes
                 ),
             ));
-        }
-        // (3) Pending rows cover [first_pending, high_water] (they end at the
-        // high-water mark; held rows may fill gaps in between or sit sparse
-        // below). No pending rows (all retained are held) is legitimate.
-        //
-        // NOTE (S4, not reachable in S1): this invariant assumes in-order
-        // settlement. C10/C14 out-of-order settlement may delete a tenant's
-        // middle sequence numbers and leave an earlier row genuinely pending,
-        // which would falsely report a gap here. S4 must relax (3) to
-        // `pending ⊆ [1, high_water]` before concurrent dispatch is enabled.
-        if let Some(&first_pending) = agg.pending.first() {
-            // `agg.seqs` is sorted and unique; the retained suffix from
-            // `first_pending` must be exactly the contiguous run up to
-            // `high_water`.
-            let idx = agg.seqs.partition_point(|&s| s < first_pending);
-            let above = &agg.seqs[idx..];
-            if above.first() != Some(&first_pending)
-                || above.last() != Some(&high_water)
-                || above.len() as i64 != high_water - first_pending + 1
-            {
-                return Err(Error::new(
-                    ErrorKind::Corrupt,
-                    format!(
-                        "tenant {tenant} retained sequence has a gap in [{first_pending}, {high_water}]"
-                    ),
-                ));
-            }
         }
     }
 
@@ -1191,7 +1179,111 @@ fn verify_integrity(conn: &Connection) -> Result<()> {
             format!("{state_without_legacy} legacy-held rows without outcome=legacy_unresolved"),
         ));
     }
+    Ok(per_tenant)
+}
+
+/// Strict v2 pending-suffix invariant (the old (3)): if any pending row exists,
+/// the range `[first_pending, high_water]` must be fully covered by retained
+/// rows (pending or held); older held rows below `first_pending` may be sparse.
+///
+/// This holds only for files written by an in-order consumer, so it is used
+/// solely by the v2→v3 migration to prove that every missing sequence was a
+/// legitimate settle/retire delete. v3 files, which permit out-of-order
+/// settlement, use [`check_conservation_v3`] instead.
+fn check_strict_suffix_v2(conn: &Connection, per_tenant: &HashMap<i64, TenantAgg>) -> Result<()> {
+    for (tenant, agg) in per_tenant {
+        let high_water: i64 = conn
+            .query_row(
+                "SELECT COALESCE((SELECT seq FROM tenant_usage WHERE tenant = ?1), 0)",
+                params![tenant],
+                |r| r.get(0),
+            )
+            .map_err(Error::from_sqlite)?;
+        if let Some(&first_pending) = agg.pending.first() {
+            // `agg.seqs` is sorted and unique; the retained suffix from
+            // `first_pending` must be exactly the contiguous run up to
+            // `high_water`.
+            let idx = agg.seqs.partition_point(|&s| s < first_pending);
+            let above = &agg.seqs[idx..];
+            if above.first() != Some(&first_pending)
+                || above.last() != Some(&high_water)
+                || above.len() as i64 != high_water - first_pending + 1
+            {
+                return Err(Error::new(
+                    ErrorKind::Corrupt,
+                    format!(
+                        "tenant {tenant} retained sequence has a gap in [{first_pending}, {high_water}]"
+                    ),
+                ));
+            }
+        }
+    }
     Ok(())
+}
+
+/// v3 conservation invariant (3′): per tenant, every assigned sequence is
+/// either retained or counted as deleted, so `retained + retired == high_water`
+/// (with `retired >= 0`). This accepts legitimate sparse pending rows after
+/// out-of-order settlement — each delete was counted — while still refusing
+/// genuine loss (any lost row leaves `retained + retired == high_water - 1`).
+fn check_conservation_v3(conn: &Connection, per_tenant: &HashMap<i64, TenantAgg>) -> Result<()> {
+    let mut usage: HashMap<i64, (i64, i64)> = HashMap::new(); // tenant -> (seq, retired)
+    {
+        let mut stmt = conn
+            .prepare("SELECT tenant, seq, retired FROM tenant_usage")
+            .map_err(Error::from_sqlite)?;
+        let mut rows = stmt.query([]).map_err(Error::from_sqlite)?;
+        while let Some(row) = rows.next().map_err(Error::from_sqlite)? {
+            let tenant: i64 = row.get(0).map_err(Error::from_sqlite)?;
+            let seq: i64 = row.get(1).map_err(Error::from_sqlite)?;
+            let retired: i64 = row.get(2).map_err(Error::from_sqlite)?;
+            usage.insert(tenant, (seq, retired));
+        }
+    }
+    for (tenant, agg) in per_tenant {
+        let (seq, retired) = usage.get(tenant).copied().unwrap_or((0, 0));
+        if retired < 0 {
+            return Err(Error::new(
+                ErrorKind::Corrupt,
+                format!("tenant {tenant} retired {retired} is negative"),
+            ));
+        }
+        let retained = agg.seqs.len() as i64;
+        // `retired` is attacker-controlled on-disk data; use checked arithmetic
+        // so a huge value is refused as Corrupt instead of panicking (N1).
+        let (sum, overflowed) = retained.overflowing_add(retired);
+        if overflowed || sum != seq {
+            return Err(Error::new(
+                ErrorKind::Corrupt,
+                format!(
+                    "tenant {tenant} retained {retained} + retired {retired} != usage seq {seq}"
+                ),
+            ));
+        }
+    }
+    for (tenant, (seq, retired)) in &usage {
+        if *retired < 0 {
+            return Err(Error::new(
+                ErrorKind::Corrupt,
+                format!("tenant {tenant} retired {retired} is negative"),
+            ));
+        }
+        // A tenant with no retained rows must have retired exactly its
+        // assigned sequence count (bytes already reconciled in common).
+        if !per_tenant.contains_key(tenant) && *retired != *seq {
+            return Err(Error::new(
+                ErrorKind::Corrupt,
+                format!("tenant {tenant} has no rows but retired {retired} != seq {seq}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validate a v3 database: common row checks plus the conservation invariant.
+fn verify_integrity(conn: &Connection) -> Result<()> {
+    let per_tenant = verify_rows_common(conn)?;
+    check_conservation_v3(conn, &per_tenant)
 }
 
 fn writer_main(mut conn: Connection, rx: mpsc::Receiver<Command>, inner: Arc<Inner>) {
@@ -1601,9 +1693,10 @@ fn commit_appends(conn: &mut Connection, group: Vec<Command>, inner: &Arc<Inner>
 }
 
 /// Delete retired rows and reclaim their bytes from `tenant_usage` in the same
-/// transaction (quota is freed atomically; the tenant sequence is kept).
+/// transaction (quota is freed and `retired` counted atomically; the tenant
+/// sequence is kept).
 fn retire_rows(tx: &Transaction<'_>, position: Position) -> Result<u64> {
-    let mut per_tenant: HashMap<i64, i64> = HashMap::new();
+    let mut per_tenant: HashMap<i64, (i64, i64)> = HashMap::new(); // (bytes, count)
     let mut count = 0i64;
     {
         let mut stmt = tx.prepare(RETIRE_SQL).map_err(Error::from_sqlite)?;
@@ -1611,14 +1704,16 @@ fn retire_rows(tx: &Transaction<'_>, position: Position) -> Result<u64> {
         while let Some(row) = rows.next().map_err(Error::from_sqlite)? {
             let tenant: i64 = row.get(0).map_err(Error::from_sqlite)?;
             let bytes: i64 = row.get(1).map_err(Error::from_sqlite)?;
-            *per_tenant.entry(tenant).or_insert(0) += bytes;
+            let e = per_tenant.entry(tenant).or_insert((0, 0));
+            e.0 += bytes;
+            e.1 += 1;
             count += 1;
         }
     }
-    for (tenant, bytes) in per_tenant {
+    for (tenant, (bytes, n)) in per_tenant {
         tx.execute(
-            "UPDATE tenant_usage SET bytes = MAX(0, bytes - ?1) WHERE tenant = ?2",
-            params![bytes, tenant],
+            "UPDATE tenant_usage SET bytes = MAX(0, bytes - ?1), retired = retired + ?2 WHERE tenant = ?3",
+            params![bytes, n, tenant],
         )
         .map_err(Error::from_sqlite)?;
     }
@@ -2043,7 +2138,7 @@ fn migrate_v1_v2(conn: &mut Connection, options: &OpenOptions) -> Result<()> {
     tx.execute(
         "INSERT INTO meta(key, value) VALUES('format_version', ?1) \
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        params![FORMAT_VERSION.to_string()],
+        params![FORMAT_VERSION_V2.to_string()],
     )
     .map_err(Error::from_sqlite)?;
 
@@ -2055,6 +2150,91 @@ fn migrate_v1_v2(conn: &mut Connection, options: &OpenOptions) -> Result<()> {
     // Kill window after COMMIT (migration crash test): the migration is
     // durable and complete here, but the open has not yet finished.
     let _ = failpoint::maybe_trigger(&options.failpoint, Failpoint::MigrateAfterCommit);
+
+    Ok(())
+}
+
+/// v2 → v3 migration in one IMMEDIATE transaction: run the strict v2 integrity
+/// check (including the in-order pending-suffix invariant), then add the
+/// `retired` column and backfill it as `seq - retained_count` per tenant, then
+/// bump `format_version` to 3. A v2 file that fails the strict check is
+/// refused (file untouched, still v2): the backfill never launders a gap that
+/// v2 can detect; losses v2 never recorded (a held row below the first pending
+/// row, a quarantined row, a wholly lost tenant, a lost first pending row) are
+/// counted as retired — see the crate docs on v2 evidence limits. A crash
+/// before COMMIT rolls the whole transaction back (intact v2, which the next
+/// open continues from); after COMMIT the database is complete v3 — never a
+/// mix.
+fn migrate_v2_v3(conn: &mut Connection, options: &OpenOptions) -> Result<()> {
+    // Refuse a downgrade attempt: a database labeled `format_version=2` that
+    // already carries the v3 `retired` column is a v3 database with its version
+    // reset, not a genuine v2 database. Migrating it would re-baseline the
+    // counter, so refuse.
+    let has_retired: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('tenant_usage') WHERE name = 'retired'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(Error::from_sqlite)?;
+    if has_retired > 0 {
+        return Err(Error::new(
+            ErrorKind::InvalidStartup,
+            "unsupported format_version 2 (v3 `retired` column already present; refusing downgrade)",
+        ));
+    }
+
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(Error::from_sqlite)?;
+
+    // Strict v2 check first: refuse a gap rather than laundering it into the
+    // counter. Never re-baseline an existing v3 or a malformed file.
+    let per_tenant = verify_rows_common(&tx)?;
+    check_strict_suffix_v2(&tx, &per_tenant)?;
+
+    tx.execute_batch("ALTER TABLE tenant_usage ADD COLUMN retired INTEGER NOT NULL DEFAULT 0;")
+        .map_err(Error::from_sqlite)?;
+    tx.execute(
+        "UPDATE tenant_usage SET retired = seq - (SELECT COUNT(*) FROM batches \
+         WHERE batches.tenant = tenant_usage.tenant)",
+        [],
+    )
+    .map_err(Error::from_sqlite)?;
+
+    // The strict check plus exact delete accounting guarantees `retired >= 0`;
+    // assert it anyway so a bug cannot silently corrupt.
+    let negative: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM tenant_usage WHERE retired < 0",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(Error::from_sqlite)?;
+    if negative != 0 {
+        return Err(Error::new(
+            ErrorKind::Corrupt,
+            format!("{negative} tenants with negative retired after v2→v3 backfill"),
+        ));
+    }
+
+    tx.execute_batch(OPEN_INDEX_SQL)
+        .map_err(Error::from_sqlite)?;
+    tx.execute(
+        "INSERT INTO meta(key, value) VALUES('format_version', ?1) \
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![FORMAT_VERSION.to_string()],
+    )
+    .map_err(Error::from_sqlite)?;
+
+    // Kill window between backfill and COMMIT (migration crash test).
+    let _ = failpoint::maybe_trigger(&options.failpoint, Failpoint::MigrateV3BeforeCommit);
+
+    tx.commit().map_err(Error::from_sqlite)?;
+
+    // Kill window after COMMIT (migration crash test): the migration is
+    // durable and complete here, but the open has not yet finished.
+    let _ = failpoint::maybe_trigger(&options.failpoint, Failpoint::MigrateV3AfterCommit);
 
     Ok(())
 }

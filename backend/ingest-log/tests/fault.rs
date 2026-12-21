@@ -282,3 +282,54 @@ fn settle_reject_once_is_non_faulting_and_stays_live() {
     assert!(!log2.stats().faulted, "reopen stays healthy");
     common::cleanup(&dir);
 }
+
+#[test]
+fn settle_commit_fault_rolls_back_counter() {
+    // A9: a progress COMMIT fault on an accepted settle must roll back both the
+    // delete and the `retired` counter increment, fault the partition, and
+    // recover atomically on reopen.
+    let dir = common::temp_dir("settle-fault");
+    let path = common::db_path(&dir, "s");
+    let opts = OpenOptions {
+        failpoint: Some(FailpointConfig::at(Failpoint::ProgressCommitError, 1)),
+        ..OpenOptions::default()
+    };
+    let log = SqliteLog::open(&path, &opts).unwrap();
+    let a = log.append(common::batch(1, test_payload(1, 1))).unwrap();
+    assert_eq!(log.tenant_stats(1).unwrap().retired, 0);
+
+    let err = log
+        .settle(a.position, &a.batch_id, Settlement::accepted())
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::CommitFailed);
+    assert!(
+        log.stats().faulted,
+        "progress commit fault must latch the partition"
+    );
+
+    drop(log);
+    let log2 = SqliteLog::open(&path, &OpenOptions::default()).unwrap();
+    assert!(!log2.stats().faulted, "reopen clears the latch");
+    let got = log2.read(0, usize::MAX).unwrap();
+    assert_eq!(got.len(), 1, "row must survive the rolled-back settle");
+    assert_eq!(
+        log2.tenant_stats(1).unwrap().retired,
+        0,
+        "counter must roll back with the delete"
+    );
+    assert_eq!(
+        log2.tenant_stats(1).unwrap().bytes,
+        test_payload(1, 1).len() as u64,
+        "bytes must roll back with the delete"
+    );
+
+    // A single settle then deletes the row and gives retired + 1.
+    assert_eq!(
+        log2.settle(a.position, &a.batch_id, Settlement::accepted())
+            .unwrap(),
+        Settled::Deleted
+    );
+    assert_eq!(log2.tenant_stats(1).unwrap().retired, 1);
+    assert_eq!(log2.tenant_stats(1).unwrap().bytes, 0);
+    common::cleanup(&dir);
+}

@@ -240,6 +240,9 @@ impl IngestLog for MemLog {
             tenant_seq: s.tenant_seq.get(&tenant).copied().unwrap_or(0),
             bytes: s.tenant_bytes.get(&tenant).copied().unwrap_or(0),
             batches: s.batches.iter().filter(|b| b.tenant == tenant).count() as u64,
+            // Contract double only: the `retired` counter is not modeled here
+            // (no test asserts it on the memory double).
+            retired: 0,
         })
     }
 

@@ -20,6 +20,45 @@
 //!   Power loss only after the target filesystem and disk are tested. Does
 //!   not survive disk or node loss. No class acknowledges from memory.
 //!
+//! # On-disk format and rollback
+//!
+//! The database carries a `format_version` meta row. Format 3 (this crate's
+//! `FORMAT_VERSION`) adds a per-tenant `retired` counter to `tenant_usage` so
+//! out-of-order settlement can delete middle sequence numbers while still
+//! proving that no assigned sequence was silently lost. Files at format 1 and
+//! 2 migrate forward atomically (v1 → v2 → v3), each migration its own
+//! IMMEDIATE transaction, so a crash leaves either the intact old format or
+//! the complete new one — never a mix.
+//!
+//! There is **no downgrade path**. A format-3 database cannot be opened by a
+//! build that only understands format 2 (it reports `unsupported
+//! format_version`), and a format-3 database relabeled to 2 is refused as a
+//! downgrade. **Before rolling back below this release, take and keep the
+//! database and its `-wal` file together** (back them up as a pair): rollback
+//! below this release requires the pre-S4a database. The database and WAL are
+//! a unit for durability — copy both, never the database alone, and never
+//! checkpoint a backup that omits the WAL.
+//!
+//! Three migration limitations are worth knowing before relying on the counter:
+//!
+//! * **Conservation counts, it does not identify.** The v3 invariant proves no
+//!   assigned sequence was *lost* (count), but it cannot prove a retained row
+//!   still sits at its original sequence: relabeling a row's `tenant_seq` into
+//!   a deleted slot within range still satisfies `retained + retired == seq`,
+//!   because the stored digest covers the payload, not the position. Detection
+//!   of that relabeling would need per-sequence identity evidence, which v3
+//!   does not carry.
+//! * **v1 → v2 and v2 → v3 are separate transactions.** If a v1 file migrates
+//!   to v2 and the v2 → v3 step then refuses a gap, the file is left at v2 —
+//!   the v1 → v2 transaction has already committed and is not rolled back.
+//!   The file remains openable by this release (which retries v2 → v3), but a
+//!   pre-S4a build would see it at v2 rather than v1.
+//! * **v2 can only detect a gap in its defined shape.** The strict v2 check
+//!   refuses a gap at or above the lowest pending row of a tenant, but a held
+//!   row below the first pending row, a quarantined row, a wholly lost tenant,
+//!   or a lost first pending row were never recorded by v2. Those are counted
+//!   as `retired` at the v2 → v3 backfill rather than refused.
+//!
 //! # Failure semantics
 //!
 //! An ACK ([`IngestLog::append`] returning `Ok`) is returned only after the
@@ -444,7 +483,8 @@ pub trait IngestLog: Send + Sync {
 
     /// Retire batches with `position <= position` that are not held, not
     /// authority-held and not settled. Returns the number retired. Positions
-    /// are never reused after retirement.
+    /// are never reused after retirement. Every retired row increments its
+    /// tenant's durable `retired` counter atomically ([`TenantStats::retired`]).
     ///
     /// **Test-only I2 seam.** A prefix retire is correct only while a single
     /// consumer processes strictly in order. With fair or concurrent dispatch
@@ -462,6 +502,10 @@ pub trait IngestLog: Send + Sync {
     /// * a row already settled with any outcome is never changed or deleted
     ///   ([`Settled::AlreadySettled`]);
     /// * a missing `(position, batch_id)` changes nothing ([`Settled::Absent`]).
+    ///
+    /// Every delete (accepted and not authority-held) increments the tenant's
+    /// durable `retired` counter atomically, in the same statement as the byte
+    /// reclaim ([`TenantStats::retired`]).
     ///
     /// Wrong identity or a conflicting settlement can never delete, change or
     /// count as successful progress.
@@ -528,6 +572,11 @@ pub struct TenantStats {
     pub bytes: u64,
     /// Number of batches committed for this tenant.
     pub batches: u64,
+    /// Number of this tenant's rows ever deleted (accepted settle or retire).
+    /// Monotonic: never decremented, and incremented atomically with each
+    /// delete. With `tenant_seq` it makes every assigned sequence accountable
+    /// as either retained or retired.
+    pub retired: u64,
 }
 
 /// Deterministic test payload generator, shared by tests and the crash-child
