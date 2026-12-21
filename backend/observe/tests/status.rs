@@ -10,7 +10,7 @@ use common::*;
 use observer_ingest_log::{IngestLog, Settlement};
 use observer_observe::{
     authority::{Action, Capture, CredentialConfig, Key, TenantConfig},
-    Config,
+    Config, VisibilityContract,
 };
 
 fn ingest_logs(port: u16, token: &str, n: u64) {
@@ -195,11 +195,10 @@ async fn status_endpoint_content_and_shape() {
         Some(2),
         "seq 3 is the lowest open row"
     );
-    assert_eq!(logs["queryable"].as_i64(), Some(2));
-    assert_eq!(
-        logs["queryable_basis"].as_str(),
-        Some("adapter_declared_sync_visible")
-    );
+    // Headless (no consumer configured): nothing is claimed about sink
+    // visibility, so `queryable` is null even though rows are settled.
+    assert_eq!(logs["queryable"], serde_json::Value::Null);
+    assert_eq!(logs["queryable_basis"].as_str(), Some("unknown"));
     assert_eq!(logs["completeness"].as_str(), Some("partial"));
     assert_eq!(logs["upstream_coverage"].as_str(), Some("unknown"));
     assert_eq!(logs["quarantined"]["rejected"].as_i64(), Some(1));
@@ -207,11 +206,128 @@ async fn status_endpoint_content_and_shape() {
     assert_eq!(logs["rejected"].as_i64(), Some(1));
     assert_eq!(logs["held"]["count"].as_i64(), Some(0));
     assert_eq!(logs["held"]["since"], serde_json::Value::Null);
+    assert_eq!(logs["ambiguous_retained"].as_i64(), Some(0));
     assert_eq!(logs["faulted"].as_bool(), Some(false));
 
-    // The spans signal is untouched: empty and complete.
+    // The spans signal is untouched: empty, complete, and also undeclared.
     let spans = &v["signals"]["spans"];
     assert_eq!(spans["committed"].as_i64(), Some(0));
     assert_eq!(spans["indexed"].as_i64(), Some(0));
+    assert_eq!(spans["queryable"], serde_json::Value::Null);
+    assert_eq!(spans["queryable_basis"].as_str(), Some("unknown"));
     assert_eq!(spans["completeness"].as_str(), Some("complete"));
+}
+
+// ---------------------------------------------------------------------------
+// Visibility contract (B1): `queryable` is only ever claimed with an explicit
+// per-signal synchronous-visibility declaration for a configured consumer.
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn status_declared_visibility_claims_queryable() {
+    let dir = TempDir::new();
+    let p = provision(&dir.0, Capture::Full);
+    let cfg = Config {
+        logs_sink_visibility: VisibilityContract::AdapterDeclaredSyncVisible,
+        spans_sink_visibility: VisibilityContract::AdapterDeclaredSyncVisible,
+        ..Config::default()
+    };
+    let (port, app) = spawn(&dir.0, cfg).await;
+    ingest_logs(port, &p.token, 2);
+    let batches = app.logs().read(0, usize::MAX).unwrap();
+    for b in &batches {
+        app.logs()
+            .settle(b.position, &b.batch_id, Settlement::accepted())
+            .unwrap();
+    }
+    let v = json_value(&get_status(port, &p.token));
+    let logs = &v["signals"]["logs"];
+    assert_eq!(logs["committed"].as_i64(), Some(2));
+    assert_eq!(logs["indexed"].as_i64(), Some(2));
+    assert_eq!(logs["queryable"].as_i64(), Some(2));
+    assert_eq!(
+        logs["queryable_basis"].as_str(),
+        Some("adapter_declared_sync_visible")
+    );
+    assert_eq!(logs["completeness"].as_str(), Some("complete"));
+    // Spans are declared too; with no data, queryable is 0 (not null).
+    let spans = &v["signals"]["spans"];
+    assert_eq!(spans["queryable"].as_i64(), Some(0));
+    assert_eq!(
+        spans["queryable_basis"].as_str(),
+        Some("adapter_declared_sync_visible")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn status_mixed_visibility_per_signal() {
+    let dir = TempDir::new();
+    let p = provision(&dir.0, Capture::Full);
+    // Logs declared, spans left `Unknown` (no spans consumer): the two signals
+    // must report different `queryable`/`queryable_basis`.
+    let cfg = Config {
+        logs_sink_visibility: VisibilityContract::AdapterDeclaredSyncVisible,
+        ..Config::default()
+    };
+    let (port, app) = spawn(&dir.0, cfg).await;
+    ingest_logs(port, &p.token, 1);
+    let batches = app.logs().read(0, usize::MAX).unwrap();
+    app.logs()
+        .settle(
+            batches[0].position,
+            &batches[0].batch_id,
+            Settlement::accepted(),
+        )
+        .unwrap();
+    let v = json_value(&get_status(port, &p.token));
+    let logs = &v["signals"]["logs"];
+    assert_eq!(logs["queryable"].as_i64(), Some(1));
+    assert_eq!(
+        logs["queryable_basis"].as_str(),
+        Some("adapter_declared_sync_visible")
+    );
+    let spans = &v["signals"]["spans"];
+    assert_eq!(spans["queryable"], serde_json::Value::Null);
+    assert_eq!(spans["queryable_basis"].as_str(), Some("unknown"));
+}
+
+// ---------------------------------------------------------------------------
+// B2: the status bound is enforced (503 when saturated) and recovers, and it
+// bounds authorization too — a saturated bound refuses before any blocking
+// authorize or scan runs.
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn status_bound_enforced_and_recovers() {
+    let dir = TempDir::new();
+    let p = provision(&dir.0, Capture::Full);
+    let cfg = Config {
+        status_concurrency: 1,
+        ..Config::default()
+    };
+    let (port, app) = spawn(&dir.0, cfg).await;
+
+    // Hold the single status permit: an authenticated request is refused 503
+    // (fail closed), never queued unbounded.
+    let permit = app.status_semaphore().try_acquire_owned().unwrap();
+    assert_eq!(
+        get_status(port, &p.token).status,
+        503,
+        "saturated bound is 503"
+    );
+    // Authorization is bounded too: a well-formed-but-unknown bearer under
+    // saturation is refused 503 before the blocking `authorize_status` DB
+    // lookup runs (the cheap header parse happens first, outside the bound).
+    let r = request(
+        port,
+        "GET",
+        "/v1/status",
+        b"",
+        &[("authorization", bearer(&"0".repeat(64)))],
+    );
+    assert_eq!(r.status, 503, "authorization is inside the status bound");
+
+    // Release: the bound recovers and the request succeeds.
+    drop(permit);
+    assert_eq!(get_status(port, &p.token).status, 200, "bound recovers");
 }

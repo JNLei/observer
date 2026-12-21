@@ -77,6 +77,11 @@ pub struct App {
     /// Bounds concurrent `GET /v1/status` snapshots (each uses an independent
     /// read-only connection, never the writer).
     status: Arc<Semaphore>,
+    /// Per-signal sink visibility declaration for `GET /v1/status` (B1): an
+    /// explicit `AdapterDeclaredSyncVisible` declaration, or `Unknown` for a
+    /// missing consumer / unknown adapter / bare URL.
+    logs_sink_visibility: crate::VisibilityContract,
+    spans_sink_visibility: crate::VisibilityContract,
     decoders: Arc<Semaphore>,
     cfg: Config,
 }
@@ -149,6 +154,8 @@ impl App {
             spans_commit: Arc::new(Semaphore::new(cfg.commit_concurrency.max(1))),
             revokes: Arc::new(Semaphore::new(cfg.revoke_concurrency.max(1))),
             status: Arc::new(Semaphore::new(cfg.status_concurrency.max(1))),
+            logs_sink_visibility: cfg.logs_sink_visibility,
+            spans_sink_visibility: cfg.spans_sink_visibility,
             decoders: Arc::new(Semaphore::new(cfg.max_decoders.max(1))),
             cfg,
         };
@@ -175,6 +182,22 @@ impl App {
     /// Status-snapshot concurrency semaphore (bounded, per-request permit).
     pub(crate) fn status_permits(&self) -> &Arc<Semaphore> {
         &self.status
+    }
+
+    /// Per-signal sink visibility contract for `GET /v1/status`.
+    pub(crate) fn sink_visibility(&self, spans: bool) -> crate::VisibilityContract {
+        if spans {
+            self.spans_sink_visibility
+        } else {
+            self.logs_sink_visibility
+        }
+    }
+
+    /// Test observability: the status snapshot semaphore, so the saturation
+    /// regression test can hold a permit deterministically.
+    #[doc(hidden)]
+    pub fn status_semaphore(&self) -> Arc<Semaphore> {
+        self.status.clone()
     }
 
     /// Number of free commit permits for one signal. Test observability only:

@@ -66,40 +66,48 @@ pub(crate) async fn api(app: Arc<App>, req: Request<Incoming>, _started: Instant
             Ok(reply(204, JSON, Bytes::new()))
         }
         (&Method::GET, ["v1", "status"]) => {
-            // Default-deny authorization first: the tenant comes only from the
-            // active credential's grant, never from a parameter. Missing,
-            // malformed, revoked or cross-tenant credentials are refused here.
-            let authority = app.authority().clone();
-            let tenant = tokio::task::spawn_blocking(move || {
-                authority.authorize_status(&key).map(|g| g.tenant_id)
-            })
-            .await
-            .map_err(|_| Error::Internal)??;
-            // Bound concurrent snapshots: each uses one independent read-only
-            // connection and never touches the writer; 503 when saturated.
-            let _permit = app
+            // Bound the *whole* snapshot — authorization plus both read-only
+            // scans — behind one status permit. A status flood (authenticated
+            // or not) is refused 503 when the bound is saturated, so it can
+            // never exhaust the blocking pool. Default-deny authorization still
+            // applies: the tenant comes only from the active credential's
+            // grant, never from a parameter.
+            let permit = app
                 .status_permits()
                 .clone()
                 .try_acquire_owned()
                 .map_err(|_| Error::Unavailable)?;
             let app2 = app.clone();
             let now = crate::now_ns();
-            let (logs, spans) = tokio::task::spawn_blocking(move || {
-                let logs = app2
-                    .logs()
-                    .tenant_status(tenant, now)
-                    .map_err(|_| Error::Internal)?;
-                let spans = app2
-                    .spans()
-                    .tenant_status(tenant, now)
-                    .map_err(|_| Error::Internal)?;
-                Ok::<_, Error>((logs, spans))
-            })
-            .await
-            .map_err(|_| Error::Internal)??;
+            let (tenant, logs, spans, logs_vis, spans_vis) =
+                tokio::task::spawn_blocking(move || {
+                    // Own the permit inside the blocking work: it is released
+                    // only when the scan completes, even if this request
+                    // future is cancelled (10 s connection timeout or a
+                    // disconnect), so the bound cannot leak (B2).
+                    let _permit = permit;
+                    let grant = app2.authority().authorize_status(&key)?;
+                    let logs = app2
+                        .logs()
+                        .tenant_status(grant.tenant_id, now)
+                        .map_err(|_| Error::Internal)?;
+                    let spans = app2
+                        .spans()
+                        .tenant_status(grant.tenant_id, now)
+                        .map_err(|_| Error::Internal)?;
+                    Ok::<_, Error>((
+                        grant.tenant_id,
+                        logs,
+                        spans,
+                        app2.sink_visibility(false),
+                        app2.sink_visibility(true),
+                    ))
+                })
+                .await
+                .map_err(|_| Error::Internal)??;
             Ok(json_reply(
                 200,
-                crate::status::response(tenant, &logs, &spans),
+                crate::status::response(tenant, &logs, &spans, logs_vis, spans_vis),
             ))
         }
         _ => Err(Error::Missing),

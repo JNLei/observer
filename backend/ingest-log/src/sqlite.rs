@@ -1032,15 +1032,14 @@ impl IngestLog for SqliteLog {
             let age_s = |ns: Option<i64>| {
                 ns.map(|t| (now_ns.saturating_sub(t).max(0) / 1_000_000_000) as u64)
             };
+            let faulted = self.inner.faulted.load(Ordering::SeqCst);
 
             Ok(TenantStatus {
                 committed,
                 indexed,
                 // COMPLETE only with no quarantine/hold at or below `indexed`
                 // and no fault (C15).
-                complete: agg.quarantine_below == 0
-                    && agg.held_below == 0
-                    && !self.inner.faulted.load(Ordering::SeqCst),
+                complete: agg.quarantine_below == 0 && agg.held_below == 0 && !faulted,
                 quarantined: agg.quarantined as u64,
                 partial: agg.partial as u64,
                 rejected: agg.rejected as u64,
@@ -1058,7 +1057,7 @@ impl IngestLog for SqliteLog {
                 ambiguous: agg.ambiguous as u64,
                 backlog_bytes: agg.backlog_bytes as u64,
                 oldest_unindexed_age_s: age_s(agg.oldest_unindexed_ns),
-                faulted: self.inner.faulted.load(Ordering::SeqCst),
+                faulted,
             })
         })();
         // Read-only snapshot: rollback releases the snapshot and never writes.
