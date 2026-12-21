@@ -39,6 +39,7 @@ pub mod consumer;
 pub mod ingest;
 pub mod otlp;
 pub mod otlp_json;
+pub mod status;
 pub mod stored;
 
 use std::fmt;
@@ -145,6 +146,11 @@ pub struct Config {
     /// stalled writer can make pending, so repeated revoke retries cannot pin
     /// the shared blocking pool.
     pub revoke_concurrency: usize,
+    /// Maximum concurrent `GET /v1/status` snapshots. Each snapshot uses one
+    /// independent read-only connection (never the writer) and is refused with
+    /// 503 when the bound is saturated, so a status flood can never exhaust the
+    /// blocking pool or stall ingestion.
+    pub status_concurrency: usize,
     /// Tokio async worker threads for the service runtime.
     pub worker_threads: usize,
     /// Global admission: concurrent requests and in-flight bytes.
@@ -203,6 +209,7 @@ impl Default for Config {
             max_decoders: 4,
             commit_concurrency: 8,
             revoke_concurrency: 1,
+            status_concurrency: 4,
             worker_threads: 4,
             admission_global_requests: 64,
             admission_global_bytes: 128 * 1024 * 1024,

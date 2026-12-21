@@ -503,6 +503,39 @@ impl Authority {
         }
         Ok(grant)
     }
+
+    /// Authorize the status read for any **active** credential (C15). The
+    /// tenant comes only from this grant, never from a request parameter, so a
+    /// credential can only ever read its own tenant's status. Default-deny:
+    /// unknown digest, revoked credential, malformed key or any cross-tenant
+    /// selector all fail. There is no owner or admin exception.
+    pub fn authorize_status(&self, key: &Key) -> Result<Grant> {
+        let db = self.db()?;
+        db.query_row(
+            "SELECT c.id AS credential_id, c.public_id, c.tenant_id AS tenant_id,
+                    c.service, t.capture, t.policy_version
+             FROM credentials c JOIN tenants t ON t.id = c.tenant_id
+             WHERE c.digest = ?1 AND c.revoked_at IS NULL",
+            [key.0.as_slice()],
+            |row| {
+                Ok(Grant {
+                    credential_id: row.get::<_, i64>("credential_id")? as u64,
+                    tenant_id: row.get::<_, i64>("tenant_id")? as u64,
+                    public_id: row.get("public_id")?,
+                    service: row.get("service")?,
+                    capture: if row.get::<_, bool>("capture")? {
+                        Capture::Full
+                    } else {
+                        Capture::MetadataOnly
+                    },
+                    policy_version: row.get::<_, i64>("policy_version")? as u64,
+                })
+            },
+        )
+        .optional()
+        .map_err(|_| Error::Internal)?
+        .ok_or(Error::Unauthenticated)
+    }
 }
 
 /// Pre-commit revocation recheck (I2 seam). Called by the log writer inside

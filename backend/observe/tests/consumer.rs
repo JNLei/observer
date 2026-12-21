@@ -5485,3 +5485,224 @@ mod failpoint_tests {
         assert_eq!(duplicated, 4, "duplicates limited to the in-flight batches");
     }
 }
+
+// ---------------------------------------------------------------------------
+// S5: outside sampler (TEST-060) — poll `GET /v1/status` every 50 ms as each
+// tenant while the consumer drains, then reconcile against recoverable durable
+// state, the synthetic sink's evidence, and recorded dispositions.
+// ---------------------------------------------------------------------------
+
+/// Poll `GET /v1/status` every 50 ms as one tenant until `stop` flips true.
+///
+/// The blocking raw-HTTP `request` runs on the blocking pool (`spawn_blocking`)
+/// so a sampling poll can never pin a worker thread and starve the intake
+/// server, sink or consumer sharing the test runtime.
+async fn sample_status(
+    port: u16,
+    token: String,
+    stop: watch::Receiver<bool>,
+) -> Vec<serde_json::Value> {
+    let mut out = Vec::new();
+    loop {
+        if *stop.borrow() {
+            break;
+        }
+        let token = token.clone();
+        let r = tokio::task::spawn_blocking(move || {
+            request(
+                port,
+                "GET",
+                "/v1/status",
+                b"",
+                &[("authorization", bearer(&token))],
+            )
+        })
+        .await
+        .expect("sampler request panicked");
+        assert_eq!(r.status, 200, "sampler status request");
+        out.push(json_value(&r));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    out
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn status_outside_sampler_reconciles() {
+    let dir = TempDir::new();
+    let p = provision(&dir.0, Capture::Full);
+    let (port, app) = spawn(&dir.0, Config::default()).await;
+    let owner = Key::from_token(&p.owner_token).unwrap();
+    app.authority()
+        .create_tenant(
+            &owner,
+            TenantConfig {
+                tenant: "beta".into(),
+                capture: Capture::Full,
+            },
+        )
+        .unwrap();
+    let bcred = app
+        .authority()
+        .issue(
+            &owner,
+            "beta",
+            CredentialConfig {
+                service: "svc".into(),
+                permissions: vec![Action::IngestLogs, Action::IngestSpans],
+            },
+        )
+        .unwrap();
+    let (alpha_id, _) = app
+        .authority()
+        .resolve(&p.tenant, &p.credential_id)
+        .unwrap();
+    let (beta_id, _) = app.authority().resolve("beta", &bcred.id).unwrap();
+
+    let sink = spawn_routing_sink().await;
+    // alpha's first row is a partial (quarantined, retained); beta is clean. A
+    // small per-request delay stretches the drain so the 50 ms sampler sees
+    // multiple distinct snapshots.
+    sink.set_batch_mode(1, SinkMode::Partial(1)).await;
+    sink.set_delay("alpha", Duration::from_millis(25)).await;
+    sink.set_delay("beta", Duration::from_millis(25)).await;
+
+    let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
+    let (tx, rx) = watch::channel(false);
+    let handle = tokio::spawn(consumer::run(
+        Signal::Logs,
+        app.logs().clone(),
+        app.authority().clone(),
+        url,
+        s4c_cfg(4),
+        rx,
+    ));
+
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let alpha_sampler = tokio::spawn(sample_status(port, p.token.clone(), stop_rx.clone()));
+    let beta_sampler = tokio::spawn(sample_status(port, bcred.token.clone(), stop_rx.clone()));
+
+    // Ingest while the samplers run: alpha 4 (one partial), beta 3 (clean).
+    for seq in 1..=4u64 {
+        ingest_one(port, &p.token, seq);
+    }
+    for seq in 101..=103u64 {
+        ingest_one(port, &bcred.token, seq);
+    }
+
+    // Drain until every retained row is settled (accepted deleted; the partial
+    // is a retained disposition), not merely "drained" (a quarantine is not
+    // Held).
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !settled(app.logs().as_ref()) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(settled(app.logs().as_ref()), "drain did not settle in time");
+    let _ = tx.send(true);
+    let _ = stop_tx.send(true);
+    let _ = handle.await.unwrap();
+    let alpha = alpha_sampler.await.unwrap();
+    let beta = beta_sampler.await.unwrap();
+
+    assert!(!alpha.is_empty(), "no alpha samples");
+    assert!(!beta.is_empty(), "no beta samples");
+
+    // Per-sample invariants (TEST-060).
+    for s in alpha.iter().chain(beta.iter()) {
+        let tenant = s["tenant"].as_u64().unwrap();
+        assert!(tenant == alpha_id || tenant == beta_id, "tenant in grant");
+        for sig in ["logs", "spans"] {
+            let g = &s["signals"][sig];
+            let committed = g["committed"].as_i64().unwrap();
+            let indexed = g["indexed"].as_i64().unwrap();
+            assert!(indexed <= committed, "indexed <= committed");
+            assert_eq!(
+                g["queryable"].as_i64().unwrap(),
+                indexed,
+                "synthetic sink: queryable == indexed"
+            );
+            assert_eq!(
+                g["queryable_basis"].as_str().unwrap(),
+                "adapter_declared_sync_visible"
+            );
+            assert_eq!(g["upstream_coverage"].as_str().unwrap(), "unknown");
+        }
+    }
+
+    // Monotonic per-tenant positions (never decrease across samples).
+    for (samples, name) in [(&alpha, "alpha"), (&beta, "beta")] {
+        let mut prev_c = -1i64;
+        let mut prev_i = -1i64;
+        for s in samples.iter() {
+            let g = &s["signals"]["logs"];
+            let c = g["committed"].as_i64().unwrap();
+            let i = g["indexed"].as_i64().unwrap();
+            assert!(c >= prev_c, "{name} committed monotonic");
+            assert!(i >= prev_i, "{name} indexed monotonic");
+            prev_c = c;
+            prev_i = i;
+        }
+    }
+
+    // Tenant isolation: alpha never sees beta's volume and vice versa.
+    for s in &alpha {
+        assert!(s["signals"]["logs"]["committed"].as_i64().unwrap() <= 4);
+        assert_eq!(s["tenant"].as_u64().unwrap(), alpha_id);
+    }
+    for s in &beta {
+        assert!(s["signals"]["logs"]["committed"].as_i64().unwrap() <= 3);
+        assert_eq!(s["tenant"].as_u64().unwrap(), beta_id);
+    }
+
+    // Final reconciliation against an authoritative snapshot taken *after* the
+    // consumer has fully stopped (the sampler's last poll may lag the final
+    // settle).
+    let afinal = json_value(&request(
+        port,
+        "GET",
+        "/v1/status",
+        b"",
+        &[("authorization", bearer(&p.token))],
+    ));
+    let al = &afinal["signals"]["logs"];
+    assert_eq!(al["committed"].as_i64().unwrap(), 4);
+    assert_eq!(
+        al["indexed"].as_i64().unwrap(),
+        4,
+        "quarantine does not strand indexing"
+    );
+    assert_eq!(al["completeness"].as_str().unwrap(), "partial");
+    assert_eq!(al["quarantined"]["partial"].as_i64().unwrap(), 1);
+    assert_eq!(al["rejected"].as_i64().unwrap(), 0);
+    assert_eq!(al["held"]["count"].as_i64().unwrap(), 0);
+    assert!(!al["faulted"].as_bool().unwrap());
+
+    let bfinal = json_value(&request(
+        port,
+        "GET",
+        "/v1/status",
+        b"",
+        &[("authorization", bearer(&bcred.token))],
+    ));
+    let bl = &bfinal["signals"]["logs"];
+    assert_eq!(bl["committed"].as_i64().unwrap(), 3);
+    assert_eq!(bl["indexed"].as_i64().unwrap(), 3);
+    assert_eq!(bl["completeness"].as_str().unwrap(), "complete");
+
+    // Reconcile against durable state + sink evidence. Every batch got a 200
+    // (3 accepted + 1 partial for alpha; 3 accepted for beta), so indexed never
+    // exceeds sink-delivered distinct batches plus held rows.
+    assert_eq!(
+        sink.delivered_seqs().await.len(),
+        7,
+        "all 7 batches returned a sink outcome"
+    );
+    let alpha_ts = app.logs().tenant_stats(alpha_id).unwrap();
+    assert_eq!(alpha_ts.retired, 3, "alpha retired the 3 accepted rows");
+    assert_eq!(
+        alpha_ts.retired as i64
+            + al["quarantined"]["partial"].as_i64().unwrap()
+            + al["held"]["count"].as_i64().unwrap(),
+        al["committed"].as_i64().unwrap(),
+        "conservation: retired + quarantined + held == committed"
+    );
+}

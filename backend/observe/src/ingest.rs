@@ -74,6 +74,9 @@ pub struct App {
     /// Bounds concurrent management revokes so repeated revoke retries while a
     /// writer is stalled cannot pin the shared blocking pool.
     revokes: Arc<Semaphore>,
+    /// Bounds concurrent `GET /v1/status` snapshots (each uses an independent
+    /// read-only connection, never the writer).
+    status: Arc<Semaphore>,
     decoders: Arc<Semaphore>,
     cfg: Config,
 }
@@ -145,6 +148,7 @@ impl App {
             logs_commit: Arc::new(Semaphore::new(cfg.commit_concurrency.max(1))),
             spans_commit: Arc::new(Semaphore::new(cfg.commit_concurrency.max(1))),
             revokes: Arc::new(Semaphore::new(cfg.revoke_concurrency.max(1))),
+            status: Arc::new(Semaphore::new(cfg.status_concurrency.max(1))),
             decoders: Arc::new(Semaphore::new(cfg.max_decoders.max(1))),
             cfg,
         };
@@ -166,6 +170,11 @@ impl App {
 
     pub fn authority(&self) -> &Arc<crate::authority::Authority> {
         &self.authority
+    }
+
+    /// Status-snapshot concurrency semaphore (bounded, per-request permit).
+    pub(crate) fn status_permits(&self) -> &Arc<Semaphore> {
+        &self.status
     }
 
     /// Number of free commit permits for one signal. Test observability only:

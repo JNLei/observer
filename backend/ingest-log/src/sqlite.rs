@@ -23,8 +23,8 @@ use crate::failpoint::{self, Failpoint, FailpointConfig};
 use crate::{
     Appended, Batch, BatchState, CommitGuard, CredentialId, DurabilityClass, Error, ErrorKind,
     IngestLog, LegacyClass, LegacyHoldClass, Outcome, Position, Result, Settled, Settlement, Stats,
-    StoredBatch, TenantId, TenantSeq, TenantStats, FLAG_INVALID_PARTIAL, FLAG_POSSIBLY_IN_SINK,
-    FLAG_REVOKED_AFTER_DISPATCH,
+    StoredBatch, TenantId, TenantSeq, TenantStats, TenantStatus, FLAG_INVALID_PARTIAL,
+    FLAG_POSSIBLY_IN_SINK, FLAG_REVOKED_AFTER_DISPATCH,
 };
 
 /// Minimum linked SQLite version (WAL-reset fix and the WAL contract used here).
@@ -110,6 +110,34 @@ const READ_OPEN_SQL: &str =
     ORDER BY tenant_seq ASC LIMIT ?3";
 const OPEN_TENANTS_SQL: &str =
     "SELECT DISTINCT tenant FROM batches WHERE outcome IS NULL AND auth_hold = 0 ORDER BY tenant";
+/// Per-tenant status aggregate (C15). One statement over retained rows, so the
+/// counts and the completeness bounds come from the same snapshot. `?2` is the
+/// precomputed `indexed` boundary; `delivery_flags & 2` is `possibly_in_sink`
+/// and `& 1` is `ambiguous_attempt` (see [`crate::FLAG_POSSIBLY_IN_SINK`] /
+/// [`crate::FLAG_AMBIGUOUS_ATTEMPT`]).
+const STATUS_AGG_SQL: &str = r#"
+SELECT
+    COALESCE(SUM(CASE WHEN outcome IS NOT NULL AND outcome != 1 THEN 1 ELSE 0 END), 0),
+    COALESCE(SUM(CASE WHEN outcome = 2 THEN 1 ELSE 0 END), 0),
+    COALESCE(SUM(CASE WHEN outcome = 3 THEN 1 ELSE 0 END), 0),
+    COALESCE(SUM(CASE WHEN outcome = 4 THEN 1 ELSE 0 END), 0),
+    COALESCE(SUM(CASE WHEN outcome = 5 THEN 1 ELSE 0 END), 0),
+    COALESCE(SUM(CASE WHEN outcome = 6 THEN 1 ELSE 0 END), 0),
+    COALESCE(SUM(CASE WHEN auth_hold = 1 THEN 1 ELSE 0 END), 0),
+    COALESCE(SUM(CASE WHEN auth_hold = 1 THEN length(payload) ELSE 0 END), 0),
+    MIN(CASE WHEN auth_hold = 1 THEN COALESCE(auth_hold_ns, ingested_ns) END),
+    COALESCE(SUM(CASE WHEN auth_hold = 1 AND auth_hold_ns IS NULL THEN 1 ELSE 0 END), 0),
+    COALESCE(SUM(CASE WHEN auth_hold = 1 AND outcome IS NOT NULL AND outcome != 6 THEN 1 ELSE 0 END), 0),
+    COALESCE(SUM(CASE WHEN auth_hold = 1 AND (delivery_flags & 2) != 0 THEN 1 ELSE 0 END), 0),
+    COALESCE(SUM(CASE WHEN auth_hold = 1 AND (outcome IS NULL OR outcome = 6) AND (delivery_flags & 2) = 0 THEN 1 ELSE 0 END), 0),
+    COALESCE(SUM(CASE WHEN (delivery_flags & 2) != 0 THEN 1 ELSE 0 END), 0),
+    COALESCE(SUM(CASE WHEN (delivery_flags & 1) != 0 THEN 1 ELSE 0 END), 0),
+    COALESCE(SUM(CASE WHEN outcome IS NULL AND auth_hold = 0 THEN length(payload) ELSE 0 END), 0),
+    MIN(CASE WHEN outcome IS NULL AND auth_hold = 0 THEN ingested_ns END),
+    COALESCE(SUM(CASE WHEN outcome IS NOT NULL AND outcome != 1 AND tenant_seq <= ?2 THEN 1 ELSE 0 END), 0),
+    COALESCE(SUM(CASE WHEN auth_hold = 1 AND tenant_seq <= ?2 THEN 1 ELSE 0 END), 0)
+FROM batches WHERE tenant = ?1
+"#;
 const SETTLE_SELECT_SQL: &str =
     "SELECT outcome, auth_hold, tenant, n, length(payload) FROM batches \
      WHERE pos = ?1 AND batch_id = ?2";
@@ -967,9 +995,127 @@ impl IngestLog for SqliteLog {
         })
     }
 
+    fn tenant_status(&self, tenant: TenantId, now_ns: i64) -> Result<TenantStatus> {
+        // Independent read-only connection, wrapped in one read transaction so
+        // every field comes from a single consistent WAL snapshot. It never
+        // touches the writer thread.
+        let conn = self.read_connection()?;
+        conn.execute_batch("BEGIN").map_err(Error::from_sqlite)?;
+        let result = (|| -> Result<TenantStatus> {
+            let committed: i64 = conn
+                .query_row(
+                    "SELECT COALESCE((SELECT seq FROM tenant_usage WHERE tenant = ?1), 0)",
+                    params![tenant as i64],
+                    |r| r.get(0),
+                )
+                .map_err(Error::from_sqlite)?;
+            let min_open: Option<i64> = conn
+                .query_row(
+                    "SELECT MIN(tenant_seq) FROM batches \
+                     WHERE tenant = ?1 AND outcome IS NULL AND auth_hold = 0",
+                    params![tenant as i64],
+                    |r| r.get(0),
+                )
+                .map_err(Error::from_sqlite)?;
+            // indexed: the lowest unsettled un-held sequence minus one, or
+            // `committed` when none remain.
+            let indexed = min_open.map_or(committed, |m| m - 1);
+
+            let agg: StatusAgg = conn
+                .query_row(
+                    STATUS_AGG_SQL,
+                    params![tenant as i64, indexed],
+                    status_agg_from_row,
+                )
+                .map_err(Error::from_sqlite)?;
+
+            let age_s = |ns: Option<i64>| {
+                ns.map(|t| (now_ns.saturating_sub(t).max(0) / 1_000_000_000) as u64)
+            };
+
+            Ok(TenantStatus {
+                committed,
+                indexed,
+                // COMPLETE only with no quarantine/hold at or below `indexed`
+                // and no fault (C15).
+                complete: agg.quarantine_below == 0
+                    && agg.held_below == 0
+                    && !self.inner.faulted.load(Ordering::SeqCst),
+                quarantined: agg.quarantined as u64,
+                partial: agg.partial as u64,
+                rejected: agg.rejected as u64,
+                corrupt: agg.corrupt as u64,
+                retry_exhausted: agg.retry_exhausted as u64,
+                legacy: agg.legacy as u64,
+                held: agg.held as u64,
+                held_bytes: agg.held_bytes as u64,
+                oldest_held_age_s: age_s(agg.oldest_held_ns),
+                held_since_unknown: agg.held_without_ns != 0,
+                held_known_outcome: agg.held_known_outcome as u64,
+                held_possibly_in_sink: agg.held_possibly_in_sink as u64,
+                held_attempt_unknown: agg.held_attempt_unknown as u64,
+                possibly_in_sink: agg.possibly_in_sink as u64,
+                ambiguous: agg.ambiguous as u64,
+                backlog_bytes: agg.backlog_bytes as u64,
+                oldest_unindexed_age_s: age_s(agg.oldest_unindexed_ns),
+                faulted: self.inner.faulted.load(Ordering::SeqCst),
+            })
+        })();
+        // Read-only snapshot: rollback releases the snapshot and never writes.
+        conn.execute_batch("ROLLBACK").map_err(Error::from_sqlite)?;
+        result
+    }
+
     fn durability_class(&self) -> DurabilityClass {
         DurabilityClass::LocalSync
     }
+}
+
+/// Column-ordered aggregate for [`STATUS_AGG_SQL`].
+struct StatusAgg {
+    quarantined: i64,
+    partial: i64,
+    rejected: i64,
+    corrupt: i64,
+    retry_exhausted: i64,
+    legacy: i64,
+    held: i64,
+    held_bytes: i64,
+    oldest_held_ns: Option<i64>,
+    held_without_ns: i64,
+    held_known_outcome: i64,
+    held_possibly_in_sink: i64,
+    held_attempt_unknown: i64,
+    possibly_in_sink: i64,
+    ambiguous: i64,
+    backlog_bytes: i64,
+    oldest_unindexed_ns: Option<i64>,
+    quarantine_below: i64,
+    held_below: i64,
+}
+
+fn status_agg_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<StatusAgg> {
+    Ok(StatusAgg {
+        quarantined: r.get(0)?,
+        partial: r.get(1)?,
+        rejected: r.get(2)?,
+        corrupt: r.get(3)?,
+        retry_exhausted: r.get(4)?,
+        legacy: r.get(5)?,
+        held: r.get(6)?,
+        held_bytes: r.get(7)?,
+        oldest_held_ns: r.get(8)?,
+        held_without_ns: r.get(9)?,
+        held_known_outcome: r.get(10)?,
+        held_possibly_in_sink: r.get(11)?,
+        held_attempt_unknown: r.get(12)?,
+        possibly_in_sink: r.get(13)?,
+        ambiguous: r.get(14)?,
+        backlog_bytes: r.get(15)?,
+        oldest_unindexed_ns: r.get(16)?,
+        quarantine_below: r.get(17)?,
+        held_below: r.get(18)?,
+    })
 }
 
 fn stored_batch_from_row(row: &rusqlite::Row<'_>) -> Result<StoredBatch> {

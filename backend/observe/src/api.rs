@@ -12,6 +12,7 @@ use crate::{
 use bytes::Bytes;
 use http_body_util::Full;
 use hyper::{body::Incoming, Method, Request, Response};
+use observer_ingest_log::IngestLog;
 use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
@@ -63,6 +64,43 @@ pub(crate) async fn api(app: Arc<App>, req: Request<Incoming>, _started: Instant
                 .await
                 .map_err(|_| Error::Internal)??;
             Ok(reply(204, JSON, Bytes::new()))
+        }
+        (&Method::GET, ["v1", "status"]) => {
+            // Default-deny authorization first: the tenant comes only from the
+            // active credential's grant, never from a parameter. Missing,
+            // malformed, revoked or cross-tenant credentials are refused here.
+            let authority = app.authority().clone();
+            let tenant = tokio::task::spawn_blocking(move || {
+                authority.authorize_status(&key).map(|g| g.tenant_id)
+            })
+            .await
+            .map_err(|_| Error::Internal)??;
+            // Bound concurrent snapshots: each uses one independent read-only
+            // connection and never touches the writer; 503 when saturated.
+            let _permit = app
+                .status_permits()
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| Error::Unavailable)?;
+            let app2 = app.clone();
+            let now = crate::now_ns();
+            let (logs, spans) = tokio::task::spawn_blocking(move || {
+                let logs = app2
+                    .logs()
+                    .tenant_status(tenant, now)
+                    .map_err(|_| Error::Internal)?;
+                let spans = app2
+                    .spans()
+                    .tenant_status(tenant, now)
+                    .map_err(|_| Error::Internal)?;
+                Ok::<_, Error>((logs, spans))
+            })
+            .await
+            .map_err(|_| Error::Internal)??;
+            Ok(json_reply(
+                200,
+                crate::status::response(tenant, &logs, &spans),
+            ))
         }
         _ => Err(Error::Missing),
     }
