@@ -35,8 +35,9 @@ fn one_intent_per_batch() {
     let log = common::open(&dir, "t1");
     let a1 = log.append(common::batch(1, vec![1u8; 16])).unwrap();
     let a2 = log.append(common::batch(1, vec![2u8; 16])).unwrap();
+    let a3 = log.append(common::batch(1, vec![3u8; 16])).unwrap();
 
-    // First group: two distinct intents.
+    // First group: two distinct intents on two distinct open rows.
     log.begin_attempts(
         &[
             intent(a1.position, a1.batch_id, 1, 1, 1),
@@ -45,39 +46,52 @@ fn one_intent_per_batch() {
         12,
     )
     .unwrap();
-    assert_eq!(log.attempts().unwrap().len(), 2);
+    let original = log.attempts().unwrap();
+    assert_eq!(original.len(), 2);
 
-    // Second group: one new intent (a2, new id) plus a duplicate position (a1,
-    // new id). The duplicate makes the whole group a Conflict and nothing is
-    // written.
+    // Refused group: a valid intent for a fresh row (a3, unused attempt id)
+    // FIRST, then a conflicting duplicate of an already-intended position (a1).
+    // The first INSERT would succeed in isolation, so a partial-write bug would
+    // leave it behind; the group must instead roll back atomically.
     let err = log
         .begin_attempts(
             &[
-                intent(a2.position, a2.batch_id, 1, 2, 3),
-                intent(a1.position, a1.batch_id, 1, 2, 4),
+                intent(a3.position, a3.batch_id, 1, 2, 1),
+                intent(a1.position, a1.batch_id, 1, 2, 2),
             ],
             12,
         )
         .unwrap_err();
     assert_eq!(err.kind, ErrorKind::Conflict);
 
+    // Exact original set unchanged; nothing from the refused group written.
     let got = log.attempts().unwrap();
-    assert_eq!(got.len(), 2, "all-or-nothing: no partial write");
-    assert!(got.iter().any(|s| s.position == a1.position
-        && s.attempt
-            == AttemptId {
-                epoch: 1,
-                counter: 1
-            }));
-    assert!(got.iter().any(|s| s.position == a2.position
-        && s.attempt
-            == AttemptId {
-                epoch: 1,
-                counter: 2
-            }));
+    assert_eq!(got, original, "all-or-nothing: exact set unchanged");
+    assert!(
+        !got.iter().any(|s| s.position == a3.position),
+        "the fresh intent must be absent"
+    );
     assert!(
         !got.iter().any(|s| s.attempt.epoch == 2),
-        "the refused group's new intent must not be written"
+        "the refused group's intents must not be written"
+    );
+    drop(log);
+
+    // The refusal is durable: reopen shows the same exact set, and the fresh
+    // intent is still absent.
+    let log2 = common::open(&dir, "t1");
+    assert_eq!(
+        log2.attempts().unwrap(),
+        original,
+        "exact set unchanged across reopen"
+    );
+    assert!(
+        !log2
+            .attempts()
+            .unwrap()
+            .iter()
+            .any(|s| s.position == a3.position),
+        "fresh intent still absent after reopen"
     );
     common::cleanup(&dir);
 }

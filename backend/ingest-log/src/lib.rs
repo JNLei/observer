@@ -22,24 +22,34 @@
 //!
 //! # On-disk format and rollback
 //!
-//! The database carries a `format_version` meta row. Format 3 (this crate's
-//! `FORMAT_VERSION`) adds a per-tenant `retired` counter to `tenant_usage` so
-//! out-of-order settlement can delete middle sequence numbers while still
-//! proving that no assigned sequence was silently lost. Files at format 1 and
-//! 2 migrate forward atomically (v1 → v2 → v3), each migration its own
-//! IMMEDIATE transaction, so a crash leaves either the intact old format or
-//! the complete new one — never a mix.
+//! The database carries a `format_version` meta row. This crate writes format
+//! 4 (`FORMAT_VERSION`). Format 3 adds a per-tenant `retired` counter to
+//! `tenant_usage` so out-of-order settlement can delete middle sequence
+//! numbers while still proving that no assigned sequence was silently lost;
+//! format 4 adds the `attempts` table that records write-ahead attempt
+//! intents. Files at format 1, 2 and 3 migrate forward atomically
+//! (v1 → v2 → v3 → v4), each migration its own IMMEDIATE transaction, so a
+//! crash leaves either the intact old format or the complete new one — never
+//! a mix.
 //!
-//! There is **no downgrade path**. A format-3 database cannot be opened by a
-//! build that only understands format 2 (it reports `unsupported
-//! format_version`), and a format-3 database relabeled to 2 is refused as a
-//! downgrade. **Before rolling back below this release, take and keep the
-//! database and its `-wal` file together** (back them up as a pair): rollback
-//! below this release requires the pre-S4a database. The database and WAL are
-//! a unit for durability — copy both, never the database alone, and never
-//! checkpoint a backup that omits the WAL.
+//! There is **no downgrade path**. A format-4 database cannot be opened by a
+//! build that only understands format 3 (it reports `unsupported
+//! format_version`), and a format-4 database relabeled to a lower version is
+//! refused as a downgrade. Do not relabel the `format_version` row or edit a
+//! database in place to "downgrade" it: the only supported rollback is to
+//! restore a pre-upgrade backup, and an edited file is refused.
 //!
-//! Three migration limitations are worth knowing before relying on the counter:
+//! **Rolling back below S6a** (to a build that predates format 4): stop the
+//! ingest service, then back up the database and its `-wal` file **together
+//! as a pair**, while stopped, as the consistent pre-upgrade snapshot. Copy
+//! both files — never the database alone — and never checkpoint a backup that
+//! omits the WAL. To roll back, restore the **pre-S6a snapshot** (the
+//! format-3 database and its matching WAL, if one was present) taken before
+//! the S6a upgrade. Restoring that snapshot loses every write made after it,
+//! including any attempt intents recorded since the upgrade; a backup that
+//! pairs a pre-S6a database with a newer WAL is not a valid rollback point.
+//!
+//! Four migration limitations are worth knowing before relying on the counter:
 //!
 //! * **Conservation counts, it does not identify.** The v3 invariant proves no
 //!   assigned sequence was *lost* (count), but it cannot prove a retained row
@@ -48,16 +58,22 @@
 //!   because the stored digest covers the payload, not the position. Detection
 //!   of that relabeling would need per-sequence identity evidence, which v3
 //!   does not carry.
-//! * **v1 → v2 and v2 → v3 are separate transactions.** If a v1 file migrates
-//!   to v2 and the v2 → v3 step then refuses a gap, the file is left at v2 —
-//!   the v1 → v2 transaction has already committed and is not rolled back.
-//!   The file remains openable by this release (which retries v2 → v3), but a
-//!   pre-S4a build would see it at v2 rather than v1.
+//! * **Each migration is a separate transaction.** If a v1 file migrates to
+//!   v2 and the v2 → v3 step then refuses a gap, the file is left at v2 — the
+//!   v1 → v2 transaction has already committed and is not rolled back.
+//!   Likewise a file that reaches v3 can be left at v3 if the v3 → v4 step is
+//!   interrupted before its commit. The file remains openable by this release
+//!   (which retries the remaining hops), but a pre-S4a build would see it at
+//!   v2 or v3 rather than the original format.
 //! * **v2 can only detect a gap in its defined shape.** The strict v2 check
 //!   refuses a gap at or above the lowest pending row of a tenant, but a held
 //!   row below the first pending row, a quarantined row, a wholly lost tenant,
 //!   or a lost first pending row were never recorded by v2. Those are counted
 //!   as `retired` at the v2 → v3 backfill rather than refused.
+//! * **Rollback below S6a loses post-S6a writes.** Because format 4 intents
+//!   live in a table a format-3 build does not know, restoring a pre-S6a
+//!   snapshot is the only safe way back; the v3 invariant itself is not a
+//!   downgrade tool.
 //!
 //! # Failure semantics
 //!
