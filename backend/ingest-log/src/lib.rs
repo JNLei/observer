@@ -245,6 +245,35 @@ impl Settlement {
             flags: 0,
         }
     }
+
+    pub fn retry_exhausted(http_status: Option<u16>, flags: u32) -> Self {
+        Self {
+            outcome: Outcome::RetryExhausted,
+            http_status,
+            rejected_count: None,
+            flags,
+        }
+    }
+
+    /// OR additional delivery flags into this settlement. Never overwrites
+    /// flags already present (F2: carry ambiguity flags into a partial/rejected
+    /// quarantine without losing others).
+    pub fn with_flags(mut self, flags: u32) -> Self {
+        self.flags |= flags;
+        self
+    }
+
+    /// A 200 whose rejected count is negative: an invalid sink reply (F6).
+    /// Terminal, never accepted, never retried. Quarantined as `Partial` with
+    /// no fabricated count and the invalid-partial flag set.
+    pub fn invalid_partial() -> Self {
+        Self {
+            outcome: Outcome::Partial,
+            http_status: None,
+            rejected_count: None,
+            flags: FLAG_INVALID_PARTIAL,
+        }
+    }
 }
 
 /// Result of [`IngestLog::settle`]. Only `Deleted` and `Recorded` indicate the
