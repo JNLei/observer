@@ -120,6 +120,9 @@ const SETTLE_DELETE_SQL: &str = "DELETE FROM batches WHERE pos = ?1 AND batch_id
 /// drift from the delete).
 const SETTLE_RECLAIM_SQL: &str =
     "UPDATE tenant_usage SET bytes = MAX(0, bytes - ?1), retired = retired + 1 WHERE tenant = ?2";
+const MARK_FLAGS_SELECT_SQL: &str = "SELECT outcome FROM batches WHERE pos = ?1 AND batch_id = ?2";
+const MARK_FLAGS_SQL: &str = "UPDATE batches SET delivery_flags = delivery_flags | ?1 \
+     WHERE pos = ?2 AND batch_id = ?3 AND outcome IS NULL";
 const MIGRATE_V1_V2_SQL: &str = r#"
 ALTER TABLE batches ADD COLUMN auth_hold INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE batches ADD COLUMN auth_hold_ns INTEGER;
@@ -230,6 +233,12 @@ enum Command {
         settlement: Settlement,
         reply: mpsc::Sender<Result<Settled>>,
     },
+    MarkFlags {
+        position: Position,
+        batch_id: [u8; 16],
+        flags: u32,
+        reply: mpsc::Sender<Result<Settled>>,
+    },
     HoldAuthority {
         tenant: TenantId,
         credential: CredentialId,
@@ -262,6 +271,7 @@ enum Prep {
     OkRetire(u64),
     OkHold(u64),
     OkSettle(Settled),
+    OkMarkFlags(Settled),
     OkHoldAuthority(u64),
     OkCheckpoint,
 }
@@ -726,6 +736,25 @@ impl SqliteLog {
             .map_err(|_| Error::new(ErrorKind::Closed, "writer closed"))?
     }
 
+    /// Durably OR `flags` into the delivery flags of one unsettled row (S4b).
+    /// See [`IngestLog::mark_flags`].
+    pub fn mark_flags(
+        &self,
+        position: Position,
+        batch_id: &[u8; 16],
+        flags: u32,
+    ) -> Result<Settled> {
+        let (reply, rx) = mpsc::channel();
+        self.send(Command::MarkFlags {
+            position,
+            batch_id: *batch_id,
+            flags,
+            reply,
+        })?;
+        rx.recv()
+            .map_err(|_| Error::new(ErrorKind::Closed, "writer closed"))?
+    }
+
     /// Authority hold for one credential (position-free). See
     /// [`IngestLog::hold_authority`].
     pub fn hold_authority(&self, tenant: TenantId, credential: CredentialId) -> Result<u64> {
@@ -828,6 +857,10 @@ impl IngestLog for SqliteLog {
         settlement: Settlement,
     ) -> Result<Settled> {
         self.settle(position, batch_id, settlement)
+    }
+
+    fn mark_flags(&self, position: Position, batch_id: &[u8; 16], flags: u32) -> Result<Settled> {
+        self.mark_flags(position, batch_id, flags)
     }
 
     fn hold_authority(&self, tenant: TenantId, credential: CredentialId) -> Result<u64> {
@@ -1510,6 +1543,23 @@ fn commit_progress(conn: &mut Connection, group: Vec<Command>, inner: &Arc<Inner
                     Err(e) => Err(e),
                 }
             }
+            Command::MarkFlags {
+                position,
+                batch_id,
+                flags,
+                ..
+            } => {
+                // S4b: a non-faulting mark refusal injected once (or the first
+                // N times) per open. It returns `Full` before any row change,
+                // so the transaction rolls back and the partition stays live;
+                // the consumer retries only the mark and never re-dispatches.
+                match failpoint::maybe_trigger(&inner.failpoint, Failpoint::MarkRejectOnce) {
+                    Ok(()) => {
+                        mark_flags_row(&tx, *position, batch_id, *flags).map(Prep::OkMarkFlags)
+                    }
+                    Err(e) => Err(e),
+                }
+            }
             Command::HoldAuthority {
                 tenant, credential, ..
             } => tx
@@ -1543,6 +1593,16 @@ fn commit_progress(conn: &mut Connection, group: Vec<Command>, inner: &Arc<Inner
                 match tx.commit() {
                     Ok(()) => {
                         inner.syncs.fetch_add(1, Ordering::SeqCst);
+                        // S4b crash window: pause after the ambiguity mark
+                        // commits but before the reply, so a SIGKILL here keeps
+                        // the flags durable while the consumer never sees the
+                        // reply (it never re-dispatches).
+                        if matches!(cmd, Command::MarkFlags { .. }) {
+                            let _ = failpoint::maybe_trigger(
+                                &inner.failpoint,
+                                Failpoint::MarkAfterCommit,
+                            );
+                        }
                         preps.push(prep);
                     }
                     Err(e) => {
@@ -1796,6 +1856,46 @@ fn settle_row(
     }
 }
 
+/// Durably OR `flags` into `delivery_flags` of the unsettled row at
+/// `(position, batch_id)` (S4b). The authority-hold value is irrelevant: a
+/// held-but-unsettled row is marked too. Never sets `outcome`, never deletes,
+/// and never changes a settled row.
+fn mark_flags_row(
+    tx: &Transaction<'_>,
+    position: Position,
+    batch_id: &[u8; 16],
+    flags: u32,
+) -> Result<Settled> {
+    let outcome: Option<Option<i64>> = tx
+        .query_row(
+            MARK_FLAGS_SELECT_SQL,
+            params![position, batch_id.to_vec()],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(Error::from_sqlite)?;
+    let Some(outcome) = outcome else {
+        // No row at (position, batch_id): wrong identity or already deleted.
+        return Ok(Settled::Absent);
+    };
+    if outcome.is_some() {
+        // Already settled (any outcome): never change its flags.
+        return Ok(Settled::AlreadySettled);
+    }
+    let changed = tx
+        .execute(
+            MARK_FLAGS_SQL,
+            params![flags as i64, position, batch_id.to_vec()],
+        )
+        .map_err(Error::from_sqlite)?;
+    if changed == 0 {
+        // Unreachable in the same transaction (outcome IS NULL above); treat
+        // defensively as already settled, never overwrite.
+        return Ok(Settled::AlreadySettled);
+    }
+    Ok(Settled::Recorded)
+}
+
 /// Per-request admission checks (guard, tenant quota, global quota). Errors are
 /// per-request refusals, never a group or partition refusal.
 fn quota_check(tx: &Transaction<'_>, batch: &Batch, inner: &Inner) -> Result<()> {
@@ -1931,6 +2031,12 @@ fn reply_success(group: Vec<Command>, preps: Vec<Prep>) {
             (Command::Settle { reply, .. }, Prep::Reject(e)) => {
                 let _ = reply.send(Err(e));
             }
+            (Command::MarkFlags { reply, .. }, Prep::OkMarkFlags(s)) => {
+                let _ = reply.send(Ok(s));
+            }
+            (Command::MarkFlags { reply, .. }, Prep::Reject(e)) => {
+                let _ = reply.send(Err(e));
+            }
             (Command::HoldAuthority { reply, .. }, Prep::OkHoldAuthority(n)) => {
                 let _ = reply.send(Ok(n));
             }
@@ -1964,6 +2070,9 @@ fn reply_all_err(group: Vec<Command>, e: Error) {
                 let _ = reply.send(Err(e.clone()));
             }
             Command::Settle { reply, .. } => {
+                let _ = reply.send(Err(e.clone()));
+            }
+            Command::MarkFlags { reply, .. } => {
                 let _ = reply.send(Err(e.clone()));
             }
             Command::HoldAuthority { reply, .. } => {
