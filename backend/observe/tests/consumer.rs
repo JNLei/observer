@@ -4037,6 +4037,23 @@ async fn f1_stale_held_witness_replaced_by_new_episode() {
         .unwrap();
     wait_delivered(&sink, 3, 10).await;
 
+    // The sink records seq 3's delivery before the consumer's local settle
+    // deletes the row: the 200 lands in the sink ahead of the SQLite settle
+    // that lets the tenant be pruned and re-discovered with a fresh lane
+    // boundary. If episode 2 starts while seq 3 is still only sink-delivered,
+    // the stale `live_floor` keeps seq 4 and seq 5 in the same lane, so the
+    // witness seq 4 blocks seq 5 and it is never attempted (the CI flake "seq 5
+    // not attempted"). Wait for the durable drain so the boundary reset
+    // precedes episode 2.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !settled(app.logs().as_ref()) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        settled(app.logs().as_ref()),
+        "episode 1 durably settled before episode 2"
+    );
+
     // Episode 2: a new single-lane witness (seq 4), outage rows 5..10.
     sink.set_batch_mode(4, SinkMode::Serve503NoRetry).await;
     sink.hold_reply(5).await;
