@@ -251,6 +251,67 @@ fn downgrade_refused() {
 }
 
 // ---------------------------------------------------------------------------
+// N3: a v1 file that crashed after schema creation but before the meta row
+// must be migrated (not partially stamped and left unopenable by both).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn v1_schema_with_missing_meta_migrates() {
+    let dir = common::temp_dir("v1-no-meta");
+    let path = common::db_path(&dir, "m");
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let _f = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&path)
+            .expect("create v1 db");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
+        conn.execute_batch(V1_SCHEMA).unwrap();
+        // No meta row: a crash between schema creation and the version insert.
+    }
+    // Opening must migrate atomically, not stamp-then-fail, leaving a valid v2.
+    let log = SqliteLog::open(&path, &OpenOptions::default())
+        .expect("v1-with-missing-meta must migrate, not fail");
+    let conn = log.read_connection().unwrap();
+    let version: String = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key='format_version'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(version, "2");
+    let has_outcome: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('batches') WHERE name='outcome'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(has_outcome, 1);
+    drop(conn);
+    drop(log);
+
+    // A second open is a no-op v2 open, and appends work.
+    let log2 = SqliteLog::open(&path, &OpenOptions::default()).unwrap();
+    assert!(log2.read(0, usize::MAX).unwrap().is_empty());
+    let a = log2
+        .append(Batch {
+            tenant: 1,
+            credential: 1,
+            policy_version: 1,
+            n: 1,
+            payload: vec![1u8; 16],
+        })
+        .unwrap();
+    assert!(a.position > 0);
+    common::cleanup(&dir);
+}
+
+// ---------------------------------------------------------------------------
 // 8. Migration crash atomicity (20 seeded SIGKILL runs).
 // ---------------------------------------------------------------------------
 
@@ -362,4 +423,114 @@ fn migration_crash_is_atomic() {
         failures, 0,
         "{failures}/20 migration crash cases were a mix"
     );
+}
+
+// ---------------------------------------------------------------------------
+// N5: a deterministic post-COMMIT kill must always leave a complete v2
+// database. (The pre-commit test above covers the rolled-back-v1 side; a kill
+// *inside* COMMIT itself is not deterministically placeable and is covered by
+// SQLite's atomic COMMIT — it rolls back or completes, never a mix.)
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "failpoints")]
+#[test]
+fn migration_post_commit_crash_is_complete() {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let bin = env!("CARGO_BIN_EXE_crash-child");
+    let parent = common::temp_dir("migrate-postcommit");
+    for seed in 0..20u64 {
+        let run_dir = parent.join(format!("seed-{seed}"));
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let db = run_dir.join("db.sqlite");
+        let barrier = run_dir.join("barrier");
+        std::fs::create_dir_all(&barrier).unwrap();
+
+        let mut child = Command::new(bin)
+            .arg("--mode")
+            .arg("migrate")
+            .arg("--db")
+            .arg(&db)
+            .arg("--barrier")
+            .arg(&barrier)
+            .arg("--seed")
+            .arg(seed.to_string())
+            .arg("--failpoint")
+            .arg("migrate_after_commit")
+            .arg("--at")
+            .arg("1")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn crash-child migrate (post-commit)");
+
+        let marker = barrier.join("migrate_after_commit.reached");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut reached = false;
+        while Instant::now() < deadline {
+            if marker.exists() {
+                reached = true;
+                break;
+            }
+            if child.try_wait().unwrap().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            reached,
+            "seed {seed}: child did not reach the post-commit barrier"
+        );
+        child.kill().expect("SIGKILL");
+        child.wait().expect("wait");
+
+        // A kill after COMMIT must leave a complete v2 database: version=2,
+        // the v2 columns present, and every legacy row classified.
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let version: String = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key='format_version'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let has_outcome: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('batches') WHERE name='outcome'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let unclassified: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM batches \
+                 WHERE state = 1 AND (outcome IS NULL OR outcome != 6)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        drop(conn);
+
+        assert_eq!(
+            version, "2",
+            "seed {seed}: version must be 2 after post-commit kill"
+        );
+        assert_eq!(has_outcome, 1, "seed {seed}: v2 columns must be present");
+        assert_eq!(unclassified, 0, "seed {seed}: every legacy row classified");
+
+        // And the file reopens cleanly as v2.
+        let log = SqliteLog::open(&db, &OpenOptions::default())
+            .expect("reopen complete v2 after post-commit kill");
+        let c = log.read_connection().unwrap();
+        let v: String = c
+            .query_row(
+                "SELECT value FROM meta WHERE key='format_version'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(v, "2");
+    }
+    common::cleanup(&parent);
 }

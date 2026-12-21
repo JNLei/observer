@@ -381,8 +381,9 @@ impl Authority {
     }
 
     /// Revoke a credential. Durable: sets `revoked_at` (never deletes the row),
-    /// so already-committed batches stay attributable. The caller additionally
-    /// takes the ingest-log revoke barriers and holds the committed batches.
+    /// so already-committed batches stay attributable. The caller then marks
+    /// the credential's committed batches with a position-free authority hold
+    /// (`SqliteLog::hold_authority`) so they are preserved but never delivered.
     pub fn revoke(&self, key: &Key, tenant: &str, id: &str) -> Result<()> {
         let mut db = self.db()?;
         let tx = db

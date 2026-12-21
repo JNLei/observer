@@ -133,10 +133,15 @@ fn run_migrate(args: &Args) {
 
     build_v1(&db, args.seed);
 
+    // Default to the pre-commit kill window; `--failpoint migrate_after_commit`
+    // selects the post-commit window.
+    let point = if args.failpoint.is_empty() {
+        Failpoint::MigrateBeforeCommit
+    } else {
+        Failpoint::from_name(&args.failpoint).expect("valid failpoint name")
+    };
     let opts = OpenOptions {
-        failpoint: Some(
-            FailpointConfig::at(Failpoint::MigrateBeforeCommit, args.at).with_barrier(barrier),
-        ),
+        failpoint: Some(FailpointConfig::at(point, args.at).with_barrier(barrier)),
         ..OpenOptions::default()
     };
     let _log = SqliteLog::open(&db, &opts).expect("open db (migration)");

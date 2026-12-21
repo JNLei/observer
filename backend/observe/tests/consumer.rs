@@ -285,11 +285,31 @@ async fn revoked_credential_is_held_and_never_dispatched() {
     let p = provision(&dir.0, Capture::Full);
     let (port, app) = spawn(&dir.0, Config::default()).await;
     let sink = spawn_sink().await;
+
+    // A second, unaffected credential in the same tenant, to prove the
+    // authority hold is scoped to exactly the revoked credential.
+    let owner = Key::from_token(&p.owner_token).unwrap();
+    let other = app
+        .authority()
+        .issue(
+            &owner,
+            &p.tenant,
+            CredentialConfig {
+                service: "svc2".into(),
+                permissions: vec![Action::IngestLogs, Action::IngestSpans],
+            },
+        )
+        .unwrap();
+    let (_tenant_id, revoked_credential_id) = app
+        .authority()
+        .resolve(&p.tenant, &p.credential_id)
+        .unwrap();
+
     ingest_logs(port, &p.token, 3);
+    ingest_logs(port, &other.token, 3);
 
     // Revoke the credential durably WITHOUT holding its batches: the consumer
     // must itself recheck authority, hold them and never dispatch.
-    let owner = Key::from_token(&p.owner_token).unwrap();
     app.authority()
         .revoke(&owner, &p.tenant, &p.credential_id)
         .unwrap();
@@ -297,20 +317,33 @@ async fn revoked_credential_is_held_and_never_dispatched() {
     let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
     let stats = run_to_drain(&app, url).await;
 
-    // Never dispatched, never retired: held and preserved.
-    assert_eq!(sink.requests.load(Ordering::SeqCst), 0);
-    assert_eq!(stats.dispatched, 0);
-    assert_eq!(stats.retired, 0);
-    // The position-free authority hold holds the whole credential on the first
-    // recheck, so the remaining batches are skipped as already-held; at least
-    // one recheck must have fired.
-    assert!(
-        stats.revoked_held >= 1,
-        "recheck must authority-hold: {stats:?}"
+    // The unaffected credential delivers and retires; the revoked one never
+    // does.
+    assert_eq!(
+        stats.dispatched, 3,
+        "only the unaffected credential delivers"
     );
+    assert_eq!(stats.retired, 3);
+    assert_eq!(sink.requests.load(Ordering::SeqCst), 3);
+
+    // Exact durable identity: the three retained rows are authority-held with
+    // no recorded outcome, and belong to the revoked credential only (the
+    // unaffected credential's rows were delivered and deleted).
     let batches = app.logs().read(0, usize::MAX).unwrap();
-    assert_eq!(batches.len(), 3);
-    assert!(batches.iter().all(|b| b.state == BatchState::Held));
+    assert_eq!(
+        batches.len(),
+        3,
+        "only the revoked credential's rows remain"
+    );
+    for b in &batches {
+        assert_eq!(
+            b.credential, revoked_credential_id,
+            "authority hold must be scoped to the revoked credential"
+        );
+        assert!(b.auth_hold, "revoked row must be authority-held");
+        assert_eq!(b.outcome, None, "a pre-dispatch hold stores no outcome");
+        assert_eq!(b.state, BatchState::Held);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -794,10 +827,123 @@ async fn legacy_rows_never_dispatched() {
         .all(|b| b.outcome == Some(Outcome::LegacyUnresolved)));
     assert!(batches.iter().all(|b| b.state == BatchState::Held));
 
-    // Restart (a fresh consumer run): legacy rows are still never dispatched.
+    // Restart: a real reopen (drop the App, open it again) — legacy rows are
+    // still never dispatched.
+    drop(app);
+    let app = Arc::new(App::open(&dir.0, Config::default()).unwrap());
     let sink2 = spawn_sink().await;
     let url2 = format!("http://127.0.0.1:{}/v1/logs", sink2.port);
     let stats2 = run_to_drain(&app, url2).await;
     assert_eq!(stats2.dispatched, 0, "legacy rows must never dispatch");
     assert_eq!(sink2.requests.load(Ordering::SeqCst), 0);
+}
+
+// ---------------------------------------------------------------------------
+// B1 regression: a terminal quarantine, a real App reopen, later same-tenant
+// deliveries, then another reopen — all without resending the quarantined row.
+// ---------------------------------------------------------------------------
+
+/// Like `common::spawn` but returns the serve task handle so the App's last
+/// `Arc` can be dropped for a clean, real reopen.
+async fn spawn_controlled(
+    dir: &std::path::Path,
+    cfg: Config,
+) -> (u16, Arc<App>, tokio::task::JoinHandle<()>) {
+    let app = Arc::new(App::open(dir, cfg).unwrap());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let app2 = app.clone();
+    let handle = tokio::spawn(async move {
+        let _ = observer_observe::ingest::serve(listener, app2).await;
+    });
+    (port, app, handle)
+}
+
+/// A terminal 400 quarantines the first batch and Stops the consumer; a real
+/// reopen, then delivery of the remaining batches, then another reopen must
+/// all succeed, with the quarantined row preserved and never re-sent. This is
+/// the B1 review finding: the settled row used to make `verify_integrity`
+/// report a false `gap` on the second reopen.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn quarantine_restart_deliver_then_reopen() {
+    let dir = TempDir::new();
+    let p = provision(&dir.0, Capture::Full);
+    let (port, app, serve_handle) = spawn_controlled(&dir.0, Config::default()).await;
+    let sink = spawn_sink().await;
+    ingest_logs(port, &p.token, 3);
+    *sink.mode.lock().await = SinkMode::Serve400;
+
+    // First run: the 400 quarantines batch 1 and the consumer Stops.
+    let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
+    let stats = run_until_stopped(&app, url.clone()).await;
+    assert_eq!(stats.permanent, 1);
+    assert_eq!(sink.requests.load(Ordering::SeqCst), 1);
+
+    // Quarantine is durable: batch 1 rejected, the rest still unsettled.
+    {
+        let batches = app.logs().read(0, usize::MAX).unwrap();
+        assert_eq!(batches.len(), 3);
+        assert_eq!(batches[0].outcome, Some(Outcome::Rejected));
+        assert_eq!(batches[0].http_status, Some(400));
+        assert!(!batches[0].auth_hold);
+        assert!(batches[1..].iter().all(|b| b.outcome.is_none()));
+    }
+
+    // Drop the App (serve task first) for a clean reopen.
+    serve_handle.abort();
+    let _ = serve_handle.await; // ensure the serve task's Arc is dropped
+    drop(app);
+
+    // Reopen right after the Stop: must succeed and preserve the quarantine.
+    let app2 = Arc::new(App::open(&dir.0, Config::default()).unwrap());
+    {
+        let batches = app2.logs().read(0, usize::MAX).unwrap();
+        assert_eq!(batches.len(), 3);
+        assert_eq!(batches[0].outcome, Some(Outcome::Rejected));
+    }
+
+    // Deliver the remaining batches with a healthy sink: exactly the two
+    // unsettled batches deliver once, and the quarantined row is not re-sent.
+    *sink.mode.lock().await = SinkMode::Ok;
+    let (tx, rx) = watch::channel(false);
+    let handle = tokio::spawn(consumer::run(
+        Signal::Logs,
+        app2.logs().clone(),
+        app2.authority().clone(),
+        url.clone(),
+        fast_cfg(),
+        rx,
+    ));
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let remaining = app2.logs().read(0, usize::MAX).unwrap();
+        if remaining.len() == 1 && remaining[0].outcome == Some(Outcome::Rejected) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "later batches did not drain: {:?}",
+            remaining
+                .iter()
+                .map(|b| (b.position, b.outcome))
+                .collect::<Vec<_>>()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let _ = tx.send(true);
+    let stats2 = handle.await.unwrap();
+    assert_eq!(stats2.dispatched, 2, "only the unsettled batches deliver");
+    assert_eq!(stats2.retired, 2);
+
+    // Total sink requests: the one 400 plus the two deliveries. No resend.
+    assert_eq!(sink.requests.load(Ordering::SeqCst), 3);
+
+    // Drop and reopen again: the quarantine + delivered gap must not corrupt.
+    drop(app2);
+    let app3 = App::open(&dir.0, Config::default()).unwrap();
+    let batches = app3.logs().read(0, usize::MAX).unwrap();
+    assert_eq!(batches.len(), 1, "only the quarantined batch remains");
+    assert_eq!(batches[0].outcome, Some(Outcome::Rejected));
+    assert_eq!(batches[0].http_status, Some(400));
+    assert!(!batches[0].auth_hold);
 }

@@ -24,6 +24,7 @@ use crate::{
     Appended, Batch, BatchState, CommitGuard, CredentialId, DurabilityClass, Error, ErrorKind,
     IngestLog, LegacyClass, LegacyHoldClass, Outcome, Position, Result, Settled, Settlement, Stats,
     StoredBatch, TenantId, TenantSeq, TenantStats, FLAG_INVALID_PARTIAL, FLAG_POSSIBLY_IN_SINK,
+    FLAG_REVOKED_AFTER_DISPATCH,
 };
 
 /// Minimum linked SQLite version (WAL-reset fix and the WAL contract used here).
@@ -106,7 +107,7 @@ const SETTLE_SELECT_SQL: &str =
     "SELECT outcome, auth_hold, tenant, n, length(payload) FROM batches \
      WHERE pos = ?1 AND batch_id = ?2";
 const SETTLE_UPDATE_SQL: &str = "UPDATE batches SET outcome = ?1, outcome_ns = ?2, \
-    http_status = ?3, rejected_count = ?4, delivery_flags = ?5 \
+    http_status = ?3, rejected_count = ?4, delivery_flags = delivery_flags | ?5 \
     WHERE pos = ?6 AND batch_id = ?7 AND outcome IS NULL";
 const SETTLE_DELETE_SQL: &str = "DELETE FROM batches WHERE pos = ?1 AND batch_id = ?2";
 const SETTLE_RECLAIM_SQL: &str =
@@ -467,13 +468,33 @@ impl SqliteLog {
             .map(|s| s.parse().unwrap_or(-1));
         match existing {
             None => {
-                conn.execute(
-                    "INSERT INTO meta(key, value) VALUES('format_version', ?1)",
-                    params![FORMAT_VERSION.to_string()],
-                )
-                .map_err(Error::from_sqlite)?;
-                conn.execute_batch(OPEN_INDEX_SQL)
+                // No `format_version` row: either a fresh v2 file or a v1 file
+                // that crashed after creating its schema but before writing the
+                // meta row. Distinguish by the v2 `outcome` column rather than
+                // stamping a version that the index then contradicts (which
+                // would leave a v1-schema file permanently unopenable by both).
+                let has_outcome: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM pragma_table_info('batches') \
+                         WHERE name = 'outcome'",
+                        [],
+                        |r| r.get(0),
+                    )
                     .map_err(Error::from_sqlite)?;
+                if has_outcome == 0 {
+                    // v1 schema with missing meta: migrate (atomic, adds the
+                    // columns and stamps the version) instead of partial
+                    // stamping.
+                    migrate_v1_v2(&mut conn, options)?;
+                } else {
+                    conn.execute(
+                        "INSERT INTO meta(key, value) VALUES('format_version', ?1)",
+                        params![FORMAT_VERSION.to_string()],
+                    )
+                    .map_err(Error::from_sqlite)?;
+                    conn.execute_batch(OPEN_INDEX_SQL)
+                        .map_err(Error::from_sqlite)?;
+                }
             }
             Some(1) => {
                 // v1 → v2 migration: one IMMEDIATE transaction covering the
@@ -617,7 +638,11 @@ impl SqliteLog {
     }
 
     /// Shared side of the commit/revoke lock. I3 holds this across its
-    /// recheck-and-commit and [`SqliteLog::revoke_barrier`] across revocation.
+    /// recheck-and-commit. Production revocation no longer takes the barrier:
+    /// writes are serialized on one writer thread and the commit guard is
+    /// re-read inside the group transaction, so an append either commits before
+    /// [`SqliteLog::hold_authority`] and is then held, or is guard-rejected.
+    /// Both seams remain for the I3 revocation tests.
     pub fn commit_barrier(&self) -> RwLockReadGuard<'_, ()> {
         self.inner
             .barrier
@@ -625,7 +650,9 @@ impl SqliteLog {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Exclusive side of the commit/revoke lock (I3 revocation).
+    /// Exclusive side of the commit/revoke lock. **Test-only I3 seam** (see
+    /// [`SqliteLog::commit_barrier`]): production revocation does not use it.
+    /// Delete in S7.
     pub fn revoke_barrier(&self) -> RwLockWriteGuard<'_, ()> {
         self.inner
             .barrier
@@ -1023,7 +1050,12 @@ fn verify_integrity(conn: &Connection) -> Result<()> {
             bytes: 0,
         });
         e.seqs.push(b.tenant_seq);
-        if b.state == BatchState::Pending {
+        // Only genuinely unsettled rows (no recorded outcome) take part in the
+        // pending-continuity check. A settled row with `outcome != NULL` keeps
+        // its derived `Pending` state (quarantine: auth_hold=0, state=0) but is
+        // not pending for the purpose of this invariant: later rows may have
+        // been delivered and deleted while it stays quarantined (B1).
+        if b.state == BatchState::Pending && b.outcome.is_none() {
             e.pending.push(b.tenant_seq);
         }
         e.bytes += b.payload.len() as i64;
@@ -1067,6 +1099,12 @@ fn verify_integrity(conn: &Connection) -> Result<()> {
         // (3) Pending rows cover [first_pending, high_water] (they end at the
         // high-water mark; held rows may fill gaps in between or sit sparse
         // below). No pending rows (all retained are held) is legitimate.
+        //
+        // NOTE (S4, not reachable in S1): this invariant assumes in-order
+        // settlement. C10/C14 out-of-order settlement may delete a tenant's
+        // middle sequence numbers and leave an earlier row genuinely pending,
+        // which would falsely report a gap here. S4 must relax (3) to
+        // `pending ⊆ [1, high_water]` before concurrent dispatch is enabled.
         if let Some(&first_pending) = agg.pending.first() {
             // `agg.seqs` is sorted and unique; the retained suffix from
             // `first_pending` must be exactly the contiguous run up to
@@ -1614,6 +1652,12 @@ fn settle_row(
             }
         }
     }
+    // The consumer never dispatches a row that is already authority-held, so a
+    // settle landing on a held row can only be the reply to an in-flight send
+    // that raced a revoke (C17): mark it revoked-after-dispatch.
+    if auth_hold == 1 {
+        flags |= FLAG_REVOKED_AFTER_DISPATCH;
+    }
 
     let changed = tx
         .execute(
@@ -1986,7 +2030,8 @@ fn migrate_v1_v2(conn: &mut Connection, options: &OpenOptions) -> Result<()> {
     }
 
     tx.execute(
-        "UPDATE meta SET value = ?1 WHERE key = 'format_version'",
+        "INSERT INTO meta(key, value) VALUES('format_version', ?1) \
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         params![FORMAT_VERSION.to_string()],
     )
     .map_err(Error::from_sqlite)?;
@@ -1995,6 +2040,11 @@ fn migrate_v1_v2(conn: &mut Connection, options: &OpenOptions) -> Result<()> {
     let _ = failpoint::maybe_trigger(&options.failpoint, Failpoint::MigrateBeforeCommit);
 
     tx.commit().map_err(Error::from_sqlite)?;
+
+    // Kill window after COMMIT (migration crash test): the migration is
+    // durable and complete here, but the open has not yet finished.
+    let _ = failpoint::maybe_trigger(&options.failpoint, Failpoint::MigrateAfterCommit);
+
     Ok(())
 }
 

@@ -7,7 +7,7 @@ mod common;
 
 use observer_ingest_log::{
     Appended, Batch, BatchState, ErrorKind, IngestLog, OpenOptions, Outcome, Settled, Settlement,
-    SqliteLog, FLAG_INVALID_PARTIAL,
+    SqliteLog, FLAG_INVALID_PARTIAL, FLAG_REVOKED_AFTER_DISPATCH,
 };
 
 fn append(log: &SqliteLog, tenant: u64, credential: u64, tag: u8, n: u64) -> Appended {
@@ -120,6 +120,9 @@ fn settle_accepted_on_auth_hold_keeps_row() {
     assert_eq!(got[0].outcome, Some(Outcome::Accepted));
     assert!(got[0].auth_hold);
     assert_eq!(got[0].state, BatchState::Held);
+    // A settle on a held row is the reply to an in-flight send that raced a
+    // revoke: it must be marked revoked-after-dispatch (C17/N1).
+    assert_ne!(got[0].flags & FLAG_REVOKED_AFTER_DISPATCH, 0);
     assert_eq!(
         log.tenant_stats(1).unwrap().bytes,
         16,
@@ -381,5 +384,89 @@ fn read_open_returns_only_open_batches_for_tenant() {
         .read_open(2, b1.tenant_seq, 10, usize::MAX)
         .unwrap()
         .is_empty());
+    common::cleanup(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// 12. S1 regression: a terminal quarantine followed by later same-tenant
+// deliveries must reopen cleanly and keep appending (B1 review finding).
+// ---------------------------------------------------------------------------
+
+/// A terminal outcome on the first batch, then accepted (delivered+deleted)
+/// batches later, must reopen cleanly and keep appending. Regression for the
+/// B1 review finding: a settled row with `outcome != NULL` used to be counted
+/// as `Pending` (its derived state), so the deletion of later sequence numbers
+/// produced a false `tenant ... gap` on the next open.
+#[test]
+fn terminal_settle_then_later_deliver_reopens_and_appends() {
+    let dir = common::temp_dir("settle-reopen");
+    let path = common::db_path(&dir, "s");
+    let (q1, q2) = {
+        let log = common::open(&dir, "s");
+        // Tenant 1: partial quarantine first, then accepted deliveries.
+        // Tenant 2: rejected quarantine first, then accepted deliveries.
+        let t1: Vec<Appended> = (0..3u8).map(|i| append(&log, 1, 1, i + 1, 1)).collect();
+        let t2: Vec<Appended> = (0..2u8).map(|i| append(&log, 2, 2, i + 1, 1)).collect();
+
+        assert_eq!(
+            log.settle(t1[0].position, &t1[0].batch_id, Settlement::partial(1))
+                .unwrap(),
+            Settled::Recorded
+        );
+        assert_eq!(
+            log.settle(t2[0].position, &t2[0].batch_id, Settlement::rejected(400))
+                .unwrap(),
+            Settled::Recorded
+        );
+        // Later successful same-tenant deliveries delete those rows.
+        assert_eq!(
+            log.settle(t1[1].position, &t1[1].batch_id, Settlement::accepted())
+                .unwrap(),
+            Settled::Deleted
+        );
+        assert_eq!(
+            log.settle(t1[2].position, &t1[2].batch_id, Settlement::accepted())
+                .unwrap(),
+            Settled::Deleted
+        );
+        assert_eq!(
+            log.settle(t2[1].position, &t2[1].batch_id, Settlement::accepted())
+                .unwrap(),
+            Settled::Deleted
+        );
+        (t1[0].position, t2[0].position)
+    };
+
+    // Reopen after the deliveries: the quarantined rows must not make the
+    // pending-continuity check report a false gap.
+    let log = SqliteLog::open(&path, &OpenOptions::default())
+        .expect("reopen after terminal-then-deliver");
+    let got = log.read(0, usize::MAX).unwrap();
+    assert_eq!(got.len(), 2, "only the two quarantined rows remain");
+    let partial = got.iter().find(|b| b.position == q1).unwrap();
+    assert_eq!(partial.outcome, Some(Outcome::Partial));
+    assert_eq!(partial.rejected_count, Some(1));
+    assert!(!partial.auth_hold, "quarantine is not an authority hold");
+    let rejected = got.iter().find(|b| b.position == q2).unwrap();
+    assert_eq!(rejected.outcome, Some(Outcome::Rejected));
+    assert_eq!(rejected.http_status, Some(400));
+    assert!(!rejected.auth_hold, "quarantine is not an authority hold");
+
+    // Append above the high-water mark and settle it; a second reopen is clean.
+    let a = append(&log, 1, 1, 9, 1);
+    assert_eq!(
+        log.settle(a.position, &a.batch_id, Settlement::accepted())
+            .unwrap(),
+        Settled::Deleted
+    );
+    drop(log);
+
+    let log2 = SqliteLog::open(&path, &OpenOptions::default()).expect("reopen after append");
+    let got2 = log2.read(0, usize::MAX).unwrap();
+    assert_eq!(
+        got2.len(),
+        2,
+        "quarantined rows preserved, appended row deleted"
+    );
     common::cleanup(&dir);
 }
