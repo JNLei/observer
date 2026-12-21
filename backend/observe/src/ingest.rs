@@ -146,6 +146,19 @@ impl App {
         &self.authority
     }
 
+    /// Number of free commit permits for one signal. Test observability only:
+    /// the isolation test staggers its in-flight requests on this so it can
+    /// deterministically fill the commit capacity instead of sleeping a fixed
+    /// interval that is too short under load.
+    #[doc(hidden)]
+    pub fn commit_permits_available(&self, spans: bool) -> usize {
+        if spans {
+            self.spans_commit.available_permits()
+        } else {
+            self.logs_commit.available_permits()
+        }
+    }
+
     /// Hold every committed batch of a revoked credential on both signals. The
     /// authority hold is position-free and idempotent, so this both finishes an
     /// interrupted revoke and is a no-op on a clean reopen.

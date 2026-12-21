@@ -34,22 +34,35 @@ fn run_production(dir: &TempDir, stall_spans: bool) {
             logs_request(vec![make_log(1)], vec![])
         };
         let handles: Vec<_> = (0..8)
-            .map(|_| {
+            .map(|i| {
                 let tok = p.token.clone();
                 let b = body.clone();
-                std::thread::spawn(move || {
+                let handle = std::thread::spawn(move || {
                     if stall_spans {
                         post_spans(port, &tok, b)
                     } else {
                         post_logs(port, &tok, b)
                     }
-                })
+                });
+                // Deterministic synchronization: wait for this request to reach
+                // the commit stage (its permit is held) before sending the
+                // next, so the eight requests pass the smaller decode bound
+                // (`max_decoders` = 4) one at a time. Sending all eight at once
+                // and sleeping a fixed interval lets them burst the decoder and
+                // get refused 503 before they ever hold a commit permit, so the
+                // commit capacity never fills (CI flake).
+                let target = 8 - (i as usize + 1);
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while app.commit_permits_available(stall_spans) > target {
+                    assert!(
+                        Instant::now() < deadline,
+                        "request {i} never reached the commit stage"
+                    );
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                handle
             })
             .collect();
-
-        // Let them reach the stalled commit stage (authorize + decode are
-        // ~ms; this is ample).
-        std::thread::sleep(Duration::from_millis(1500));
 
         // The stalled signal's commit capacity is now full: one more request on
         // that signal is refused 503 (bounded per-signal concurrency), which
