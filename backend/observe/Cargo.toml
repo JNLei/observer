@@ -23,7 +23,7 @@ rusqlite = { version = "0.39", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["arbitrary_precision"] }
 sha2 = "0.10"
-tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 
 [features]
 default = []
@@ -32,6 +32,9 @@ default = []
 # release and benchmark builds; the ingest-log crate refuses a release build
 # with failpoints enabled.
 failpoints = ["observer-ingest-log/failpoints"]
+# Test-only consumer mutations for the S6b TEST-066 negative controls (§7).
+# Off by default and compile-refused in release builds (mirrors `failpoints`).
+test-mutants = []
 
 [[bin]]
 name = "consumer-crash-child"
