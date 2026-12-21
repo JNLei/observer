@@ -129,21 +129,155 @@ pub enum BatchState {
 }
 
 impl BatchState {
+    /// Legacy `state` column encoding (the I3 hold flag; the authority hold is
+    /// the separate `auth_hold` column, and the derived state is
+    /// `Held` when either is set).
     pub fn to_i64(self) -> i64 {
         match self {
             BatchState::Pending => 0,
             BatchState::Held => 1,
         }
     }
+}
 
-    fn from_i64(v: i64) -> Self {
-        if v == 1 {
-            BatchState::Held
-        } else {
-            BatchState::Pending
+/// Delivery flags recorded in the `delivery_flags` column (a bitset).
+pub const FLAG_AMBIGUOUS_ATTEMPT: u32 = 1 << 0;
+pub const FLAG_POSSIBLY_IN_SINK: u32 = 1 << 1;
+pub const FLAG_REVOKED_AFTER_DISPATCH: u32 = 1 << 2;
+pub const FLAG_INVALID_PARTIAL: u32 = 1 << 3;
+
+/// Batch settlement outcome (C9). Stored in the `outcome` column; `None` in
+/// [`StoredBatch`] means "unsettled".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// Sink confirmed durable complete success. Retired (deleted) unless a
+    /// later authority hold retained it.
+    Accepted,
+    /// 200 with a non-zero rejected count. Terminal, never retried.
+    Partial,
+    /// Permanent 4xx/5xx rejection. Terminal, never retried.
+    Rejected,
+    /// The sanitized envelope failed to decode. Terminal, never retried.
+    Corrupt,
+    /// Retry budget exhausted (S3). Terminal, never retried.
+    RetryExhausted,
+    /// Migrated from a legacy I3 `state=1` row whose cause is unknown.
+    LegacyUnresolved,
+}
+
+impl Outcome {
+    /// Stored integer code (`NULL` is the unsettled state, not an `Outcome`).
+    pub(crate) fn to_i64(self) -> i64 {
+        match self {
+            Outcome::Accepted => 1,
+            Outcome::Partial => 2,
+            Outcome::Rejected => 3,
+            Outcome::Corrupt => 4,
+            Outcome::RetryExhausted => 5,
+            Outcome::LegacyUnresolved => 6,
+        }
+    }
+
+    pub(crate) fn from_i64(v: i64) -> Option<Self> {
+        Some(match v {
+            1 => Outcome::Accepted,
+            2 => Outcome::Partial,
+            3 => Outcome::Rejected,
+            4 => Outcome::Corrupt,
+            5 => Outcome::RetryExhausted,
+            6 => Outcome::LegacyUnresolved,
+            _ => return None,
+        })
+    }
+
+    /// Whether a settled row with this outcome is a quarantine: retained,
+    /// never dispatched, never retired by the consumer.
+    pub fn is_quarantine(self) -> bool {
+        !matches!(self, Outcome::Accepted)
+    }
+}
+
+/// What the sink reported for one batch, submitted to [`IngestLog::settle`].
+#[derive(Debug, Clone, Copy)]
+pub struct Settlement {
+    pub outcome: Outcome,
+    /// Sink HTTP status for a terminal outcome (e.g. a permanent rejection).
+    pub http_status: Option<u16>,
+    /// Sink-reported rejected record count (partial outcome).
+    pub rejected_count: Option<u64>,
+    /// Delivery flags to record with the settlement (`FLAG_*` bits).
+    pub flags: u32,
+}
+
+impl Settlement {
+    pub fn accepted() -> Self {
+        Self {
+            outcome: Outcome::Accepted,
+            http_status: None,
+            rejected_count: None,
+            flags: 0,
+        }
+    }
+
+    pub fn partial(rejected_count: u64) -> Self {
+        Self {
+            outcome: Outcome::Partial,
+            http_status: None,
+            rejected_count: Some(rejected_count),
+            flags: 0,
+        }
+    }
+
+    pub fn rejected(http_status: u16) -> Self {
+        Self {
+            outcome: Outcome::Rejected,
+            http_status: Some(http_status),
+            rejected_count: None,
+            flags: 0,
+        }
+    }
+
+    pub fn corrupt() -> Self {
+        Self {
+            outcome: Outcome::Corrupt,
+            http_status: None,
+            rejected_count: None,
+            flags: 0,
         }
     }
 }
+
+/// Result of [`IngestLog::settle`]. Only `Deleted` and `Recorded` indicate the
+/// settlement changed durable state; the others mean nothing was written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Settled {
+    /// Accepted and not authority-held: the row was deleted and its quota
+    /// bytes reclaimed.
+    Deleted,
+    /// The outcome was recorded and the row is retained (a quarantine, or an
+    /// authority hold kept an accepted row).
+    Recorded,
+    /// The row was already settled: nothing changed, nothing deleted, and
+    /// this does not count as new progress.
+    AlreadySettled,
+    /// No row exists at `(position, batch_id)`: nothing changed.
+    Absent,
+}
+
+/// Classification of a legacy I3 `state=1` row during the v1→v2 migration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LegacyClass {
+    /// Credential is still active: the hold was terminal, but the specific
+    /// reason (partial/permanent/corrupt) is unknown.
+    Active,
+    /// Credential is revoked or missing: the cause is unknown and part of it
+    /// may be in flight; treat as an authority hold.
+    RevokedOrMissing,
+}
+
+/// Classifier callback for the v1→v2 migration. The ingest-log core has no
+/// authority knowledge, so the caller supplies this.
+pub type LegacyHoldClass = Arc<dyn Fn(TenantId, CredentialId) -> LegacyClass + Send + Sync>;
 
 /// A stored batch as read back by [`IngestLog::read`].
 #[derive(Debug, Clone)]
@@ -158,6 +292,17 @@ pub struct StoredBatch {
     pub n: u64,
     pub sha256: [u8; 32],
     pub state: BatchState,
+    /// Authority hold (revocation), independent of `outcome`.
+    pub auth_hold: bool,
+    /// Settled outcome; `None` means unsettled.
+    pub outcome: Option<Outcome>,
+    /// Sink-reported rejected count (partial outcome); `None` when the sink
+    /// did not report one.
+    pub rejected_count: Option<u64>,
+    /// Sink HTTP status for a terminal outcome; `None` when not applicable.
+    pub http_status: Option<u16>,
+    /// Delivery flags (`FLAG_*` bits).
+    pub flags: u32,
     pub payload: Vec<u8>,
 }
 
@@ -268,9 +413,53 @@ pub trait IngestLog: Send + Sync {
     /// Record delivery progress for a consumer (monotonic per consumer).
     fn checkpoint(&self, consumer: &str, position: Position) -> Result<()>;
 
-    /// Retire batches with `position <= position` that are not held. Returns
-    /// the number retired. Positions are never reused after retirement.
+    /// Retire batches with `position <= position` that are not held, not
+    /// authority-held and not settled. Returns the number retired. Positions
+    /// are never reused after retirement.
+    ///
+    /// **Test-only I2 seam.** A prefix retire is correct only while a single
+    /// consumer processes strictly in order. With fair or concurrent dispatch
+    /// it can drop other tenants' undelivered rows below the prefix; the
+    /// scoped [`IngestLog::settle`] replaces it on the consumer path, which
+    /// therefore never calls `retire`.
     fn retire(&self, position: Position) -> Result<u64>;
+
+    /// Settle one batch's outcome, scoped to `(position, batch_id)` (C10).
+    ///
+    /// One transaction on the writer thread:
+    /// * an unsettled row is recorded with `settlement`, then deleted (with
+    ///   its quota bytes reclaimed) only when the outcome is `accepted` and
+    ///   `auth_hold = 0`;
+    /// * a row already settled with any outcome is never changed or deleted
+    ///   ([`Settled::AlreadySettled`]);
+    /// * a missing `(position, batch_id)` changes nothing ([`Settled::Absent`]).
+    ///
+    /// Wrong identity or a conflicting settlement can never delete, change or
+    /// count as successful progress.
+    fn settle(
+        &self,
+        position: Position,
+        batch_id: &[u8; 16],
+        settlement: Settlement,
+    ) -> Result<Settled>;
+
+    /// Authority hold for one credential (position-free). Sets `auth_hold = 1`
+    /// on every not-yet-held row of that credential, whatever its outcome, so
+    /// a revocation is orthogonal to settlement. Returns the number of rows
+    /// newly held.
+    fn hold_authority(&self, tenant: TenantId, credential: CredentialId) -> Result<u64>;
+
+    /// Read open (unsettled, `auth_hold = 0`) batches for one tenant with
+    /// `tenant_seq > after_seq`, in sequence order, up to `limit` batches or
+    /// `max_bytes` of payload (at least one batch when any exists). The fair
+    /// scheduler (S4) uses this; the in-order consumer keeps using [`read`].
+    fn read_open(
+        &self,
+        tenant: TenantId,
+        after_seq: TenantSeq,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Result<Vec<StoredBatch>>;
 
     /// Aggregate stats for the partition.
     fn stats(&self) -> Stats;

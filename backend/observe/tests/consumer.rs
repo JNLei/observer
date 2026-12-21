@@ -5,7 +5,7 @@
 mod common;
 
 use common::*;
-use observer_ingest_log::{BatchState, IngestLog, StoredBatch};
+use observer_ingest_log::{BatchState, IngestLog, Outcome, StoredBatch};
 use observer_observe::{
     authority::{Action, Capture, CredentialConfig, Key, TenantConfig},
     consumer::{self, ConsumerConfig, ConsumerStats, Signal},
@@ -301,7 +301,13 @@ async fn revoked_credential_is_held_and_never_dispatched() {
     assert_eq!(sink.requests.load(Ordering::SeqCst), 0);
     assert_eq!(stats.dispatched, 0);
     assert_eq!(stats.retired, 0);
-    assert_eq!(stats.revoked_held, 3);
+    // The position-free authority hold holds the whole credential on the first
+    // recheck, so the remaining batches are skipped as already-held; at least
+    // one recheck must have fired.
+    assert!(
+        stats.revoked_held >= 1,
+        "recheck must authority-hold: {stats:?}"
+    );
     let batches = app.logs().read(0, usize::MAX).unwrap();
     assert_eq!(batches.len(), 3);
     assert!(batches.iter().all(|b| b.state == BatchState::Held));
@@ -364,7 +370,14 @@ async fn partial_success_is_preserved_and_fails_closed() {
     // Never retried: exactly one request.
     assert_eq!(sink.requests.load(Ordering::SeqCst), 1);
     let batches = app.logs().read(0, usize::MAX).unwrap();
-    assert_eq!(batches[0].state, BatchState::Held);
+    // The partial batch is settled (quarantined) with the raw rejected count
+    // and no authority hold; the second batch stays unsettled.
+    assert_eq!(batches[0].outcome, Some(Outcome::Partial));
+    assert_eq!(batches[0].rejected_count, Some(1));
+    assert!(!batches[0].auth_hold);
+    assert_eq!(batches[0].state, BatchState::Pending);
+    assert_eq!(batches[1].outcome, None);
+    assert!(!batches[1].auth_hold);
     assert_eq!(batches[1].state, BatchState::Pending);
 }
 
@@ -386,7 +399,11 @@ async fn permanent_rejection_is_preserved_and_fails_closed() {
     assert_eq!(stats.retired, 0);
     assert_eq!(sink.requests.load(Ordering::SeqCst), 1);
     let batches = app.logs().read(0, usize::MAX).unwrap();
-    assert_eq!(batches[0].state, BatchState::Held);
+    // The permanent rejection is settled with the sink's HTTP status and no
+    // authority hold.
+    assert_eq!(batches[0].outcome, Some(Outcome::Rejected));
+    assert_eq!(batches[0].http_status, Some(400));
+    assert!(!batches[0].auth_hold);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -626,4 +643,161 @@ async fn sigterm_exits_promptly_with_blocked_consumers() {
         code.success(),
         "observe exited with non-zero status after SIGTERM: {code:?}"
     );
+}
+
+/// Build a format-1 `logs.sqlite` with legacy `state=1` rows and pending rows
+/// attributed to `(tenant, credential)`. Pending rows carry valid stored
+/// envelopes so the consumer can decode and dispatch them; legacy rows are
+/// arbitrary bytes that are never decoded.
+fn build_v1_logs(dir: &std::path::Path, tenant: u64, credential: u64) {
+    use observer_observe::stored::{self, CaptureStatus};
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::OpenOptionsExt;
+
+    const V1_SCHEMA: &str = r#"
+CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE batches (
+    pos INTEGER PRIMARY KEY AUTOINCREMENT,
+    tenant INTEGER NOT NULL,
+    tenant_seq INTEGER NOT NULL,
+    batch_id BLOB NOT NULL UNIQUE,
+    credential INTEGER NOT NULL,
+    policy_version INTEGER NOT NULL,
+    ingested_ns INTEGER NOT NULL,
+    n INTEGER NOT NULL,
+    sha256 BLOB NOT NULL,
+    payload BLOB NOT NULL,
+    state INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(tenant, tenant_seq)
+);
+CREATE TABLE dispositions (
+    pos INTEGER NOT NULL, ordinal INTEGER NOT NULL, reason INTEGER NOT NULL,
+    at_ns INTEGER NOT NULL, PRIMARY KEY(pos, ordinal)
+);
+CREATE TABLE checkpoints (
+    consumer TEXT NOT NULL, pos INTEGER NOT NULL, updated_ns INTEGER NOT NULL,
+    PRIMARY KEY(consumer)
+);
+CREATE TABLE tenant_usage (
+    tenant INTEGER PRIMARY KEY, bytes INTEGER NOT NULL DEFAULT 0,
+    seq INTEGER NOT NULL DEFAULT 0
+);
+"#;
+
+    let path = dir.join("logs.sqlite");
+    {
+        let _f = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap();
+    }
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
+    conn.execute_batch(V1_SCHEMA).unwrap();
+    conn.execute(
+        "INSERT INTO meta(key, value) VALUES('format_version', '1')",
+        [],
+    )
+    .unwrap();
+
+    let pending: Vec<Vec<u8>> = (1..=2u64)
+        .map(|i| {
+            stored::encode(&stored::StoredBatch {
+                signal: stored::SIGNAL_LOGS,
+                rejected: 0,
+                capture: vec![CaptureStatus::Captured],
+                request: logs_request(vec![make_log(i)], vec![]),
+            })
+        })
+        .collect();
+    let legacy = [vec![0xDEu8; 16], vec![0xADu8; 16]];
+
+    let rows: Vec<(i64, Vec<u8>)> = vec![
+        (1, legacy[0].clone()),
+        (1, legacy[1].clone()),
+        (0, pending[0].clone()),
+        (0, pending[1].clone()),
+    ];
+    let mut seq = 0i64;
+    for (idx, (state, payload)) in rows.iter().enumerate() {
+        seq += 1;
+        let sha = Sha256::digest(payload);
+        let mut batch_id = [0u8; 16];
+        batch_id[0..8].copy_from_slice(&((idx as u64) + 1).to_be_bytes());
+        conn.execute(
+            "INSERT INTO batches(tenant, tenant_seq, batch_id, credential, policy_version, \
+             ingested_ns, n, sha256, payload, state) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            rusqlite::params![
+                tenant as i64,
+                seq,
+                batch_id.to_vec(),
+                credential as i64,
+                1i64,
+                1_600_000_000_000_000_000i64,
+                1i64,
+                sha.to_vec(),
+                payload,
+                state,
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tenant_usage(tenant, bytes, seq) VALUES (?1, ?2, ?3) \
+             ON CONFLICT(tenant) DO UPDATE SET bytes = bytes + excluded.bytes, seq = excluded.seq",
+            rusqlite::params![tenant as i64, payload.len() as i64, seq],
+        )
+        .unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn legacy_rows_never_dispatched() {
+    let dir = TempDir::new();
+    let p = provision(&dir.0, Capture::Full);
+
+    // Numeric tenant/credential ids from the authority (the ingest-log keys).
+    let (tenant_id, credential_id) = {
+        let conn = rusqlite::Connection::open(dir.0.join("authority.sqlite")).unwrap();
+        let t: i64 = conn
+            .query_row("SELECT id FROM tenants WHERE name = 'alpha'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let c: i64 = conn
+            .query_row(
+                "SELECT id FROM credentials WHERE public_id = ?1",
+                [p.credential_id.as_str()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        (t as u64, c as u64)
+    };
+    build_v1_logs(&dir.0, tenant_id, credential_id);
+
+    let app = Arc::new(App::open(&dir.0, Config::default()).unwrap());
+    let sink = spawn_sink().await;
+    let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
+
+    // First run: pending rows deliver exactly once; legacy rows never dispatch.
+    let stats = run_to_drain(&app, url).await;
+    assert_eq!(stats.dispatched, 2, "only the two pending rows dispatch");
+    assert_eq!(sink.requests.load(Ordering::SeqCst), 2);
+
+    // Legacy rows survive with legacy_unresolved; pending rows are gone.
+    let batches = app.logs().read(0, usize::MAX).unwrap();
+    assert_eq!(batches.len(), 2, "legacy rows survive, pending deleted");
+    assert!(batches
+        .iter()
+        .all(|b| b.outcome == Some(Outcome::LegacyUnresolved)));
+    assert!(batches.iter().all(|b| b.state == BatchState::Held));
+
+    // Restart (a fresh consumer run): legacy rows are still never dispatched.
+    let sink2 = spawn_sink().await;
+    let url2 = format!("http://127.0.0.1:{}/v1/logs", sink2.port);
+    let stats2 = run_to_drain(&app, url2).await;
+    assert_eq!(stats2.dispatched, 0, "legacy rows must never dispatch");
+    assert_eq!(sink2.requests.load(Ordering::SeqCst), 0);
 }

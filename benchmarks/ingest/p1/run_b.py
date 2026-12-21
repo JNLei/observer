@@ -110,25 +110,30 @@ def digest(path):
 
 
 def observe_held(state_dir, signal="logs"):
-    """Number of durably held batches (state=1) in the observe ingest log."""
+    """Number of durably held batches in the observe ingest log (v2: the
+    legacy I3 hold flag or the authority hold)."""
     db = Path(state_dir) / f"{signal}.sqlite"
     if not db.exists():
         return 0
     conn = sqlite3.connect(str(db))
     try:
-        return conn.execute("SELECT COUNT(*) FROM batches WHERE state = 1").fetchone()[0]
+        return conn.execute(
+            "SELECT COUNT(*) FROM batches WHERE state = 1 OR auth_hold = 1"
+        ).fetchone()[0]
     finally:
         conn.close()
 
 
 def observe_pending(state_dir, signal="logs"):
-    """Number of pending batches (state=0) in the observe ingest log."""
+    """Number of unsettled, unheld batches in the observe ingest log (v2)."""
     db = Path(state_dir) / f"{signal}.sqlite"
     if not db.exists():
         return 0
     conn = sqlite3.connect(str(db))
     try:
-        return conn.execute("SELECT COUNT(*) FROM batches WHERE state = 0").fetchone()[0]
+        return conn.execute(
+            "SELECT COUNT(*) FROM batches WHERE outcome IS NULL AND auth_hold = 0 AND state = 0"
+        ).fetchone()[0]
     finally:
         conn.close()
 

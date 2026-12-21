@@ -85,8 +85,21 @@ impl App {
         let authority = Arc::new(crate::authority::Authority::open(dir, false)?);
         // A batch payload is the sanitized envelope: bounded by the decoded
         // limit plus a small sidecar margin.
+        //
+        // Legacy v1 `state=1` rows are classified against the authority: an
+        // active credential keeps the row (auth_hold=0, legacy_unresolved),
+        // while a revoked or missing credential is treated as authority-held.
+        // The ingest-log core has no authority knowledge, so the classifier is
+        // supplied here.
+        let classifier_authority = authority.clone();
         let log_opts = observer_ingest_log::OpenOptions {
             commit_guard: authority.clone(),
+            legacy_hold_class: Arc::new(move |tenant, credential| {
+                match classifier_authority.credential_active(tenant, credential) {
+                    Ok(true) => observer_ingest_log::LegacyClass::Active,
+                    Ok(false) | Err(_) => observer_ingest_log::LegacyClass::RevokedOrMissing,
+                }
+            }),
             global_byte_quota: cfg.global_byte_quota,
             tenant_byte_quota: cfg.tenant_byte_quota,
             max_batch_bytes: cfg.limits.decompressed_bytes + (1 << 20),
@@ -134,28 +147,27 @@ impl App {
     }
 
     /// Hold every committed batch of a revoked credential on both signals. The
-    /// hold is scoped to `(tenant, credential)` and idempotent, so this both
-    /// finishes an interrupted revoke and is a no-op on a clean reopen.
+    /// authority hold is position-free and idempotent, so this both finishes an
+    /// interrupted revoke and is a no-op on a clean reopen.
     fn reconcile_holds(&self) -> Result<()> {
         let revoked = self.authority.revoked_credentials()?;
         for (tenant, credential) in revoked {
-            let logs_pos = self.logs.stats().committed;
-            let spans_pos = self.spans.stats().committed;
             self.logs
-                .hold(tenant, credential, logs_pos)
+                .hold_authority(tenant, credential)
                 .map_err(|_| Error::Internal)?;
             self.spans
-                .hold(tenant, credential, spans_pos)
+                .hold_authority(tenant, credential)
                 .map_err(|_| Error::Internal)?;
         }
         Ok(())
     }
 
     /// Revoke a credential across both signals: durably mark it revoked (the
-    /// commit guard bars any later commit), drain each signal's committed
-    /// watermark under its own barrier, then hold the already-committed batches
-    /// so the data is preserved but never delivered. One signal's barrier is
-    /// never held while waiting on the other.
+    /// commit guard bars any later commit), then authority-hold every
+    /// committed batch of that credential so the data is preserved but never
+    /// delivered. The position-free authority hold and the commit guard are
+    /// serialised on each signal's writer thread, so no batch from the revoked
+    /// credential can escape either rejected or held.
     pub fn revoke_and_hold(&self, key: &Key, tenant: &str, public_id: &str) -> Result<u64> {
         // Bound concurrent management revokes so a stalled writer cannot make
         // repeated revoke retries pin the shared blocking pool. The permit is
@@ -171,28 +183,14 @@ impl App {
         // so no new batch from this credential can commit after this point.
         self.authority.revoke(key, tenant, public_id)?;
 
-        // Drain each signal on its own: acquire its barrier, read its committed
-        // watermark, then release the barrier before touching the other signal
-        // or waiting on a hold. Never hold one signal's barrier while waiting
-        // on the other, so a stalled writer on one signal cannot block commits
-        // on the other.
-        let logs_pos = {
-            let _barrier = self.logs.revoke_barrier();
-            self.logs.stats().committed
-        };
-        let spans_pos = {
-            let _barrier = self.spans.revoke_barrier();
-            self.spans.stats().committed
-        };
-
         let held = self
             .logs
-            .hold(tenant_id, credential_id, logs_pos)
+            .hold_authority(tenant_id, credential_id)
             .map_err(|_| Error::Internal)?;
         Ok(held
             + self
                 .spans
-                .hold(tenant_id, credential_id, spans_pos)
+                .hold_authority(tenant_id, credential_id)
                 .map_err(|_| Error::Internal)?)
     }
 }
