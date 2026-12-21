@@ -14,9 +14,10 @@ use std::sync::Mutex;
 use sha2::{Digest, Sha256};
 
 use observer_ingest_log::{
-    test_payload, Appended, Batch, BatchState, DurabilityClass, Error, ErrorKind, IngestLog,
-    Outcome, Position, Result, Settled, Settlement, Stats, StoredBatch, TenantId, TenantSeq,
-    TenantStats, TenantStatus, FLAG_AMBIGUOUS_ATTEMPT, FLAG_INVALID_PARTIAL, FLAG_POSSIBLY_IN_SINK,
+    test_payload, Appended, AttemptId, AttemptIntent, Batch, BatchState, DurabilityClass, Error,
+    ErrorKind, IngestLog, Outcome, Position, RegistryBinding, Result, Settled, Settlement, Stats,
+    StoredAttempt, StoredBatch, TenantId, TenantSeq, TenantStats, TenantStatus,
+    FLAG_AMBIGUOUS_ATTEMPT, FLAG_INVALID_PARTIAL, FLAG_POSSIBLY_IN_SINK,
 };
 
 // ---------------------------------------------------------------------------
@@ -29,6 +30,8 @@ struct MemState {
     checkpoints: HashMap<String, Position>,
     tenant_seq: HashMap<TenantId, TenantSeq>,
     tenant_bytes: HashMap<TenantId, u64>,
+    attempts: HashMap<Position, AttemptIntent>,
+    registry: Option<[u8; 16]>,
     syncs: u64,
     faulted: bool,
 }
@@ -45,6 +48,8 @@ impl Default for MemState {
             checkpoints: HashMap::new(),
             tenant_seq: HashMap::new(),
             tenant_bytes: HashMap::new(),
+            attempts: HashMap::new(),
+            registry: None,
             syncs: 0,
             faulted: false,
         }
@@ -206,6 +211,77 @@ impl IngestLog for MemLog {
             }
         }
         Ok(n)
+    }
+
+    fn begin_attempts(&self, intents: &[AttemptIntent], max_outstanding: usize) -> Result<()> {
+        let mut s = self.inner.lock().unwrap();
+        if s.attempts.len() + intents.len() > max_outstanding {
+            return Err(Error::new(ErrorKind::AttemptBudget, "attempt budget"));
+        }
+        for intent in intents {
+            let Some(b) = s.batches.iter().find(|b| b.position == intent.position) else {
+                return Err(Error::new(ErrorKind::Conflict, "no row"));
+            };
+            if b.batch_id != intent.batch_id
+                || b.tenant != intent.tenant
+                || b.outcome.is_some()
+                || b.auth_hold
+                || s.attempts.contains_key(&intent.position)
+                || s.attempts.values().any(|x| x.attempt == intent.attempt)
+            {
+                return Err(Error::new(ErrorKind::Conflict, "intent conflict"));
+            }
+        }
+        for intent in intents {
+            s.attempts.insert(intent.position, *intent);
+        }
+        Ok(())
+    }
+
+    fn end_attempts(&self, attempts: &[AttemptId]) -> Result<u64> {
+        let mut s = self.inner.lock().unwrap();
+        let mut n = 0u64;
+        for a in attempts {
+            if let Some(pos) = s
+                .attempts
+                .iter()
+                .find(|(_, v)| v.attempt == *a)
+                .map(|(k, _)| *k)
+            {
+                s.attempts.remove(&pos);
+                n += 1;
+            }
+        }
+        Ok(n)
+    }
+
+    fn attempts(&self) -> Result<Vec<StoredAttempt>> {
+        let s = self.inner.lock().unwrap();
+        let mut out: Vec<StoredAttempt> = s
+            .attempts
+            .values()
+            .map(|i| StoredAttempt {
+                attempt: i.attempt,
+                position: i.position,
+                batch_id: i.batch_id,
+                tenant: i.tenant,
+                started_ns: 0,
+            })
+            .collect();
+        out.sort_by_key(|a| a.position);
+        Ok(out)
+    }
+
+    fn bind_attempt_registry(&self, id: [u8; 16]) -> Result<RegistryBinding> {
+        let mut s = self.inner.lock().unwrap();
+        match s.registry {
+            None => {
+                s.registry = Some(id);
+                Ok(RegistryBinding::Bound)
+            }
+            Some(existing) if existing == id => Ok(RegistryBinding::Matches),
+            Some(_) => Ok(RegistryBinding::Mismatch),
+        }
     }
 
     fn read_open(

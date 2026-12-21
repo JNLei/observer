@@ -74,6 +74,16 @@ pub enum Failpoint {
     /// Pause after the v2→v3 migration's COMMIT (kill window: the migration is
     /// durable and complete, but the open has not yet finished).
     MigrateV3AfterCommit,
+    /// Pause between the v3→v4 migration's table creation and its COMMIT (kill
+    /// window: either the whole migration is rolled back or it is complete).
+    MigrateV4BeforeCommit,
+    /// Pause after the v3→v4 migration's COMMIT (kill window: the migration is
+    /// durable and complete, but the open has not yet finished).
+    MigrateV4AfterCommit,
+    /// Inject a non-faulting begin-attempts refusal (`Full`) exactly once (or
+    /// the first N times). The partition stays live, so the S6 consumer retries
+    /// only the begin and never re-derives intents.
+    BeginAttemptsRejectOnce,
     /// Inject a transient read failure (`Io`) in `open_tenants` exactly once
     /// (or the first N times). The consumer must treat it as a discovery
     /// error, not an empty tenant set: keep scheduler state, count the error
@@ -99,6 +109,9 @@ impl Failpoint {
             "migrate_after_commit" => Failpoint::MigrateAfterCommit,
             "migrate_v3_before_commit" => Failpoint::MigrateV3BeforeCommit,
             "migrate_v3_after_commit" => Failpoint::MigrateV3AfterCommit,
+            "migrate_v4_before_commit" => Failpoint::MigrateV4BeforeCommit,
+            "migrate_v4_after_commit" => Failpoint::MigrateV4AfterCommit,
+            "begin_attempts_reject_once" => Failpoint::BeginAttemptsRejectOnce,
             "open_tenants_error" => Failpoint::OpenTenantsError,
             _ => return None,
         })
@@ -121,6 +134,9 @@ impl Failpoint {
             Failpoint::MigrateAfterCommit => "migrate_after_commit",
             Failpoint::MigrateV3BeforeCommit => "migrate_v3_before_commit",
             Failpoint::MigrateV3AfterCommit => "migrate_v3_after_commit",
+            Failpoint::MigrateV4BeforeCommit => "migrate_v4_before_commit",
+            Failpoint::MigrateV4AfterCommit => "migrate_v4_after_commit",
+            Failpoint::BeginAttemptsRejectOnce => "begin_attempts_reject_once",
             Failpoint::OpenTenantsError => "open_tenants_error",
         }
     }
@@ -133,6 +149,7 @@ impl Failpoint {
                 | Failpoint::ProgressCommitError
                 | Failpoint::SettleRejectOnce
                 | Failpoint::MarkRejectOnce
+                | Failpoint::BeginAttemptsRejectOnce
                 | Failpoint::OpenTenantsError
         )
     }
@@ -237,6 +254,10 @@ fn trigger(cfg: &FailpointConfig, point: Failpoint) -> Result<()> {
         Failpoint::MarkRejectOnce => Err(Error::new(
             ErrorKind::Full,
             "failpoint: injected ambiguity-mark refusal",
+        )),
+        Failpoint::BeginAttemptsRejectOnce => Err(Error::new(
+            ErrorKind::Full,
+            "failpoint: injected begin-attempts refusal",
         )),
         Failpoint::OpenTenantsError => Err(Error::new(
             ErrorKind::Io,

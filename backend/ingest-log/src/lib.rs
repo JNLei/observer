@@ -22,24 +22,37 @@
 //!
 //! # On-disk format and rollback
 //!
-//! The database carries a `format_version` meta row. Format 3 (this crate's
-//! `FORMAT_VERSION`) adds a per-tenant `retired` counter to `tenant_usage` so
-//! out-of-order settlement can delete middle sequence numbers while still
-//! proving that no assigned sequence was silently lost. Files at format 1 and
-//! 2 migrate forward atomically (v1 → v2 → v3), each migration its own
-//! IMMEDIATE transaction, so a crash leaves either the intact old format or
-//! the complete new one — never a mix.
+//! The database carries a `format_version` meta row. This crate writes format
+//! 4 (`FORMAT_VERSION`). Format 3 adds a per-tenant `retired` counter to
+//! `tenant_usage` so out-of-order settlement can delete middle sequence
+//! numbers while still proving that no assigned sequence was silently lost;
+//! format 4 adds the `attempts` table that records write-ahead attempt
+//! intents. Files at format 1, 2 and 3 migrate forward atomically
+//! (v1 → v2 → v3 → v4), each migration its own IMMEDIATE transaction, so a
+//! crash leaves either the intact old format or the complete new one — never
+//! a mix.
 //!
-//! There is **no downgrade path**. A format-3 database cannot be opened by a
-//! build that only understands format 2 (it reports `unsupported
-//! format_version`), and a format-3 database relabeled to 2 is refused as a
-//! downgrade. **Before rolling back below this release, take and keep the
-//! database and its `-wal` file together** (back them up as a pair): rollback
-//! below this release requires the pre-S4a database. The database and WAL are
-//! a unit for durability — copy both, never the database alone, and never
-//! checkpoint a backup that omits the WAL.
+//! There is **no downgrade path**. This release refuses a format-4 database
+//! relabeled to 3, 2 or 1 as a downgrade, leaving the file unchanged. A
+//! pre-S6a (format-3) build refuses an untouched format-4 database (it
+//! reports `unsupported format_version 4, expected 3`), but it opens a
+//! format-4 file relabeled to 3 and silently ignores its outstanding attempt
+//! intents — after which this release refuses that file. Never relabel the
+//! `format_version` row or edit a database in place: the only supported
+//! rollback is restoring the pre-S6a snapshot.
 //!
-//! Three migration limitations are worth knowing before relying on the counter:
+//! **Rolling back below S6a** (to a build that predates format 4): **before
+//! the first S6a start on a file** — that first open migrates it to v4 — stop
+//! the ingest service and back up the database and its `-wal` file **together
+//! as a pair**, while stopped, as the consistent pre-upgrade snapshot. Copy
+//! both files — never the database alone — and never checkpoint a backup that
+//! omits the WAL. To roll back, restore that **pre-S6a snapshot** (the
+//! format-3 database and its matching WAL, if one was present); it loses every
+//! write made after it, including any attempt intents recorded since the
+//! upgrade. A backup that pairs a pre-S6a database with a newer WAL is not a
+//! valid rollback point.
+//!
+//! Four migration limitations are worth knowing before relying on the counter:
 //!
 //! * **Conservation counts, it does not identify.** The v3 invariant proves no
 //!   assigned sequence was *lost* (count), but it cannot prove a retained row
@@ -48,16 +61,25 @@
 //!   because the stored digest covers the payload, not the position. Detection
 //!   of that relabeling would need per-sequence identity evidence, which v3
 //!   does not carry.
-//! * **v1 → v2 and v2 → v3 are separate transactions.** If a v1 file migrates
-//!   to v2 and the v2 → v3 step then refuses a gap, the file is left at v2 —
-//!   the v1 → v2 transaction has already committed and is not rolled back.
-//!   The file remains openable by this release (which retries v2 → v3), but a
-//!   pre-S4a build would see it at v2 rather than v1.
+//! * **Each migration is a separate transaction.** If a v1 file migrates to
+//!   v2 and the v2 → v3 step then refuses a gap, the file is left at v2 — the
+//!   v1 → v2 transaction has already committed and is not rolled back.
+//!   Likewise a file that reaches v3 can be left at v3 if the v3 → v4 step is
+//!   interrupted before its commit. The file remains openable by this release
+//!   (which retries the remaining hops). An intermediate format is not
+//!   silently accepted by every older build: a pre-S4a (v2) build opens a
+//!   file left at v2 but refuses one left at v3 or v4, and a pre-S6a (v3)
+//!   build opens a v3 file (safe, since no intents exist yet) but refuses a
+//!   v4 file.
 //! * **v2 can only detect a gap in its defined shape.** The strict v2 check
 //!   refuses a gap at or above the lowest pending row of a tenant, but a held
 //!   row below the first pending row, a quarantined row, a wholly lost tenant,
 //!   or a lost first pending row were never recorded by v2. Those are counted
 //!   as `retired` at the v2 → v3 backfill rather than refused.
+//! * **Rollback below S6a loses post-S6a writes.** Because format 4 intents
+//!   live in a table a format-3 build does not know, restoring a pre-S6a
+//!   snapshot is the only safe way back; the v3 invariant itself is not a
+//!   downgrade tool.
 //!
 //! # Failure semantics
 //!
@@ -119,6 +141,55 @@ pub type TenantId = u64;
 
 /// Opaque credential identity, attributed by the authority (I3).
 pub type CredentialId = u64;
+
+/// Identity of one sink delivery attempt (S6a).
+///
+/// `epoch` is random per consumer start and per signal (re-drawn if it matches
+/// a stored intent); `counter` is monotonic in memory within the epoch. The
+/// pair is globally unique for the lifetime of a log. Both are `u64` and are
+/// stored bit-exact (SQLite `INTEGER` is signed 64-bit, so values are written
+/// as `x as i64` and read back as `x as u64`: the cast is bit-preserving and
+/// round-trips the full `u64` range).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AttemptId {
+    pub epoch: u64,
+    pub counter: u64,
+}
+
+/// A write-ahead intent submitted to [`IngestLog::begin_attempts`]: "this batch
+/// is about to be dispatched under `attempt`". No attempt is ever sent before
+/// its intent is durable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AttemptIntent {
+    pub attempt: AttemptId,
+    pub position: Position,
+    pub batch_id: [u8; 16],
+    pub tenant: TenantId,
+}
+
+/// A durable intent as read back by [`IngestLog::attempts`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StoredAttempt {
+    pub attempt: AttemptId,
+    pub position: Position,
+    pub batch_id: [u8; 16],
+    pub tenant: TenantId,
+    /// Wall-clock time the intent was durably recorded (nanoseconds since the
+    /// Unix epoch).
+    pub started_ns: i64,
+}
+
+/// Result of [`IngestLog::bind_attempt_registry`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegistryBinding {
+    /// No registry was bound before: `id` is now durably recorded.
+    Bound,
+    /// The stored registry ID equals `id` (the binding persists across reopen).
+    Matches,
+    /// A different (or corrupt) registry ID is stored: nothing changed and the
+    /// stored binding must be treated as untrusted.
+    Mismatch,
+}
 
 /// Durability class of an [`IngestLog`] implementation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -246,6 +317,12 @@ pub struct Settlement {
     pub rejected_count: Option<u64>,
     /// Delivery flags to record with the settlement (`FLAG_*` bits).
     pub flags: u32,
+    /// Attempt identity to release on settle (S6a). `None` means "no intent to
+    /// release": a legacy settle, or a settle whose attempt was already ended.
+    /// Settling with a matching attempt deletes the intent in the same
+    /// transaction; a mismatched or missing attempt on a row with an
+    /// outstanding intent is a [`ErrorKind::Conflict`] and rolls back.
+    attempt: Option<AttemptId>,
 }
 
 impl Settlement {
@@ -255,6 +332,7 @@ impl Settlement {
             http_status: None,
             rejected_count: None,
             flags: 0,
+            attempt: None,
         }
     }
 
@@ -264,6 +342,7 @@ impl Settlement {
             http_status: None,
             rejected_count: Some(rejected_count),
             flags: 0,
+            attempt: None,
         }
     }
 
@@ -273,6 +352,7 @@ impl Settlement {
             http_status: Some(http_status),
             rejected_count: None,
             flags: 0,
+            attempt: None,
         }
     }
 
@@ -282,6 +362,7 @@ impl Settlement {
             http_status: None,
             rejected_count: None,
             flags: 0,
+            attempt: None,
         }
     }
 
@@ -291,6 +372,7 @@ impl Settlement {
             http_status,
             rejected_count: None,
             flags,
+            attempt: None,
         }
     }
 
@@ -299,6 +381,15 @@ impl Settlement {
     /// quarantine without losing others).
     pub fn with_flags(mut self, flags: u32) -> Self {
         self.flags |= flags;
+        self
+    }
+
+    /// Attach the attempt identity this settle releases. The matching intent
+    /// (same `position`, same `(epoch, counter)`) is deleted inside the settle
+    /// transaction; a mismatched ID on the intent at that position is a
+    /// [`ErrorKind::Conflict`] and rolls the settle back.
+    pub fn with_attempt(mut self, a: AttemptId) -> Self {
+        self.attempt = Some(a);
         self
     }
 
@@ -311,6 +402,7 @@ impl Settlement {
             http_status: None,
             rejected_count: None,
             flags: FLAG_INVALID_PARTIAL,
+            attempt: None,
         }
     }
 }
@@ -410,6 +502,16 @@ pub enum ErrorKind {
     /// A checkpoint/position argument refers to a position beyond the
     /// committed watermark (never committed).
     InvalidPosition,
+    /// A write-ahead attempt group would exceed the durable outstanding bound
+    /// (`max_outstanding`). Non-faulting, retryable: the caller backs off and
+    /// retries once capacity is released by terminal evidence.
+    AttemptBudget,
+    /// An attempt operation conflicts with durable state: a second intent for
+    /// a position, an intent on a settled/held/absent/mis-identified row, a
+    /// settle whose attempt does not match (or is missing against) the stored
+    /// intent, or a duplicate `(epoch, counter)`. Non-faulting: nothing in the
+    /// operation's group is written.
+    Conflict,
 }
 
 /// Sanitized error. Never contains raw payload bytes.
@@ -567,6 +669,45 @@ pub trait IngestLog: Send + Sync {
     /// caller's wall-clock (nanoseconds since the Unix epoch) used only to
     /// derive ages.
     fn tenant_status(&self, tenant: TenantId, now_ns: i64) -> Result<TenantStatus>;
+
+    /// Durably record a group of write-ahead attempt intents before any of them
+    /// is sent (S6a, C16′). One immediate, all-or-nothing transaction: either
+    /// every intent is committed or none is.
+    ///
+    /// * Refuses [`ErrorKind::AttemptBudget`] (non-faulting) when the durable
+    ///   outstanding count plus `intents.len()` would exceed `max_outstanding`.
+    /// * Refuses [`ErrorKind::Conflict`] (non-faulting) for an intent whose
+    ///   position has no open row (missing, settled, or held), whose
+    ///   `batch_id`/`tenant` do not match the row, whose position already has
+    ///   an intent, or whose `(epoch, counter)` duplicates another intent.
+    /// * Any other error follows the partition's fault rules (F6).
+    ///
+    /// An intent is deleted **only** by a settle carrying the same
+    /// [`AttemptId`] ([`Settlement::with_attempt`]) or by [`IngestLog::end_attempts`]
+    /// on terminal-without-commit evidence.
+    fn begin_attempts(&self, intents: &[AttemptIntent], max_outstanding: usize) -> Result<()>;
+
+    /// Durably release the named intents on terminal-without-commit evidence
+    /// (`aborted`/`refused`). Returns the number of intents actually deleted.
+    ///
+    /// Deletion is by exact `(epoch, counter)` identity, never by position, so
+    /// a stale end can never remove a newer intent that replaced an already
+    /// ended one. The rows are left open and eligible for a new intent.
+    fn end_attempts(&self, attempts: &[AttemptId]) -> Result<u64>;
+
+    /// Read every durable intent (read connection; at most the outstanding
+    /// bound). `epoch`/`counter` round-trip the full `u64` range.
+    fn attempts(&self) -> Result<Vec<StoredAttempt>>;
+
+    /// Durably bind (or compare against) the sink registry ID for this signal.
+    ///
+    /// The first bind records `id` and returns [`RegistryBinding::Bound`]; an
+    /// equal stored ID returns [`RegistryBinding::Matches`] (persisting across
+    /// reopen); a different or corrupt stored ID returns
+    /// [`RegistryBinding::Mismatch`] and changes nothing. A `Mismatch` means a
+    /// later "never seen" answer must not be trusted (a wiped sink database),
+    /// so the caller keeps the charge rather than releasing it.
+    fn bind_attempt_registry(&self, id: [u8; 16]) -> Result<RegistryBinding>;
 
     /// The durability class this implementation provides.
     fn durability_class(&self) -> DurabilityClass;

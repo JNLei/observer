@@ -855,6 +855,11 @@ fn map_log_error(e: observer_ingest_log::Error) -> Error {
             Error::Unavailable
         }
         AlreadyOpen | InvalidStartup | InvalidPosition => Error::Internal,
+        // Attempt accounting never runs on the intake (append) path; a budget
+        // miss is a transient capacity condition, a conflict is an invariant
+        // violation that the client cannot fix.
+        AttemptBudget => Error::Unavailable,
+        Conflict => Error::Internal,
     }
 }
 
