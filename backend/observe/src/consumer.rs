@@ -118,6 +118,11 @@ pub struct ConsumerConfig {
     /// Bound on the signal's total concurrent in-flight dispatches (S4c).
     /// At most one is in flight per tenant; this caps the total across tenants.
     pub max_in_flight: usize,
+    /// Denominator of the live-lane share (S4d, C14′). When both of a tenant's
+    /// lanes have a ready head, the weighted selection serves `live_share_den -
+    /// 1` old-lane batches per one live-lane batch (`old, old, old, live` at
+    /// the default 4); a single ready lane is taken regardless (work-conserving).
+    pub live_share_den: u8,
 }
 
 impl Default for ConsumerConfig {
@@ -133,6 +138,7 @@ impl Default for ConsumerConfig {
             pending_settle_max: 64,
             max_poison_attempts: 8,
             max_in_flight: 4,
+            live_share_den: 4,
         }
     }
 }
@@ -469,6 +475,12 @@ impl RetryEvidence {
         self.forget(position)
     }
 
+    /// Whether this tenant has recorded at least one complete success since the
+    /// consumer started — durable evidence the store was reachable for it.
+    fn has_succeeded(&self, tenant: TenantId) -> bool {
+        self.successes.get(&tenant).copied().unwrap_or(0) > 0
+    }
+
     /// Drop a batch's accrued evidence on completion or hold (F5), returning
     /// the ambiguity flags it had accumulated so the caller can carry them into
     /// a settlement (F2).
@@ -576,14 +588,32 @@ fn quarantine_diagnostic(
     }
 }
 
-/// Per-tenant scheduler state (S4c: one FIFO lane, one in flight). Each tenant
-/// stays strictly FIFO; the scheduler only reorders across tenants.
+/// Lane indices into [`TenantSched::lanes`] (S4d, C14′).
+const LANE_OLD: usize = 0;
+const LANE_LIVE: usize = 1;
+
+/// One per-tenant FIFO lane (S4d). `after_seq` is the highest `tenant_seq`
+/// fully handled (settled, held, or deferred into `pending_settle`) within
+/// this lane; [`SqliteLog::read_open`] returns only rows above it, and settled
+/// and held rows are also excluded by the query itself.
+#[derive(Debug, Clone, Copy, Default)]
+struct LaneState {
+    after_seq: TenantSeq,
+}
+
+/// Per-tenant scheduler state (S4d: two FIFO lanes — `old` rows at or below
+/// `live_floor`, `live` rows above it — with at most one batch in flight across
+/// both). Order is strict within a lane; it is not guaranteed across the lane
+/// boundary and correctness never depends on it (C10 + C19).
 #[derive(Debug)]
 struct TenantSched {
-    /// Highest `tenant_seq` fully handled (settled, held, or deferred into
-    /// `pending_settle`). [`SqliteLog::read_open`] returns only rows above it;
-    /// settled and held rows are also excluded by the query itself.
-    after_seq: TenantSeq,
+    /// The two lanes: `LANE_OLD` (rows `<= live_floor`) and `LANE_LIVE` (rows
+    /// `> live_floor`), each FIFO and each with its own cursor.
+    lanes: [LaneState; 2],
+    /// The lane boundary: open rows at or below it are backlog (`old`); rows
+    /// above it are `live`. Set to the tenant's `tenant_usage.seq` at consumer
+    /// start and re-set on outage recovery (first full success after Outage).
+    live_floor: TenantSeq,
     /// The tenant's single in-flight dispatch, if any.
     in_flight: Option<Position>,
     /// A first-ambiguous batch whose flags are not yet durably marked. The
@@ -593,16 +623,21 @@ struct TenantSched {
     /// to dispatch until this instant.
     backoff_until: Instant,
     backoff: Duration,
+    /// Number of consecutive `old`-lane picks since the last `live` pick, for
+    /// the weighted `old, old, old, live` selection (live share 1/`live_share_den`).
+    credit: u8,
 }
 
 impl TenantSched {
-    fn new() -> Self {
+    fn new(live_floor: TenantSeq) -> Self {
         Self {
-            after_seq: 0,
+            lanes: [LaneState::default(); 2],
+            live_floor,
             in_flight: None,
             pending_mark: None,
             backoff_until: Instant::now(),
             backoff: Duration::ZERO,
+            credit: 0,
         }
     }
 
@@ -658,6 +693,8 @@ struct DispatchResult {
     position: Position,
     tenant_seq: TenantSeq,
     batch_id: [u8; 16],
+    /// The lane (`LANE_OLD`/`LANE_LIVE`) this batch was dispatched from.
+    lane: usize,
     outcome: Outcome,
 }
 
@@ -668,6 +705,8 @@ struct BatchRef {
     position: Position,
     tenant_seq: TenantSeq,
     batch_id: [u8; 16],
+    /// The lane (`LANE_OLD`/`LANE_LIVE`) this batch was dispatched from.
+    lane: usize,
 }
 
 /// Immutable per-run dispatch context, bundled so the helpers stay under the
@@ -773,7 +812,14 @@ impl Sched {
     async fn sync_tenants(&mut self, log: &Arc<SqliteLog>) -> std::result::Result<(), ()> {
         let open = open_tenants(log).await.map_err(|_| ())?;
         for &t in &open {
-            self.tenants.entry(t).or_insert_with(TenantSched::new);
+            // First discovery sets the lane boundary (`live_floor`) to the
+            // tenant's current high-water mark, so pre-existing backlog is
+            // `old` and only rows ingested after this point are `live`. A late
+            // tenant keeps the same rule; its floor is captured on discovery.
+            if let std::collections::hash_map::Entry::Vacant(e) = self.tenants.entry(t) {
+                let seq = tenant_seq(log, t).await.map_err(|_| ())?;
+                e.insert(TenantSched::new(seq));
+            }
         }
         let mut next: VecDeque<TenantId> = VecDeque::new();
         for &t in &self.rr {
@@ -798,6 +844,24 @@ impl Sched {
     /// capacity (C11): every in-flight result must have room in `pending_settle`.
     fn pending_room(&self, cfg: &ConsumerConfig) -> bool {
         self.pending.len() + self.in_flight_len() < cfg.pending_settle_max
+    }
+
+    /// Re-set every tenant's lane boundary to its current high-water mark
+    /// (S4d, D4), after the first full success leaves an outage. Rows ingested
+    /// during the outage become backlog (`old`); only post-recovery rows are
+    /// `live`. Lane cursors are untouched: the old lane's cursor is below the
+    /// new floor and the live lane reads from `max(after_seq, floor)`, so no
+    /// open row is skipped or duplicated. `credit` restarts the weighted cycle.
+    async fn refloor(&mut self, log: &Arc<SqliteLog>) {
+        let tenants: Vec<TenantId> = self.tenants.keys().copied().collect();
+        for t in tenants {
+            if let Ok(seq) = tenant_seq(log, t).await {
+                if let Some(s) = self.tenants.get_mut(&t) {
+                    s.live_floor = seq;
+                    s.credit = 0;
+                }
+            }
+        }
     }
 }
 
@@ -1011,6 +1075,19 @@ async fn open_tenants(log: &Arc<SqliteLog>) -> Result<Vec<TenantId>> {
         .map_err(|_| Error::Internal)?
 }
 
+/// Read one tenant's current high-water mark (`tenant_usage.seq`), on the
+/// blocking pool. Used to set (and re-set) the lane boundary `live_floor`.
+async fn tenant_seq(log: &Arc<SqliteLog>, tenant: TenantId) -> Result<TenantSeq> {
+    let log = log.clone();
+    tokio::task::spawn_blocking(move || {
+        log.tenant_stats(tenant)
+            .map(|s| s.tenant_seq)
+            .map_err(|_| Error::Internal)
+    })
+    .await
+    .map_err(|_| Error::Internal)?
+}
+
 /// Read one tenant's FIFO head (the lowest open row above `after_seq`), or
 /// none. `limit = 1` because a tenant has at most one batch in flight (S4c).
 async fn read_open_head(
@@ -1111,10 +1188,13 @@ async fn prepare(
     Prepare::Dispatch { request }
 }
 
-/// Dispatch up to `limit` batches, round-robin over eligible tenants (S4c).
-/// Each tenant stays strictly FIFO and has at most one batch in flight; the
-/// total in-flight never exceeds `max_in_flight`, and a new dispatch reserves
-/// `pending_settle` room so a known outcome is never dropped (C11).
+/// Dispatch up to `limit` batches, round-robin over eligible tenants (S4d).
+/// Each tenant keeps strict FIFO *within* each of its two lanes and has at most
+/// one batch in flight across both; the total in-flight never exceeds
+/// `max_in_flight`, and a new dispatch reserves `pending_settle` room so a
+/// known outcome is never dropped (C11). When both lanes have a ready head the
+/// tenant alternates `old, old, old, live` (live share 1/`live_share_den`);
+/// a single ready lane is taken regardless (work-conserving).
 async fn fill(ctx: &Ctx<'_>, run: &mut Run, sched: &mut Sched, limit: usize) -> Flow {
     let n = sched.rr.len();
     let mut dispatched = 0usize;
@@ -1134,23 +1214,58 @@ async fn fill(ctx: &Ctx<'_>, run: &mut Run, sched: &mut Sched, limit: usize) -> 
         };
         sched.rr.push_back(tenant);
 
-        let eligible = sched
-            .tenants
-            .get(&tenant)
-            .is_some_and(|s| s.eligible(Instant::now()));
-        if !eligible {
-            continue;
-        }
-        let after_seq = sched.tenants.get(&tenant).map(|s| s.after_seq).unwrap_or(0);
-        let head = match read_open_head(ctx.log, tenant, after_seq, ctx.cfg.read_page_bytes).await {
+        let (floor, old_after, live_after) = match sched.tenants.get(&tenant) {
+            Some(s) if s.eligible(Instant::now()) => (
+                s.live_floor,
+                s.lanes[LANE_OLD].after_seq,
+                s.lanes[LANE_LIVE].after_seq,
+            ),
+            _ => continue,
+        };
+
+        // Read each lane's head. The old lane is rows `(old_after, floor]`; the
+        // live lane is rows `(max(live_after, floor), ∞)`, so the two never
+        // overlap and the same row is never dispatched twice.
+        let old_head =
+            match read_open_head(ctx.log, tenant, old_after, ctx.cfg.read_page_bytes).await {
+                Ok(h) => h,
+                Err(_) => {
+                    run.stats.log_errors += 1;
+                    continue;
+                }
+            };
+        let live_head = match read_open_head(
+            ctx.log,
+            tenant,
+            live_after.max(floor),
+            ctx.cfg.read_page_bytes,
+        )
+        .await
+        {
             Ok(h) => h,
             Err(_) => {
                 run.stats.log_errors += 1;
                 continue;
             }
         };
-        let Some(batch) = head.into_iter().next() else {
-            continue;
+        let old_batch = old_head.into_iter().find(|b| b.tenant_seq <= floor);
+        let live_batch = live_head.into_iter().next();
+
+        let (batch, lane) = match (old_batch, live_batch) {
+            (Some(o), Some(l)) => {
+                // Both ready: weighted `old, old, old, live`.
+                let s = sched.tenants.get_mut(&tenant).expect("tenant present");
+                if s.credit < ctx.cfg.live_share_den.saturating_sub(1) {
+                    s.credit += 1;
+                    (o, LANE_OLD)
+                } else {
+                    s.credit = 0;
+                    (l, LANE_LIVE)
+                }
+            }
+            (Some(o), None) => (o, LANE_OLD),
+            (None, Some(l)) => (l, LANE_LIVE),
+            (None, None) => continue,
         };
 
         match prepare(ctx.signal, ctx.log, ctx.authority, ctx.cfg, &batch, run).await {
@@ -1158,28 +1273,30 @@ async fn fill(ctx: &Ctx<'_>, run: &mut Run, sched: &mut Sched, limit: usize) -> 
                 let url = ctx.sink_url.to_string();
                 let timeout = ctx.cfg.request_timeout;
                 let max_bytes = ctx.cfg.max_response_bytes;
+                let pos = batch.position;
+                let seq = batch.tenant_seq;
+                let bid = batch.batch_id;
                 sched.in_flight.spawn(async move {
                     let outcome = dispatch_once(&url, &request, timeout, max_bytes).await;
                     DispatchResult {
                         tenant,
-                        position: batch.position,
-                        tenant_seq: batch.tenant_seq,
-                        batch_id: batch.batch_id,
+                        position: pos,
+                        tenant_seq: seq,
+                        batch_id: bid,
+                        lane,
                         outcome,
                     }
                 });
                 if let Some(s) = sched.tenants.get_mut(&tenant) {
-                    s.in_flight = Some(batch.position);
+                    s.in_flight = Some(pos);
                 }
                 dispatched += 1;
             }
             Prepare::Skip => {
-                if let Some(s) = sched.tenants.get_mut(&tenant) {
-                    s.after_seq = batch.tenant_seq;
-                }
+                advance_lane(sched, tenant, lane, batch.tenant_seq);
             }
             Prepare::Block => {
-                // Leave the cursor; retry next tick (no backoff).
+                // Leave the lane cursor; retry next tick (no backoff).
             }
             Prepare::Corrupt => {
                 let so = apply_settle(
@@ -1192,7 +1309,7 @@ async fn fill(ctx: &Ctx<'_>, run: &mut Run, sched: &mut Sched, limit: usize) -> 
                     run,
                 )
                 .await;
-                if apply_settle_outcome(sched, tenant, so) == Flow::Park {
+                if apply_settle_outcome(sched, tenant, lane, so) == Flow::Park {
                     return Flow::Park;
                 }
             }
@@ -1215,6 +1332,7 @@ async fn handle_result(
         position,
         tenant_seq,
         batch_id,
+        lane,
         outcome,
     } = res;
     let b = BatchRef {
@@ -1222,6 +1340,7 @@ async fn handle_result(
         position,
         tenant_seq,
         batch_id,
+        lane,
     };
     if let Some(s) = sched.tenants.get_mut(&tenant) {
         s.in_flight = None;
@@ -1246,14 +1365,21 @@ async fn handle_result(
                 // The tenant may have been held out of the open set while this
                 // probe was in flight; recreate (or reuse) its state so the
                 // held row is still marked (C17/G1).
-                let s = sched.tenants.entry(tenant).or_insert_with(TenantSched::new);
+                let s = sched
+                    .tenants
+                    .entry(tenant)
+                    .or_insert_with(|| TenantSched::new(0));
                 s.pending_mark = Some(PendingMark { position, batch_id });
             }
             return Flow::Continue;
         }
         // Recovered without a restart; fall through to settle the terminal reply.
+        // The first full success after the outage re-floors every tenant's lane
+        // boundary to the current high-water mark, so rows that piled up during
+        // the outage become backlog and only post-recovery rows are live (D4).
         sched.signal = SignalState::Normal;
         sched.failed_tenants.clear();
+        sched.refloor(ctx.log).await;
     }
 
     match outcome {
@@ -1275,7 +1401,7 @@ async fn handle_result(
                 run,
             )
             .await;
-            apply_settle_outcome(sched, tenant, so)
+            apply_settle_outcome(sched, tenant, lane, so)
         }
         Outcome::Partial { rejected } => {
             run.stats.dispatched += 1;
@@ -1298,7 +1424,7 @@ async fn handle_result(
                 run,
             )
             .await;
-            apply_settle_outcome(sched, tenant, so)
+            apply_settle_outcome(sched, tenant, lane, so)
         }
         Outcome::InvalidPartial => {
             run.stats.dispatched += 1;
@@ -1315,7 +1441,7 @@ async fn handle_result(
                 run,
             )
             .await;
-            apply_settle_outcome(sched, tenant, so)
+            apply_settle_outcome(sched, tenant, lane, so)
         }
         Outcome::Permanent { status } => {
             run.stats.permanent += 1;
@@ -1331,7 +1457,7 @@ async fn handle_result(
                 run,
             )
             .await;
-            apply_settle_outcome(sched, tenant, so)
+            apply_settle_outcome(sched, tenant, lane, so)
         }
         Outcome::Retryable {
             status,
@@ -1374,7 +1500,15 @@ async fn handle_retryable(
         }
         return Flow::Continue;
     }
-    if store_wide(sched, b.tenant) {
+    if store_wide(
+        ctx,
+        sched,
+        run.retry.has_succeeded(b.tenant),
+        b.tenant,
+        b.lane,
+    )
+    .await
+    {
         enter_outage(sched, ctx.cfg);
         return Flow::Continue;
     }
@@ -1398,7 +1532,7 @@ async fn handle_retryable(
                 run,
             )
             .await;
-            apply_settle_outcome(sched, b.tenant, so)
+            apply_settle_outcome(sched, b.tenant, b.lane, so)
         }
     }
 }
@@ -1427,7 +1561,7 @@ async fn handle_ambiguous(
             run,
         )
         .await;
-        return apply_settle_outcome(sched, b.tenant, so);
+        return apply_settle_outcome(sched, b.tenant, b.lane, so);
     }
     if first {
         // The tenant may have been held out of the open set while this send was
@@ -1436,31 +1570,88 @@ async fn handle_ambiguous(
         let s = sched
             .tenants
             .entry(b.tenant)
-            .or_insert_with(TenantSched::new);
+            .or_insert_with(|| TenantSched::new(0));
         s.pending_mark = Some(PendingMark {
             position: b.position,
             batch_id: b.batch_id,
         });
     }
-    let store = connect || store_wide(sched, b.tenant);
+    let store = connect
+        || store_wide(
+            ctx,
+            sched,
+            run.retry.has_succeeded(b.tenant),
+            b.tenant,
+            b.lane,
+        )
+        .await;
     if store {
         enter_outage(sched, ctx.cfg);
     } else {
         let s = sched
             .tenants
             .entry(b.tenant)
-            .or_insert_with(TenantSched::new);
+            .or_insert_with(|| TenantSched::new(0));
         s.backoff_for(ctx.cfg, Instant::now(), None);
     }
     Flow::Continue
 }
 
 /// Classify a non-429 5xx / ambiguous failure's scope. Store-wide when two
-/// distinct tenants have failed with no full success in between, or when only
-/// one tenant is eligible (C13′). Otherwise tenant-scoped.
-fn store_wide(sched: &mut Sched, tenant: TenantId) -> bool {
+/// distinct tenants have failed with no full success in between. For a single
+/// tenant, store-wide only when there is no evidence the store is reachable:
+/// neither a recorded full success for that tenant (which makes later 5xx
+/// batch poison, never a store-wide outage) nor open work in its other lane (an
+/// independent witness that can prove the store reachable). Otherwise
+/// tenant-scoped (C13′ + S4d lanes).
+async fn store_wide(
+    ctx: &Ctx<'_>,
+    sched: &mut Sched,
+    ever_succeeded: bool,
+    tenant: TenantId,
+    lane: usize,
+) -> bool {
     sched.failed_tenants.insert(tenant);
-    sched.failed_tenants.len() >= 2 || sched.tenants.len() <= 1
+    if sched.failed_tenants.len() >= 2 {
+        return true;
+    }
+    if sched.tenants.len() >= 2 {
+        return false;
+    }
+    // Single tenant. Once this tenant has recorded a complete success, a later
+    // 5xx/ambiguous is tenant-scoped (batch poison), never a store-wide outage:
+    // the success is evidence the store is reachable for this tenant. Before
+    // any success, a 5xx is store-wide unless the tenant's other lane has open
+    // work — a second witness that can prove the store reachable (S4d lanes).
+    if ever_succeeded {
+        return false;
+    }
+    !other_lane_has_open(ctx, sched, tenant, lane).await
+}
+
+/// Whether a single tenant's *other* lane (the one that did not just fail) has
+/// an open head — an independent witness that the store is reachable. On a read
+/// error, assume it does (do not escalate to outage on a transient log error).
+async fn other_lane_has_open(ctx: &Ctx<'_>, sched: &Sched, tenant: TenantId, lane: usize) -> bool {
+    let Some(ts) = sched.tenants.get(&tenant) else {
+        return false;
+    };
+    let other = 1 - lane;
+    let after = if other == LANE_OLD {
+        ts.lanes[LANE_OLD].after_seq
+    } else {
+        ts.lanes[LANE_LIVE].after_seq.max(ts.live_floor)
+    };
+    match read_open_head(ctx.log, tenant, after, ctx.cfg.read_page_bytes).await {
+        Ok(head) => head.into_iter().any(|b| {
+            if other == LANE_OLD {
+                b.tenant_seq <= ts.live_floor
+            } else {
+                true
+            }
+        }),
+        Err(_) => true,
+    }
 }
 
 /// Grow and apply the signal outage backoff.
@@ -1529,24 +1720,37 @@ async fn apply_settle(
     }
 }
 
-/// Apply a settle result to the tenant cursor (advance past a settled row, or
-/// defer into `pending_settle` and still advance so it is never re-read).
-fn apply_settle_outcome(sched: &mut Sched, tenant: TenantId, so: SettleOutcome) -> Flow {
+/// Apply a settle result to the tenant's lane cursor (advance past a settled
+/// row, or defer into `pending_settle` and still advance so it is never
+/// re-read). The lane is the one the batch was dispatched from, so a settle on
+/// one lane never moves the other lane's cursor.
+fn apply_settle_outcome(
+    sched: &mut Sched,
+    tenant: TenantId,
+    lane: usize,
+    so: SettleOutcome,
+) -> Flow {
     match so {
         SettleOutcome::Advanced(seq) => {
-            if let Some(s) = sched.tenants.get_mut(&tenant) {
-                s.after_seq = seq;
-            }
+            advance_lane(sched, tenant, lane, seq);
             Flow::Continue
         }
         SettleOutcome::Deferred(pending, seq) => {
             sched.pending.insert(pending);
-            if let Some(s) = sched.tenants.get_mut(&tenant) {
-                s.after_seq = seq;
-            }
+            advance_lane(sched, tenant, lane, seq);
             Flow::Continue
         }
         SettleOutcome::Fault => Flow::Park,
+    }
+}
+
+/// Advance one lane's cursor past `seq` (monotonic). The lane cursor only ever
+/// moves past a row whose outcome is known (settled, held, or deferred into
+/// `pending_settle`), so a retryable or ambiguous head stays at the head.
+fn advance_lane(sched: &mut Sched, tenant: TenantId, lane: usize, seq: TenantSeq) {
+    if let Some(s) = sched.tenants.get_mut(&tenant) {
+        let a = &mut s.lanes[lane].after_seq;
+        *a = (*a).max(seq);
     }
 }
 
