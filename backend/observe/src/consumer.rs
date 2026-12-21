@@ -872,8 +872,11 @@ impl RefloorGate {
             // A single-lane episode whose witness is a different batch: defer.
             Some(ep) if !ep.multi => match ep.witness {
                 Some(w) if w.position != b.position => {
-                    // First capture wins across repeated probes (T8).
-                    if self.deferred.is_none() {
+                    // First capture wins across repeated probes (T8), but only
+                    // for the same witness: an obsolete deferral pinned by a
+                    // held/revoked witness must be replaced, or the new
+                    // witness's recovery could never re-floor (F1).
+                    if self.deferred.as_ref().is_none_or(|d| d.witness != w) {
                         self.deferred = Some(Deferred { witness: w, floors });
                     }
                     RefloorDecision::Deferred

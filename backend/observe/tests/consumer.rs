@@ -3977,6 +3977,114 @@ async fn s1_ambiguous_never_quarantines_single_lane() {
     assert_eq!(sink.delivered_seqs().await, vec![2, 3], "live rows deliver");
 }
 
+/// F1: a deferral pinned by a held witness must be replaced by a later
+/// single-lane episode's witness, or that episode's recovery can never
+/// re-floor. The deferred witness (seq 1) is held through the real
+/// `revoke_and_hold` path — `read_open` then excludes it, so E5 never runs and
+/// the stale deferral persists. Episode 2 has witness seq 4 and outage rows
+/// 5..10; the marker M1 (seq 11) must be served live (before seq 10), the held
+/// batch must stay held with no resends, and every eligible identity must be
+/// delivered exactly once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn f1_stale_held_witness_replaced_by_new_episode() {
+    let dir = TempDir::new();
+    let p = provision(&dir.0, Capture::Full);
+    let (port, app) = spawn(&dir.0, Config::default()).await;
+    let owner = Key::from_token(&p.owner_token).unwrap();
+    let other = app
+        .authority()
+        .issue(
+            &owner,
+            &p.tenant,
+            CredentialConfig {
+                service: "svc2".into(),
+                permissions: vec![Action::IngestLogs, Action::IngestSpans],
+            },
+        )
+        .unwrap();
+    let sink = spawn_routing_sink().await;
+
+    // Episode 1: seq 1 (witness, credential 1) fails single-lane.
+    sink.set_batch_mode(1, SinkMode::Serve503NoRetry).await;
+    ingest_one(port, &p.token, 1);
+    let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
+    let (tx, rx) = watch::channel(false);
+    let handle = tokio::spawn(consumer::run(
+        Signal::Logs,
+        app.logs().clone(),
+        app.authority().clone(),
+        url,
+        s4c_cfg(4),
+        rx,
+    ));
+    wait_attempted(&sink, 1, 10).await;
+    // Live rows recover episode 1 through the opposite lane -> deferral on seq 1.
+    ingest_one(port, &other.token, 2);
+    ingest_one(port, &other.token, 3);
+    wait_delivered(&sink, 2, 10).await;
+    // Hold the deferred witness through the real revoke-and-hold path: seq 1
+    // leaves the open set, so E5 never runs against it and the deferral stays.
+    app.revoke_and_hold(&owner, &p.tenant, &p.credential_id)
+        .unwrap();
+    wait_delivered(&sink, 3, 10).await;
+
+    // Episode 2: a new single-lane witness (seq 4), outage rows 5..10.
+    sink.set_batch_mode(4, SinkMode::Serve503NoRetry).await;
+    sink.hold_reply(5).await;
+    ingest_one(port, &other.token, 4);
+    wait_attempted(&sink, 4, 10).await;
+    for s in 5..=10u64 {
+        ingest_one(port, &other.token, s);
+    }
+    wait_attempted(&sink, 5, 10).await;
+    sink.release(5).await;
+    wait_delivered(&sink, 5, 10).await; // first success of episode 2 -> deferral
+                                        // Marker M1, after the first success (would be live once re-floored).
+    ingest_one(port, &other.token, 11);
+    // The witness (seq 4) succeeds -> E4 applies the captured boundary.
+    sink.clear_batch_mode(4).await;
+    wait_delivered(&sink, 4, 10).await;
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while !drained(app.logs().as_ref()) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let _ = tx.send(true);
+    let stats = handle.await.unwrap();
+    assert!(drained(app.logs().as_ref()), "drained");
+
+    // The held witness stays held: never delivered, never re-sent, no outcome.
+    let head = app
+        .logs()
+        .read(0, usize::MAX)
+        .unwrap()
+        .into_iter()
+        .find(|b| b.tenant_seq == 1)
+        .unwrap();
+    assert_eq!(head.state, BatchState::Held, "witness stays held");
+    assert_eq!(head.outcome, None, "held witness has no outcome");
+    assert_eq!(
+        sink.delivered_count(1).await,
+        0,
+        "held witness never delivered"
+    );
+
+    // Every eligible identity (2..=11) delivered exactly once.
+    for s in 2..=11u64 {
+        assert_eq!(sink.delivered_count(s).await, 1, "seq {s} delivered once");
+    }
+    assert_eq!(stats.quarantined, 0, "no quarantine");
+
+    // F1 signal: the episode-2 boundary was applied, so the marker M1 (live)
+    // was served before the last outage row (seq 10).
+    let m1 = sink.delivered_time(11).await.expect("M1 delivered");
+    let t10 = sink.delivered_time(10).await.expect("seq 10 delivered");
+    assert!(
+        m1 < t10,
+        "marker M1 must be served live before the last outage row (got M1 after seq 10)"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // S2: settle-only retry (C11). Feature-gated failure injection. These prove
 // the consumer never re-dispatches after a known sink outcome while a local
