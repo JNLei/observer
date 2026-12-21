@@ -27,8 +27,10 @@
 //! * Ambiguous and retryable outcomes are never retired and never blindly
 //!   retried without backoff; a replayed ambiguous delivery may duplicate. A
 //!   retryable failure only counts toward the retry-exhausted budget when
-//!   another dispatch to the same sink reached a terminal outcome since the
-//!   batch's previous failure (C13); a store outage never quarantines.
+//!   another batch to the same sink completed a full success (200, zero
+//!   rejected) since the batch's previous failure (C13), and a 429
+//!   (throttling) never counts at all — so an outage or throttling never
+//!   quarantines.
 
 use crate::{authority::Authority, stored, Error, Result};
 use bytes::Bytes;
@@ -105,8 +107,10 @@ pub struct ConsumerConfig {
     pub pending_settle_max: usize,
     /// Retryable-failure budget before a batch is quarantined as
     /// `retry_exhausted` (C13). A failure only counts against this budget when
-    /// another dispatch to the same sink succeeded since the batch's previous
-    /// failure, so a store outage or throttling never exhausts anything.
+    /// another batch to the same sink completed a full success (200, zero
+    /// rejected) since the batch's previous failure, and a 429 (throttling)
+    /// never counts at all — so a store outage or throttling never exhausts
+    /// anything.
     pub max_poison_attempts: u32,
 }
 
@@ -134,6 +138,10 @@ pub enum Outcome {
     /// Sink returned 200 with a non-zero rejected count. Terminal; never
     /// retried (the OTLP partial-success contract).
     Partial { rejected: usize },
+    /// Sink returned 200 with a negative rejected count: an invalid reply.
+    /// Terminal; never accepted, never retried; quarantined with the
+    /// invalid-partial flag and an unknown count (F6).
+    InvalidPartial,
     /// Sink returned a permanent 4xx. Terminal; never retried.
     Permanent { status: u16 },
     /// Sink returned a retryable status (429/503/5xx). Retry later, honouring
@@ -151,7 +159,10 @@ impl Outcome {
     pub fn is_terminal(self) -> bool {
         matches!(
             self,
-            Outcome::Success | Outcome::Partial { .. } | Outcome::Permanent { .. }
+            Outcome::Success
+                | Outcome::Partial { .. }
+                | Outcome::InvalidPartial
+                | Outcome::Permanent { .. }
         )
     }
 }
@@ -292,9 +303,9 @@ pub async fn run(
         if let Some(retry_after) = blocked_retry {
             // Honour an explicit Retry-After (429/503) when the sink sends one,
             // clamped to the backoff floor so `Retry-After: 0` cannot hot-loop.
-            // The backoff still grows from the floor rather than resetting to
-            // it (C13), so a `Retry-After` cannot keep retries pinned at the
-            // floor.
+            // A repeated `Retry-After: 0` therefore waits at the floor (the
+            // hint is honoured); the internal backoff still grows so that once
+            // the hints stop the wait resumes from the grown value.
             let wait = retry_delay(retry_after, backoff, cfg.backoff_min);
             sleep(wait, &mut shutdown).await;
             backoff = grow_backoff(backoff, cfg.backoff_max);
@@ -321,38 +332,40 @@ fn retry_delay(retry_after: Option<Duration>, backoff: Duration, floor: Duration
 
 /// The next exponential backoff: doubles from the current value, capped at
 /// `max`. Never resets to the floor (C13: the backoff grows from the floor
-/// rather than resetting to it), so a `Retry-After` cannot restart the
-/// sequence and keep retries pinned at the floor.
+/// rather than resetting to it), so after a stream of `Retry-After` hints ends
+/// the wait resumes from the grown value rather than the floor.
 fn grow_backoff(backoff: Duration, max: Duration) -> Duration {
     (backoff * 2).min(max)
 }
 
 /// Evidence-gated retry budget (C13). A batch accrues a poison attempt only
-/// when it fails retryably while another dispatch to the same sink reached a
-/// terminal outcome since its previous failure — evidence the failure belongs
-/// to the batch, not the store. A store outage or throttling (no intervening
-/// terminal response) never accrues poison and never quarantines. Ambiguous
-/// attempts are tracked only for the `possibly_in_sink` flag; they are not
-/// evidence of batch poison.
+/// when it fails retryably while *another* batch to the same sink completed a
+/// full success (200, zero rejected) since its previous failure — evidence the
+/// failure belongs to the batch, not the store. A 429 (throttling) never
+/// accrues and never quarantines, whatever else succeeded (F1); a partial or
+/// permanent reply is not a success and is never evidence either. A store
+/// outage (no intervening success) never accrues poison. Ambiguous attempts
+/// are tracked only for the `possibly_in_sink` flag; they are not evidence of
+/// batch poison.
 ///
 /// Activation dependency (S4): the S3 consumer is strictly in-order, so a
 /// retryable failure blocks every later dispatch to the same sink and no
-/// intervening terminal response can occur — the budget can never be reached
-/// in-process until the S4 fair scheduler introduces concurrency and
-/// per-tenant 429 backoff. It is verified now by the explicit-sequence unit
-/// tests; an outage or throttle can never trip it in any slice.
+/// intervening success can occur — the budget can never be reached in-process
+/// until the S4 fair scheduler introduces concurrency and per-tenant 429
+/// backoff. It is verified now by the explicit-sequence unit tests; an outage
+/// or throttle can never trip it in any slice.
 ///
 /// Counts are in-memory: a restart resets them (bounded by restart
 /// frequency). This is the stated C13 limit.
 #[derive(Debug)]
 struct RetryEvidence {
-    /// Terminal sink responses seen so far (Success/Partial/Permanent): the
-    /// "the store is answering" evidence counter.
-    responses: u64,
+    /// Complete successes seen so far (200, zero rejected): the only "the
+    /// store is healthy" evidence counter.
+    successes: u64,
     /// Poison attempts accrued per batch, keyed by position.
     poison: HashMap<Position, u32>,
-    /// The `responses` value at each batch's last retryable failure.
-    last_fail_responses: HashMap<Position, u64>,
+    /// The `successes` value at each batch's last retryable failure.
+    last_fail_successes: HashMap<Position, u64>,
     /// Positions that have had at least one ambiguous attempt.
     ambiguous: HashSet<Position>,
     /// Retryable-failure budget before `retry_exhausted` quarantine.
@@ -362,38 +375,63 @@ struct RetryEvidence {
 impl RetryEvidence {
     fn new(max_poison: u32) -> Self {
         Self {
-            responses: 0,
+            successes: 0,
             poison: HashMap::new(),
-            last_fail_responses: HashMap::new(),
+            last_fail_successes: HashMap::new(),
             ambiguous: HashSet::new(),
             max_poison: max_poison.max(1),
         }
     }
 
-    /// Record a terminal sink response for a batch. The store is answering, so
-    /// later retryable failures of *other* batches accrue poison. Also drops
-    /// this batch's own accrued state (it settled).
-    fn record_terminal(&mut self, position: Position) {
-        self.responses += 1;
-        self.poison.remove(&position);
-        self.last_fail_responses.remove(&position);
-        self.ambiguous.remove(&position);
+    /// Record a complete success for a batch: the only evidence that the store
+    /// is healthy, so later retryable failures of *other* batches accrue
+    /// poison. Also drops this batch's own accrued state (F5).
+    fn record_success(&mut self, position: Position) {
+        self.successes += 1;
+        let _ = self.forget(position);
     }
 
-    /// Record a retryable failure (429/502/503/504) for a batch. Returns
-    /// `Some(flags)` when the poison budget is exhausted and the batch must be
-    /// quarantined `retry_exhausted`; `None` keeps retrying.
-    fn record_retryable(&mut self, position: Position) -> Option<u32> {
-        match self.last_fail_responses.get(&position).copied() {
+    /// Record a terminal-but-not-success outcome (partial, permanent, invalid
+    /// partial) for a batch. Not a complete success, so it never counts as
+    /// evidence (F1); it only drops the batch's accrued state and returns any
+    /// ambiguity flags to carry into the settlement (F2).
+    fn record_terminal_non_success(&mut self, position: Position) -> u32 {
+        self.forget(position)
+    }
+
+    /// Drop a batch's accrued evidence on completion or hold (F5), returning
+    /// the ambiguity flags it had accumulated so the caller can carry them into
+    /// a settlement (F2).
+    fn forget(&mut self, position: Position) -> u32 {
+        let mut flags = 0;
+        if self.ambiguous.remove(&position) {
+            flags |= FLAG_AMBIGUOUS_ATTEMPT | FLAG_POSSIBLY_IN_SINK;
+        }
+        self.poison.remove(&position);
+        self.last_fail_successes.remove(&position);
+        flags
+    }
+
+    /// Record a retryable failure for a batch. A 429 is throttling and is
+    /// never evidence of batch poison, so it never accrues and never exhausts
+    /// (F1), however many successes intervened. For the 5xx retryable set,
+    /// accrue only when a complete success by another batch happened since the
+    /// previous failure. Returns `Some(flags)` when exhausted (quarantine
+    /// `retry_exhausted`); `None` keeps retrying.
+    fn record_retryable(&mut self, position: Position, status: u16) -> Option<u32> {
+        if status == 429 {
+            return None;
+        }
+        match self.last_fail_successes.get(&position).copied() {
             // First failure: no previous failure to compare against; no accrual.
             None => {
-                self.last_fail_responses.insert(position, self.responses);
+                self.last_fail_successes.insert(position, self.successes);
                 self.poison.entry(position).or_insert(0);
             }
             Some(last) => {
-                if self.responses > last {
+                if self.successes > last {
                     *self.poison.entry(position).or_insert(0) += 1;
-                    self.last_fail_responses.insert(position, self.responses);
+                    self.last_fail_successes.insert(position, self.successes);
                 }
             }
         }
@@ -408,13 +446,12 @@ impl RetryEvidence {
         self.exhausted(position)
     }
 
-    fn exhausted(&self, position: Position) -> Option<u32> {
+    /// When the poison budget is exhausted, the batch is terminal: drop its
+    /// accrued state so it cannot linger (F5) and return the flags to carry
+    /// into the `retry_exhausted` settlement.
+    fn exhausted(&mut self, position: Position) -> Option<u32> {
         if self.poison.get(&position).copied().unwrap_or(0) >= self.max_poison {
-            let mut flags = 0;
-            if self.ambiguous.contains(&position) {
-                flags |= FLAG_AMBIGUOUS_ATTEMPT | FLAG_POSSIBLY_IN_SINK;
-            }
-            Some(flags)
+            Some(self.forget(position))
         } else {
             None
         }
@@ -643,6 +680,9 @@ async fn process(
             match hold_authority(log, batch.tenant, batch.credential).await {
                 Ok(_) => {
                     run.stats.revoked_held += 1;
+                    // The batch is held and never dispatched again: drop any
+                    // accrued retry/ambiguity evidence (F5).
+                    let _ = run.retry.forget(batch.position);
                     return Step::Advance(batch.position + 1);
                 }
                 Err(e) => {
@@ -671,6 +711,7 @@ async fn process(
             // Quarantine the corrupt batch: settle it so it is never
             // re-dispatched, never retired, and continue in order. A corrupt
             // batch is never sent downstream.
+            let _ = run.retry.forget(batch.position);
             quarantine_diagnostic(signal, batch.tenant, batch.position, "corrupt", None);
             return settle_known(log, batch, Settlement::corrupt(), signal, run).await;
         }
@@ -708,16 +749,17 @@ async fn process(
     {
         Outcome::Success => {
             run.stats.dispatched += 1;
-            run.retry.record_terminal(batch.position);
+            run.retry.record_success(batch.position);
             settle_known(log, batch, Settlement::accepted(), signal, run).await
         }
         Outcome::Partial { rejected } => {
             // Terminal: never retried, never bisected (the OTLP partial
             // contract). The raw rejected count is surfaced and stored;
-            // failed-record IDs are never invented.
+            // failed-record IDs are never invented. Any earlier lost reply is
+            // carried as ambiguity flags (F2).
             run.stats.dispatched += 1;
             run.stats.partial += 1;
-            run.retry.record_terminal(batch.position);
+            let flags = run.retry.record_terminal_non_success(batch.position);
             quarantine_diagnostic(
                 signal,
                 batch.tenant,
@@ -728,7 +770,31 @@ async fn process(
             settle_known(
                 log,
                 batch,
-                Settlement::partial(rejected as u64),
+                Settlement::partial(rejected as u64).with_flags(flags),
+                signal,
+                run,
+            )
+            .await
+        }
+        Outcome::InvalidPartial => {
+            // A 200 with a negative rejected count is an invalid reply (F6):
+            // never accepted, never deleted, never retried. Quarantined as
+            // partial with an unknown count and the invalid-partial flag; no
+            // count or record ID is fabricated.
+            run.stats.dispatched += 1;
+            run.stats.partial += 1;
+            let flags = run.retry.record_terminal_non_success(batch.position);
+            quarantine_diagnostic(
+                signal,
+                batch.tenant,
+                batch.position,
+                "invalid_partial",
+                None,
+            );
+            settle_known(
+                log,
+                batch,
+                Settlement::invalid_partial().with_flags(flags),
                 signal,
                 run,
             )
@@ -736,9 +802,18 @@ async fn process(
         }
         Outcome::Permanent { status } => {
             run.stats.permanent += 1;
-            run.retry.record_terminal(batch.position);
+            // A permanent reply after an earlier lost reply still carries the
+            // ambiguity flags (F2): the batch may already be in the sink.
+            let flags = run.retry.record_terminal_non_success(batch.position);
             quarantine_diagnostic(signal, batch.tenant, batch.position, "rejected", None);
-            settle_known(log, batch, Settlement::rejected(status), signal, run).await
+            settle_known(
+                log,
+                batch,
+                Settlement::rejected(status).with_flags(flags),
+                signal,
+                run,
+            )
+            .await
         }
         Outcome::Retryable {
             status,
@@ -750,7 +825,7 @@ async fn process(
                 signal.name(),
                 batch.position
             );
-            match run.retry.record_retryable(batch.position) {
+            match run.retry.record_retryable(batch.position, status) {
                 None => Step::Block(retry_after),
                 Some(flags) => {
                     // Retry budget exhausted (C13): quarantine, never retried
@@ -1030,8 +1105,13 @@ async fn classify(resp: Response<Incoming>, max_response_bytes: usize) -> Outcom
     };
     match status {
         200 => match rejected_count(&body) {
-            Some(0) | None => Outcome::Success,
-            Some(n) => Outcome::Partial { rejected: n },
+            // A negative rejected count is an invalid reply (F6): never
+            // accepted, never deleted, never retried.
+            Some(n) if n < 0 => Outcome::InvalidPartial,
+            Some(n) if n > 0 => Outcome::Partial {
+                rejected: n as usize,
+            },
+            Some(_) | None => Outcome::Success,
         },
         // OTLP retry set: 429 (rate limit) and 502/503/504 (gateway/overload).
         // Everything else is terminal; never retried.
@@ -1046,20 +1126,22 @@ async fn classify(resp: Response<Incoming>, max_response_bytes: usize) -> Outcom
 }
 
 /// Decode the rejected-record count from an OTLP response body (`None` when
-/// the response carries no partial-success block or is not decodable).
-fn rejected_count(body: &[u8]) -> Option<usize> {
+/// the response carries no partial-success block or is not decodable). The raw
+/// `i64` is returned un-clamped so a negative count is visible to the caller
+/// (F6), never silently coerced to success.
+fn rejected_count(body: &[u8]) -> Option<i64> {
     use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceResponse;
     use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceResponse;
     use prost::Message;
     // A valid partial-success block appears in either response shape; try both.
     if let Ok(r) = ExportLogsServiceResponse::decode(body) {
         if let Some(p) = r.partial_success {
-            return Some(p.rejected_log_records.max(0) as usize);
+            return Some(p.rejected_log_records);
         }
     }
     if let Ok(r) = ExportTraceServiceResponse::decode(body) {
         if let Some(p) = r.partial_success {
-            return Some(p.rejected_spans.max(0) as usize);
+            return Some(p.rejected_spans);
         }
     }
     None
@@ -1081,6 +1163,7 @@ mod tests {
     fn classifies_terminal_and_retryable() {
         assert!(Outcome::Success.is_terminal());
         assert!(Outcome::Partial { rejected: 1 }.is_terminal());
+        assert!(Outcome::InvalidPartial.is_terminal());
         assert!(Outcome::Permanent { status: 400 }.is_terminal());
         assert!(!Outcome::Retryable {
             status: 503,
@@ -1149,6 +1232,33 @@ mod tests {
             }),
         };
         assert_eq!(rejected_count(&zero.encode_to_vec()), Some(0));
+    }
+
+    #[test]
+    fn decodes_negative_rejected_count_on_both_signals() {
+        use opentelemetry_proto::tonic::collector::logs::v1::{
+            ExportLogsPartialSuccess, ExportLogsServiceResponse,
+        };
+        use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceResponse;
+        use prost::Message;
+        // A negative rejected count is surfaced raw, never coerced to success
+        // (F6), on both signals.
+        let logs = ExportLogsServiceResponse {
+            partial_success: Some(ExportLogsPartialSuccess {
+                rejected_log_records: -1,
+                error_message: String::new(),
+            }),
+        };
+        assert_eq!(rejected_count(&logs.encode_to_vec()), Some(-1));
+        let traces = ExportTraceServiceResponse {
+            partial_success: Some(
+                opentelemetry_proto::tonic::collector::trace::v1::ExportTracePartialSuccess {
+                    rejected_spans: -2,
+                    error_message: String::new(),
+                },
+            ),
+        };
+        assert_eq!(rejected_count(&traces.encode_to_vec()), Some(-2));
     }
 
     #[test]
@@ -1259,46 +1369,83 @@ mod tests {
     fn poison_accrues_only_after_intervening_success() {
         let mut r = RetryEvidence::new(8);
         // First retryable failure: no previous failure, no accrual.
-        assert_eq!(r.record_retryable(1), None);
+        assert_eq!(r.record_retryable(1, 503), None);
         // A retry with no intervening success (store outage): no accrual.
-        assert_eq!(r.record_retryable(1), None);
-        assert_eq!(r.record_retryable(1), None);
-        // A different batch reaches a terminal response: evidence the store is
-        // up. The next retryable failure of batch 1 now accrues.
-        r.record_terminal(2);
-        assert_eq!(r.record_retryable(1), None); // poison 1
-                                                 // Six more (success then failure) pairs bring poison to 7.
+        assert_eq!(r.record_retryable(1, 503), None);
+        assert_eq!(r.record_retryable(1, 503), None);
+        // A different batch completes a full success: evidence the store is up.
+        // The next retryable failure of batch 1 now accrues.
+        r.record_success(2);
+        assert_eq!(r.record_retryable(1, 503), None); // poison 1
+                                                      // Six more (success then failure) pairs bring poison to 7.
         for _ in 0..6 {
-            r.record_terminal(2);
-            assert_eq!(r.record_retryable(1), None);
+            r.record_success(2);
+            assert_eq!(r.record_retryable(1, 503), None);
         }
         // One final intervening success + failure hits the budget: exhausted,
         // with no ambiguity flags (no ambiguous attempt).
-        r.record_terminal(2);
-        assert_eq!(r.record_retryable(1), Some(0));
+        r.record_success(2);
+        assert_eq!(r.record_retryable(1, 503), Some(0));
     }
 
     #[test]
     fn store_outage_never_accrues_poison() {
         let mut r = RetryEvidence::new(8);
-        // A batch that keeps failing with no intervening terminal response
-        // (a store outage) never exhausts, however many failures accumulate.
+        // A batch that keeps failing with no intervening success (a store
+        // outage) never exhausts, however many failures accumulate.
         for _ in 0..100 {
-            assert_eq!(r.record_retryable(1), None);
+            assert_eq!(r.record_retryable(1, 503), None);
         }
+    }
+
+    #[test]
+    fn partial_and_rejected_are_not_poison_evidence() {
+        let mut r = RetryEvidence::new(1);
+        // Batch 1 fails once (no accrual). Another batch then returns a partial
+        // and a rejected reply: neither is a complete success, so neither is
+        // evidence that batch 1's failure is its own fault (F1).
+        assert_eq!(r.record_retryable(1, 503), None);
+        let _ = r.record_terminal_non_success(2); // partial
+        let _ = r.record_terminal_non_success(2); // rejected
+        assert_eq!(
+            r.record_retryable(1, 503),
+            None,
+            "partial/rejected are not evidence"
+        );
+        // A genuine complete success IS evidence and exhausts the budget.
+        r.record_success(2);
+        assert!(r.record_retryable(1, 503).is_some());
+    }
+
+    #[test]
+    fn throttling_429_never_accrues_even_with_interleaved_success() {
+        let mut r = RetryEvidence::new(1);
+        // Interleave many other-batch successes with tenant-a 429s: a 429 is
+        // throttling, never batch poison, so it never exhausts (F1), even with
+        // the interleaved successes that would trip a 5xx retryable.
+        for _ in 0..100 {
+            r.record_success(2); // another batch succeeds
+            assert_eq!(r.record_retryable(1, 429), None);
+        }
+        // And a lone 429 with no success does not accrue either.
+        assert_eq!(r.record_retryable(1, 429), None);
     }
 
     #[test]
     fn ambiguous_attempt_flags_possibly_in_sink_on_exhaustion() {
         let mut r = RetryEvidence::new(2);
-        assert_eq!(r.record_retryable(1), None); // first failure
+        assert_eq!(r.record_retryable(1, 503), None); // first failure
         assert_eq!(r.record_ambiguous(1), None); // ambiguous, no poison accrual
-        r.record_terminal(2); // intervening success
-        assert_eq!(r.record_retryable(1), None); // poison 1
-        r.record_terminal(2);
-        let flags = r.record_retryable(1).expect("budget exhausted");
+        r.record_success(2); // intervening success
+        assert_eq!(r.record_retryable(1, 503), None); // poison 1
+        r.record_success(2);
+        let flags = r.record_retryable(1, 503).expect("budget exhausted");
         assert_ne!(flags & FLAG_POSSIBLY_IN_SINK, 0);
         assert_ne!(flags & FLAG_AMBIGUOUS_ATTEMPT, 0);
+        // Exhaustion forgets the batch's accrued state (F5).
+        assert!(!r.ambiguous.contains(&1));
+        assert!(!r.poison.contains_key(&1));
+        assert!(!r.last_fail_successes.contains_key(&1));
     }
 
     #[test]
@@ -1312,16 +1459,31 @@ mod tests {
     }
 
     #[test]
-    fn terminal_response_clears_own_poison_state() {
+    fn lost_reply_then_terminal_carries_ambiguity_flags() {
+        let mut r = RetryEvidence::new(8);
+        // A lost reply marks the batch ambiguous; a following partial/rejected
+        // settlement must carry those flags (F2).
+        assert_eq!(r.record_ambiguous(1), None);
+        let flags = r.record_terminal_non_success(1);
+        assert_ne!(flags & FLAG_AMBIGUOUS_ATTEMPT, 0);
+        assert_ne!(flags & FLAG_POSSIBLY_IN_SINK, 0);
+        // The entries are gone afterwards (F5).
+        assert!(!r.ambiguous.contains(&1));
+        assert!(!r.poison.contains_key(&1));
+        assert!(!r.last_fail_successes.contains_key(&1));
+    }
+
+    #[test]
+    fn success_clears_own_poison_state() {
         let mut r = RetryEvidence::new(2);
-        r.record_terminal(2); // responses = 1
-        assert_eq!(r.record_retryable(1), None); // first failure
-        r.record_terminal(2); // responses = 2
-        assert_eq!(r.record_retryable(1), None); // poison 1
-                                                 // Batch 1 recovers with a terminal response: its poison state clears.
-        r.record_terminal(1);
+        r.record_success(2); // successes = 1
+        assert_eq!(r.record_retryable(1, 503), None); // first failure
+        r.record_success(2); // successes = 2
+        assert_eq!(r.record_retryable(1, 503), None); // poison 1
+                                                      // Batch 1 recovers with a full success: its poison state clears.
+        r.record_success(1);
         // A fresh failure starts over with no poison and no ambiguous flag.
-        assert_eq!(r.record_retryable(1), None);
+        assert_eq!(r.record_retryable(1, 503), None);
         assert_eq!(r.poison.get(&1).copied(), Some(0));
     }
 }

@@ -5,7 +5,10 @@
 mod common;
 
 use common::*;
-use observer_ingest_log::{Batch, BatchState, IngestLog, Outcome, StoredBatch};
+use observer_ingest_log::{
+    Batch, BatchState, IngestLog, Outcome, StoredBatch, FLAG_AMBIGUOUS_ATTEMPT,
+    FLAG_INVALID_PARTIAL, FLAG_POSSIBLY_IN_SINK,
+};
 use observer_observe::{
     authority::{Action, Capture, CredentialConfig, Key, TenantConfig},
     consumer::{self, ConsumerConfig, ConsumerStats, Signal},
@@ -14,6 +17,9 @@ use observer_observe::{
 };
 use opentelemetry_proto::tonic::collector::logs::v1::{
     ExportLogsPartialSuccess, ExportLogsServiceRequest, ExportLogsServiceResponse,
+};
+use opentelemetry_proto::tonic::collector::trace::v1::{
+    ExportTracePartialSuccess, ExportTraceServiceResponse,
 };
 use prost::Message;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -36,6 +42,12 @@ enum SinkMode {
     /// exponential backoff (not a fixed `Retry-After`) governs the retries.
     Serve503NoRetry,
     Serve400,
+    /// Permanent 409 Conflict (a 4xx rejection).
+    Serve409,
+    /// 200 with a negative rejected-log count (invalid reply, F6).
+    NegativeRejectedLogs,
+    /// 200 with a negative rejected-span count (invalid reply, F6).
+    NegativeRejectedSpans,
     DropReply,
 }
 
@@ -50,6 +62,28 @@ fn encode_logs_response(rejected: usize) -> Vec<u8> {
     ExportLogsServiceResponse {
         partial_success: (rejected > 0).then(|| ExportLogsPartialSuccess {
             rejected_log_records: rejected as i64,
+            error_message: String::new(),
+        }),
+    }
+    .encode_to_vec()
+}
+
+/// A logs-shaped 200 with a negative rejected count (F6: invalid reply).
+fn encode_logs_response_negative() -> Vec<u8> {
+    ExportLogsServiceResponse {
+        partial_success: Some(ExportLogsPartialSuccess {
+            rejected_log_records: -1,
+            error_message: String::new(),
+        }),
+    }
+    .encode_to_vec()
+}
+
+/// A traces-shaped 200 with a negative rejected count (F6: invalid reply).
+fn encode_traces_response_negative() -> Vec<u8> {
+    ExportTraceServiceResponse {
+        partial_success: Some(ExportTracePartialSuccess {
+            rejected_spans: -1,
             error_message: String::new(),
         }),
     }
@@ -105,6 +139,7 @@ async fn write_response(
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
+        409 => "Conflict",
         503 => "Service Unavailable",
         _ => "OK",
     };
@@ -146,6 +181,11 @@ async fn spawn_sink() -> FakeSink {
                     SinkMode::Serve503 => (503, Some("1"), Vec::new()),
                     SinkMode::Serve503NoRetry => (503, None, Vec::new()),
                     SinkMode::Serve400 => (400, None, Vec::new()),
+                    SinkMode::Serve409 => (409, None, Vec::new()),
+                    SinkMode::NegativeRejectedLogs => (200, None, encode_logs_response_negative()),
+                    SinkMode::NegativeRejectedSpans => {
+                        (200, None, encode_traces_response_negative())
+                    }
                     SinkMode::DropReply => return, // commit-then-drop: no response
                 };
                 let _ = write_response(&mut stream, status, retry_after, &resp).await;
@@ -236,6 +276,25 @@ async fn run_until_settled(app: &Arc<App>, url: String) -> ConsumerStats {
     ));
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while !settled(app.logs().as_ref()) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let _ = tx.send(true);
+    handle.await.unwrap()
+}
+
+/// Like [`run_until_settled`] but for the spans signal.
+async fn run_until_settled_spans(app: &Arc<App>, url: String) -> ConsumerStats {
+    let (tx, rx) = watch::channel(false);
+    let handle = tokio::spawn(consumer::run(
+        Signal::Spans,
+        app.spans().clone(),
+        app.authority().clone(),
+        url,
+        fast_cfg(),
+        rx,
+    ));
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !settled(app.spans().as_ref()) && std::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     let _ = tx.send(true);
@@ -532,6 +591,243 @@ async fn permanent_rejection_is_quarantined_and_continues() {
     assert_eq!(batches[0].outcome, Some(Outcome::Rejected));
     assert_eq!(batches[0].http_status, Some(400));
     assert!(!batches[0].auth_hold);
+}
+
+/// A lost reply (ambiguous) followed by a partial reply: the settlement must
+/// carry the ambiguity flags (F2), and a later batch still delivers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lost_reply_then_partial_carries_ambiguity_flags() {
+    let dir = TempDir::new();
+    let p = provision(&dir.0, Capture::Full);
+    let (port, app) = spawn(&dir.0, Config::default()).await;
+    let sink = spawn_sink().await;
+    ingest_logs(port, &p.token, 1);
+    *sink.mode.lock().await = SinkMode::DropReply; // lost reply: ambiguous
+
+    let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
+    let (tx, rx) = watch::channel(false);
+    let handle = tokio::spawn(consumer::run(
+        Signal::Logs,
+        app.logs().clone(),
+        app.authority().clone(),
+        url,
+        fast_cfg(),
+        rx,
+    ));
+
+    // Wait for the first (dropped) attempt, then let the retry see a partial.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while sink.requests.load(Ordering::SeqCst) < 1 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        sink.requests.load(Ordering::SeqCst) >= 1,
+        "no lost-reply attempt"
+    );
+    *sink.mode.lock().await = SinkMode::Partial(1);
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let batches = app.logs().read(0, usize::MAX).unwrap();
+        if batches.len() == 1 && batches[0].outcome == Some(Outcome::Partial) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "partial not quarantined"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // A later same-tenant batch still delivers after the quarantine.
+    *sink.mode.lock().await = SinkMode::Ok;
+    ingest_logs(port, &p.token, 1);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let batches = app.logs().read(0, usize::MAX).unwrap();
+        if batches.len() == 1 && batches[0].outcome == Some(Outcome::Partial) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "later batch did not deliver"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let _ = tx.send(true);
+    let stats = handle.await.unwrap();
+
+    // Exactly two sends for batch 1 (lost reply + partial retry), one for the
+    // later batch; the partial is never retried a third time.
+    assert_eq!(sink.requests.load(Ordering::SeqCst), 3);
+    assert_eq!(stats.ambiguous, 1);
+    assert_eq!(stats.partial, 1);
+    assert_eq!(stats.retired, 1, "later batch delivered");
+
+    let batches = app.logs().read(0, usize::MAX).unwrap();
+    assert_eq!(batches.len(), 1, "only the quarantined batch remains");
+    assert_eq!(batches[0].outcome, Some(Outcome::Partial));
+    assert_eq!(batches[0].rejected_count, Some(1));
+    // F2: the earlier lost reply is carried, with no fabricated invalid flag.
+    assert_ne!(batches[0].flags & FLAG_AMBIGUOUS_ATTEMPT, 0);
+    assert_ne!(batches[0].flags & FLAG_POSSIBLY_IN_SINK, 0);
+    assert_eq!(batches[0].flags & FLAG_INVALID_PARTIAL, 0, "valid partial");
+}
+
+/// A lost reply followed by a permanent 409, then a real reopen: the ambiguity
+/// flags survive the terminal quarantine and the reopen (F2).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lost_reply_then_409_carries_ambiguity_flags_and_survives_reopen() {
+    let dir = TempDir::new();
+    let p = provision(&dir.0, Capture::Full);
+    let (port, app, serve_handle) = spawn_controlled(&dir.0, Config::default()).await;
+    let sink = spawn_sink().await;
+    ingest_logs(port, &p.token, 1);
+    *sink.mode.lock().await = SinkMode::DropReply;
+
+    let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
+    let (tx, rx) = watch::channel(false);
+    let handle = tokio::spawn(consumer::run(
+        Signal::Logs,
+        app.logs().clone(),
+        app.authority().clone(),
+        url.clone(),
+        fast_cfg(),
+        rx,
+    ));
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while sink.requests.load(Ordering::SeqCst) < 1 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    *sink.mode.lock().await = SinkMode::Serve409;
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let batches = app.logs().read(0, usize::MAX).unwrap();
+        if batches.len() == 1 && batches[0].outcome == Some(Outcome::Rejected) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "409 not quarantined");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let _ = tx.send(true);
+    let stats = handle.await.unwrap();
+
+    assert_eq!(sink.requests.load(Ordering::SeqCst), 2, "lost reply + 409");
+    assert_eq!(stats.ambiguous, 1);
+    assert_eq!(stats.permanent, 1);
+    let batches = app.logs().read(0, usize::MAX).unwrap();
+    assert_eq!(batches[0].outcome, Some(Outcome::Rejected));
+    assert_eq!(batches[0].http_status, Some(409));
+    assert_ne!(batches[0].flags & FLAG_AMBIGUOUS_ATTEMPT, 0);
+    assert_ne!(batches[0].flags & FLAG_POSSIBLY_IN_SINK, 0);
+
+    // Drop the App (serve task first) and reopen: the flags are durable.
+    serve_handle.abort();
+    let _ = serve_handle.await;
+    drop(app);
+    let app2 = App::open(&dir.0, Config::default()).unwrap();
+    let batches = app2.logs().read(0, usize::MAX).unwrap();
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].outcome, Some(Outcome::Rejected));
+    assert_eq!(batches[0].http_status, Some(409));
+    assert_ne!(batches[0].flags & FLAG_AMBIGUOUS_ATTEMPT, 0);
+    assert_ne!(batches[0].flags & FLAG_POSSIBLY_IN_SINK, 0);
+}
+
+/// A 200 with a negative rejected-log count is an invalid reply (F6): it is
+/// never accepted or deleted, never retried, and quarantined with the
+/// invalid-partial flag and no fabricated count. Later batches still deliver.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn negative_rejected_count_logs_is_quarantined() {
+    let dir = TempDir::new();
+    let p = provision(&dir.0, Capture::Full);
+    let (port, app) = spawn(&dir.0, Config::default()).await;
+    let sink = spawn_sink().await;
+    ingest_logs(port, &p.token, 1);
+    *sink.mode.lock().await = SinkMode::NegativeRejectedLogs;
+
+    let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
+    let (tx, rx) = watch::channel(false);
+    let handle = tokio::spawn(consumer::run(
+        Signal::Logs,
+        app.logs().clone(),
+        app.authority().clone(),
+        url,
+        fast_cfg(),
+        rx,
+    ));
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let batches = app.logs().read(0, usize::MAX).unwrap();
+        if batches.len() == 1 && batches[0].outcome == Some(Outcome::Partial) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "negative count not quarantined"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // A later batch still delivers.
+    *sink.mode.lock().await = SinkMode::Ok;
+    ingest_logs(port, &p.token, 1);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let batches = app.logs().read(0, usize::MAX).unwrap();
+        if batches.len() == 1 && batches[0].outcome == Some(Outcome::Partial) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "later batch did not deliver"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let _ = tx.send(true);
+    let stats = handle.await.unwrap();
+
+    // Exactly one send for the invalid reply (never retried), one for the
+    // later batch.
+    assert_eq!(sink.requests.load(Ordering::SeqCst), 2);
+    assert_eq!(stats.retired, 1, "later batch delivered");
+    assert_eq!(stats.quarantined, 1);
+
+    let batches = app.logs().read(0, usize::MAX).unwrap();
+    assert_eq!(batches.len(), 1, "only the quarantined batch remains");
+    assert_eq!(batches[0].outcome, Some(Outcome::Partial));
+    // Unknown count: never fabricated.
+    assert_eq!(batches[0].rejected_count, None);
+    assert_ne!(batches[0].flags & FLAG_INVALID_PARTIAL, 0);
+    assert!(!batches[0].auth_hold);
+}
+
+/// The same invalid negative count on the spans signal (traces shape).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn negative_rejected_count_spans_is_quarantined() {
+    let dir = TempDir::new();
+    let p = provision(&dir.0, Capture::Full);
+    let (port, app) = spawn(&dir.0, Config::default()).await;
+    let sink = spawn_sink().await;
+    assert_eq!(
+        post_spans(port, &p.token, traces_request(vec![make_span(1)], vec![])).status,
+        200
+    );
+    *sink.mode.lock().await = SinkMode::NegativeRejectedSpans;
+
+    let url = format!("http://127.0.0.1:{}/v1/traces", sink.port);
+    let stats = run_until_settled_spans(&app, url).await;
+
+    assert_eq!(sink.requests.load(Ordering::SeqCst), 1, "never retried");
+    assert_eq!(stats.retired, 0);
+    assert_eq!(stats.quarantined, 1);
+
+    let batches = app.spans().read(0, usize::MAX).unwrap();
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].outcome, Some(Outcome::Partial));
+    assert_eq!(batches[0].rejected_count, None);
+    assert_ne!(batches[0].flags & FLAG_INVALID_PARTIAL, 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1401,6 +1697,68 @@ mod failpoint_tests {
         let batches = app.logs().read(0, usize::MAX).unwrap();
         assert_eq!(batches[0].outcome, Some(Outcome::Rejected));
         assert_eq!(batches[0].http_status, Some(400));
+    }
+
+    /// A lost reply then a partial, with N local settle refusals: the ambiguity
+    /// flags survive the deferred settle retries (F2 through local retry).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn settle_retry_lost_reply_then_partial_preserves_flags() {
+        let dir = TempDir::new();
+        let p = provision(&dir.0, Capture::Full);
+        let fp = Some(FailpointConfig::first_n(Failpoint::SettleRejectOnce, 2));
+        let (port, app) = spawn_with_failpoint(&dir.0, fp, None).await;
+        let sink = spawn_sink().await;
+        ingest_logs(port, &p.token, 1);
+        *sink.mode.lock().await = SinkMode::DropReply;
+
+        let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
+        let (tx, rx) = watch::channel(false);
+        let handle = tokio::spawn(consumer::run(
+            Signal::Logs,
+            app.logs().clone(),
+            app.authority().clone(),
+            url,
+            settle_cfg(),
+            rx,
+        ));
+
+        // First attempt is dropped (ambiguous); the retry sees a partial.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while sink.requests.load(Ordering::SeqCst) < 1 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            sink.requests.load(Ordering::SeqCst) >= 1,
+            "no lost-reply attempt"
+        );
+        *sink.mode.lock().await = SinkMode::Partial(1);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let batches = app.logs().read(0, usize::MAX).unwrap();
+            if batches.len() == 1 && batches[0].outcome == Some(Outcome::Partial) {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "partial not settled");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let _ = tx.send(true);
+        let stats = handle.await.unwrap();
+
+        assert_eq!(
+            sink.requests.load(Ordering::SeqCst),
+            2,
+            "lost reply + partial, never retried again"
+        );
+        assert_eq!(stats.ambiguous, 1);
+        assert_eq!(stats.partial, 1);
+        assert!(stats.settle_retries >= 2);
+        let batches = app.logs().read(0, usize::MAX).unwrap();
+        assert_eq!(batches[0].outcome, Some(Outcome::Partial));
+        assert_eq!(batches[0].rejected_count, Some(1));
+        // F2: the ambiguity flags survived the settle refusals.
+        assert_ne!(batches[0].flags & FLAG_AMBIGUOUS_ATTEMPT, 0);
+        assert_ne!(batches[0].flags & FLAG_POSSIBLY_IN_SINK, 0);
     }
 
     /// A corrupt batch is never dispatched (zero sends), settles with N
