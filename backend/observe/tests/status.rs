@@ -7,7 +7,9 @@
 mod common;
 
 use common::*;
-use observer_ingest_log::{IngestLog, Settlement};
+use observer_ingest_log::{
+    AttemptId, AttemptIntent, AttemptMode, IngestLog, Settlement, SqliteLog, TenantId,
+};
 use observer_observe::{
     authority::{Action, Capture, CredentialConfig, Key, TenantConfig},
     Config, VisibilityContract,
@@ -330,4 +332,240 @@ async fn status_bound_enforced_and_recovers() {
     // Release: the bound recovers and the request succeeds.
     drop(permit);
     assert_eq!(get_status(port, &p.token).status, 200, "bound recovers");
+}
+
+// ---------------------------------------------------------------------------
+// S6d: attempt evidence and outstanding attempts (H1-H5).
+// ---------------------------------------------------------------------------
+
+/// Epoch of the seeded intents: distinctive, so a leak is recognisable.
+const SEED_EPOCH: u64 = 0x5eed_0000_0000_0001;
+
+/// Provision a second tenant; returns `(tenant id, credential id, token)`.
+fn second_tenant(app: &observer_observe::ingest::App, p: &Provisioned) -> (u64, String, String) {
+    let owner = Key::from_token(&p.owner_token).unwrap();
+    app.authority()
+        .create_tenant(
+            &owner,
+            TenantConfig {
+                tenant: "beta".into(),
+                capture: Capture::Full,
+            },
+        )
+        .unwrap();
+    let cred = app
+        .authority()
+        .issue(
+            &owner,
+            "beta",
+            CredentialConfig {
+                service: "svc".into(),
+                permissions: vec![Action::IngestLogs, Action::IngestSpans],
+            },
+        )
+        .unwrap();
+    let (id, _) = app.authority().resolve("beta", &cred.id).unwrap();
+    (id, cred.id, cred.token)
+}
+
+/// Begin an intent on each of `tenant`'s first `n` retained rows.
+fn seed_intents(log: &SqliteLog, tenant: TenantId, n: usize) {
+    let group: Vec<AttemptIntent> = log
+        .read(0, usize::MAX)
+        .unwrap()
+        .iter()
+        .filter(|b| b.tenant == tenant)
+        .take(n)
+        .map(|b| AttemptIntent {
+            attempt: AttemptId {
+                epoch: SEED_EPOCH,
+                counter: b.position as u64,
+            },
+            position: b.position,
+            batch_id: b.batch_id,
+            tenant,
+        })
+        .collect();
+    assert_eq!(group.len(), n);
+    log.begin_attempts(&group, 12).unwrap();
+}
+
+/// H1: with no consumer and no probe history nothing is tracked, so the count
+/// is `null`, not zero, and every earlier field is still present.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attempts_default_is_none_null() {
+    let dir = TempDir::new();
+    let p = provision(&dir.0, Capture::Full);
+    let (port, _app) = spawn(&dir.0, Config::default()).await;
+    ingest_logs(port, &p.token, 1);
+    let v = json_value(&get_status(port, &p.token));
+    for signal in ["logs", "spans"] {
+        assert_eq!(status_attempts(port, &p.token, signal), untracked());
+        let mut keys: Vec<&str> = v["signals"][signal]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "ambiguous_retained",
+                "attempt_evidence",
+                "attempts_outstanding",
+                "backlog_bytes",
+                "committed",
+                "completeness",
+                "faulted",
+                "held",
+                "indexed",
+                "oldest_unindexed_age_s",
+                "quarantined",
+                "queryable",
+                "queryable_basis",
+                "rejected",
+                "upstream_coverage",
+            ],
+            "{signal}"
+        );
+    }
+}
+
+/// H2: counts are per tenant and per signal; a tracked zero is a real zero.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attempts_probe_counts_isolated() {
+    let dir = TempDir::new();
+    let p = provision(&dir.0, Capture::Full);
+    let (port, app) = spawn(&dir.0, Config::default()).await;
+    let (beta_id, _, beta) = second_tenant(&app, &p);
+    let (alpha_id, _) = app
+        .authority()
+        .resolve(&p.tenant, &p.credential_id)
+        .unwrap();
+    ingest_logs(port, &p.token, 3);
+    ingest_logs(port, &beta, 2);
+    let body = traces_request(vec![make_span(1)], vec![]);
+    assert_eq!(post_spans(port, &p.token, body).status, 200);
+
+    app.logs()
+        .set_attempt_mode(Some(AttemptMode::Probe))
+        .unwrap();
+    assert_eq!(status_attempts(port, &p.token, "logs"), probe_count(0));
+    seed_intents(app.logs(), alpha_id, 2);
+    seed_intents(app.logs(), beta_id, 1);
+    assert_eq!(status_attempts(port, &p.token, "logs"), probe_count(2));
+    assert_eq!(status_attempts(port, &beta, "logs"), probe_count(1));
+    for token in [&p.token, &beta] {
+        assert_eq!(status_attempts(port, token, "spans"), untracked());
+    }
+
+    // The spans signal has its own mode and count; logs do not move.
+    app.spans()
+        .set_attempt_mode(Some(AttemptMode::Probe))
+        .unwrap();
+    seed_intents(app.spans(), alpha_id, 1);
+    assert_eq!(status_attempts(port, &p.token, "spans"), probe_count(1));
+    assert_eq!(status_attempts(port, &beta, "spans"), probe_count(0));
+    assert_eq!(status_attempts(port, &p.token, "logs"), probe_count(2));
+    assert_eq!(status_attempts(port, &beta, "logs"), probe_count(1));
+}
+
+/// H3: intents without a probe mode are a known minimum for their own tenant
+/// and never visible, even as a zero, to another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attempts_without_mode_are_a_known_minimum() {
+    let dir = TempDir::new();
+    let p = provision(&dir.0, Capture::Full);
+    let (port, app) = spawn(&dir.0, Config::default()).await;
+    let (_, _, beta) = second_tenant(&app, &p);
+    let (alpha_id, _) = app
+        .authority()
+        .resolve(&p.tenant, &p.credential_id)
+        .unwrap();
+    ingest_logs(port, &p.token, 2);
+    ingest_logs(port, &beta, 1);
+    seed_intents(app.logs(), alpha_id, 2);
+    for mode in [None, Some(AttemptMode::Legacy)] {
+        app.logs().set_attempt_mode(mode).unwrap();
+        assert_eq!(
+            status_attempts(port, &p.token, "logs"),
+            ("none".to_owned(), Some(2)),
+            "{mode:?}"
+        );
+        assert_eq!(
+            status_attempts(port, &beta, "logs"),
+            untracked(),
+            "{mode:?}"
+        );
+    }
+}
+
+/// H4: the response names no attempt, batch, position or registry, and claims
+/// nothing about delivery.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attempts_leak_no_identity() {
+    let dir = TempDir::new();
+    let p = provision(&dir.0, Capture::Full);
+    let (port, app) = spawn(&dir.0, Config::default()).await;
+    let (alpha_id, _) = app
+        .authority()
+        .resolve(&p.tenant, &p.credential_id)
+        .unwrap();
+    ingest_logs(port, &p.token, 1);
+    let registry = [0xabu8; 16];
+    app.logs().bind_attempt_registry(registry).unwrap();
+    app.logs()
+        .set_attempt_mode(Some(AttemptMode::Probe))
+        .unwrap();
+    seed_intents(app.logs(), alpha_id, 1);
+    assert_eq!(status_attempts(port, &p.token, "logs"), probe_count(1));
+
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let batch_id = app.logs().read(0, usize::MAX).unwrap()[0].batch_id;
+    let raw = String::from_utf8(get_status(port, &p.token).body)
+        .unwrap()
+        .to_lowercase();
+    for banned in [
+        "epoch",
+        "counter",
+        "registry",
+        "batch_id",
+        "\"pos\"",
+        "position",
+        "unsent",
+        "delivered",
+        "started",
+        &SEED_EPOCH.to_string(),
+        &format!("{SEED_EPOCH:016x}"),
+        &hex(&registry),
+        &hex(&batch_id),
+    ] {
+        assert!(!raw.contains(banned), "{banned} in {raw}");
+    }
+}
+
+/// H5: an unreadable mode fails an authorized request instead of reporting a
+/// default, and is not observable without an active credential.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attempts_corrupt_mode_is_500_after_auth() {
+    let dir = TempDir::new();
+    let p = provision(&dir.0, Capture::Full);
+    let (port, app) = spawn(&dir.0, Config::default()).await;
+    let (_, beta_cred, beta) = second_tenant(&app, &p);
+    let owner = Key::from_token(&p.owner_token).unwrap();
+    app.authority().revoke(&owner, "beta", &beta_cred).unwrap();
+    let raw = rusqlite::Connection::open(dir.0.join("logs.sqlite")).unwrap();
+    raw.execute(
+        "INSERT INTO meta(key, value) VALUES('attempt_mode', 'bogus')",
+        [],
+    )
+    .unwrap();
+
+    let r = get_status(port, &p.token);
+    assert_eq!(r.status, 500, "authorized");
+    assert!(!String::from_utf8(r.body).unwrap().contains("bogus"));
+    assert_eq!(get_status(port, &beta).status, 401, "revoked");
+    assert_eq!(get_status(port, &"0".repeat(64)).status, 401, "unknown");
+    assert_eq!(get_status(port, "nope").status, 401, "malformed");
 }

@@ -848,6 +848,19 @@ pub struct TenantStatus {
     pub oldest_unindexed_age_s: Option<u64>,
     /// Whether the partition is currently faulted (commit ambiguous).
     pub faulted: bool,
+    /// Durable write-ahead attempt intents of this tenant (S6d), including any
+    /// on a held row. Each one is an attempt that **may** still be running at
+    /// the sink: never a claim that the batch was sent or unsent. This is the
+    /// raw count: it is never clamped to the configured budget, which prior
+    /// intents can exceed after a restart with lower limits.
+    ///
+    /// It covers every attempt only when `attempt_mode` is
+    /// [`AttemptMode::Probe`]. Otherwise header-less sends are untracked, so a
+    /// zero means "nothing tracked" and a positive value is a known minimum.
+    pub attempts_outstanding: u64,
+    /// The durable attempt-accounting mode of the whole signal, read in the
+    /// same snapshot as the count. `None` means no mode is recorded.
+    pub attempt_mode: Option<AttemptMode>,
 }
 
 /// Deterministic test payload generator, shared by tests and the crash-child

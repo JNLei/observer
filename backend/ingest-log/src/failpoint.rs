@@ -5,12 +5,15 @@
 //! is **off by default**, in release builds and in benchmarks. Without the
 //! feature every [`maybe_trigger`] is a no-op and failpoints cannot fire.
 //!
-//! Two trigger classes:
+//! Three trigger classes:
 //!
 //! * *Pause* failpoints signal a barrier file and then block until the parent
 //!   process SIGKILLs the child (crash/recovery tests).
 //! * *Error* failpoints inject a commit or post-commit sync failure (fault
 //!   tests).
+//! * The *releasable* pause ([`Failpoint::StatusMidSnapshot`]) signals a
+//!   barrier file and resumes once the test creates `<point>.release`; it fails
+//!   the call if that does not happen within [`RELEASE_TIMEOUT`].
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -23,6 +26,10 @@ use crate::Result;
 
 #[cfg(feature = "failpoints")]
 use crate::{Error, ErrorKind};
+
+/// Bound on a releasable pause, so a broken test fails instead of hanging.
+#[cfg(feature = "failpoints")]
+const RELEASE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A named failpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,6 +104,10 @@ pub enum Failpoint {
     /// error, not an empty tenant set: keep scheduler state, count the error
     /// and skip dispatch for the tick.
     OpenTenantsError,
+    /// Pause a `tenant_status` read between its row aggregate and its attempt
+    /// count until the test releases it, so a settle can be committed in the
+    /// middle of one snapshot (S6d). Runs on the reader, never the writer.
+    StatusMidSnapshot,
 }
 
 impl Failpoint {
@@ -123,6 +134,7 @@ impl Failpoint {
             "begin_attempts_after_commit" => Failpoint::BeginAttemptsAfterCommit,
             "end_attempts_after_commit" => Failpoint::EndAttemptsAfterCommit,
             "open_tenants_error" => Failpoint::OpenTenantsError,
+            "status_mid_snapshot" => Failpoint::StatusMidSnapshot,
             _ => return None,
         })
     }
@@ -150,6 +162,7 @@ impl Failpoint {
             Failpoint::BeginAttemptsAfterCommit => "begin_attempts_after_commit",
             Failpoint::EndAttemptsAfterCommit => "end_attempts_after_commit",
             Failpoint::OpenTenantsError => "open_tenants_error",
+            Failpoint::StatusMidSnapshot => "status_mid_snapshot",
         }
     }
 
@@ -219,7 +232,8 @@ impl FailpointConfig {
 
 /// Check whether `point` should fire at this call site. Called by the writer
 /// at each instrumented point. Returns an injected error only for error-class
-/// failpoints; pause failpoints block and never return.
+/// failpoints; pause failpoints block and never return, except the releasable
+/// [`Failpoint::StatusMidSnapshot`].
 pub(crate) fn maybe_trigger(cfg: &Option<FailpointConfig>, point: Failpoint) -> Result<()> {
     let Some(cfg) = cfg else { return Ok(()) };
     if cfg.point != point {
@@ -287,10 +301,33 @@ fn trigger(cfg: &FailpointConfig, point: Failpoint) -> Result<()> {
                     let _ = d.sync_all();
                 }
             }
+            if point == Failpoint::StatusMidSnapshot {
+                return wait_for_release(cfg, point);
+            }
             // Block until the parent SIGKILLs this process.
             loop {
                 std::thread::sleep(Duration::from_secs(3600));
             }
         }
     }
+}
+
+/// Block until `<point>.release` exists in the barrier directory.
+#[cfg(feature = "failpoints")]
+fn wait_for_release(cfg: &FailpointConfig, point: Failpoint) -> Result<()> {
+    let deadline = std::time::Instant::now() + RELEASE_TIMEOUT;
+    let release = cfg
+        .barrier_dir
+        .as_ref()
+        .map(|d| d.join(format!("{}.release", point.name())));
+    while std::time::Instant::now() < deadline {
+        if release.as_ref().is_some_and(|r| r.exists()) {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    Err(Error::new(
+        ErrorKind::Io,
+        "failpoint: paused read was never released",
+    ))
 }

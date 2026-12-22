@@ -23,9 +23,27 @@
 //! * **`completeness`** is a **prefix** property (C15): it is `"complete"` only
 //!   when there is no quarantine, hold or fault at or below `indexed`; rows
 //!   above `indexed` never affect it.
+//! * **`attempt_evidence`** says how the signal's sink attempts are accounted
+//!   for, from the durable mode in the same snapshot. `"probe"`: every attempt
+//!   sent under this mode has a durable intent and earlier header-less work was
+//!   fenced. `"none"`: sends may exist that nothing tracks (the default). It is
+//!   **not a health signal**: it does not say that the probe is reachable, that
+//!   a consumer is running, or that the sink registry still matches. It is
+//!   never derived from the presence of intents, which would reveal another
+//!   tenant's activity.
+//! * **`attempts_outstanding`** counts this tenant's durable intents: attempts
+//!   that **may** still be running, never a claim that a batch was sent,
+//!   delivered or unsent. Under `"probe"` it is exact, including zero. Under
+//!   `"none"` it is `null` when nothing is tracked, and a known minimum when
+//!   intents remain. It is never clamped to the configured budget, and it can
+//!   overlap `held.*`. Each response is its own snapshot, so counts from
+//!   different responses must not be summed while a consumer is running.
+//! * **Mixed versions:** a pre-S6c build running in legacy mode does not clear
+//!   the durable mode, so `"probe"` can be stale after such a rollback (see
+//!   [`AttemptMode`]).
 
 use crate::VisibilityContract;
-use observer_ingest_log::TenantStatus;
+use observer_ingest_log::{AttemptMode, TenantStatus};
 use serde_json::{json, Value};
 
 /// Visibility basis for a **declared** synchronous adapter.
@@ -56,8 +74,19 @@ fn queryable(s: &TenantStatus, visibility: VisibilityContract) -> (Value, &'stat
     }
 }
 
+/// The per-signal `attempt_evidence` / `attempts_outstanding` pair (S6d).
+fn attempts(s: &TenantStatus) -> (&'static str, Value) {
+    match (s.attempt_mode, s.attempts_outstanding) {
+        (Some(AttemptMode::Probe), n) => ("probe", json!(n)),
+        // Untracked sends may exist, so zero intents is not evidence of zero.
+        (Some(AttemptMode::Legacy) | None, 0) => ("none", Value::Null),
+        (Some(AttemptMode::Legacy) | None, n) => ("none", json!(n)),
+    }
+}
+
 pub(crate) fn signal_json(s: &TenantStatus, visibility: VisibilityContract) -> Value {
     let (queryable, basis) = queryable(s, visibility);
+    let (attempt_evidence, attempts_outstanding) = attempts(s);
     json!({
         "committed": s.committed,
         "indexed": s.indexed,
@@ -86,6 +115,8 @@ pub(crate) fn signal_json(s: &TenantStatus, visibility: VisibilityContract) -> V
         "oldest_unindexed_age_s": s.oldest_unindexed_age_s,
         "backlog_bytes": s.backlog_bytes,
         "faulted": s.faulted,
+        "attempt_evidence": attempt_evidence,
+        "attempts_outstanding": attempts_outstanding,
     })
 }
 

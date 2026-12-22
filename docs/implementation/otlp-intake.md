@@ -10,11 +10,22 @@ in `backend/observe`. Reviewed base: `91bd38bf9d909143e8e4a8a3fbc6e971df315d57`.
 capture/redaction, durable commit to per-signal logs, and OTLP
 success/partial/4xx/429/503 replies.
 
-**Explicitly not here (I4):** no positions/watermarks status API, no
-`indexed`/`queryable` positions, no recorded per-record dispositions, no
-orphan budget and no per-tenant fairness scheduling. A `200` means *durably
-committed to the local ingest log*; delivery to a configured sink is the
-asynchronous I3b consumer's job, never the ACK's.
+**Not part of I3a intake (I4):** recorded per-record dispositions, the orphan
+budget and per-tenant fairness scheduling. A `200` means *durably committed to
+the local ingest log*; delivery to a configured sink is the asynchronous I3b
+consumer's job, never the ACK's.
+
+**Positions** are reported separately by `GET /v1/status`, per signal and for
+the authenticated tenant only: `committed`, `indexed` and `queryable`. They have
+limits:
+
+- `indexed` means no open batch remains at or below it. Quarantined and held
+  batches do not stop it, so it is not proof of delivery; read it with
+  `completeness` and the `quarantined` and `held` counts.
+- `queryable` is `null` with basis `"unknown"` unless a configured sink is
+  explicitly declared synchronously visible. The declaration is not verified.
+- `upstream_coverage` is always `"unknown"`: positions say nothing about data
+  that producers never sent.
 
 ## Sink consumer (P1 I3b)
 
@@ -51,6 +62,36 @@ SIGTERM/SIGINT stop accepting at once, then let each consumer finish at most
 one in-flight dispatch (bounded by `request_timeout`); outstanding batches stay
 durably committed in the log. The I2 schema (dispositions, checkpoints,
 per-tenant positions) is left intact for I4.
+
+## Pending sink attempts in `GET /v1/status` (S6d)
+
+Each signal reports two fields for the authenticated tenant only, read from the
+ingest log in the same snapshot as `committed` and `indexed`:
+
+| `attempt_evidence` | `attempts_outstanding` | Meaning |
+| --- | --- | --- |
+| `"probe"` | integer, including `0` | Every attempt sent under this mode has a durable intent; this many may still be running |
+| `"none"` | `null` | Nothing is tracked; untracked sends may exist (the default) |
+| `"none"` | positive integer | Known minimum: intents remain, and untracked sends may also exist |
+
+An outstanding attempt **may** still be running at the sink. It is not a claim
+that the batch was sent, delivered or unsent. The count is never clamped, so
+after a restart with lower limits it can exceed the configured budget.
+
+`"probe"` names the durable accounting mode. It is **not** a health signal: the
+probe may be unreachable, the sink registry may no longer match, or no consumer
+may be running. If the mode or the count cannot be read, the request fails with
+500 rather than reporting a default.
+
+Each response is a separate snapshot. Counts from different responses (other
+tenants, or the same tenant later) must not be added up while a consumer runs.
+
+**Mixed-version limitation.** A build older than S6c running in legacy mode does
+not clear the durable mode. After such a rollback `"probe"` can be stale and the
+count can miss header-less sends.
+
+The service binary has no option that selects probe accounting, so a deployment
+that has never used it reports `"none"` / `null`.
 
 ## Trust boundary
 
@@ -162,9 +203,9 @@ exactly (`application/json`), so `application/json; charset=utf-8` is a 415.
 
 ## Backlog
 
-- I4: async consumer, checkpoint/replay, positions
-  (`committed`/`indexed`/`queryable`), per-record dispositions, orphan budget,
-  fairness.
+- I4: async consumer, checkpoint/replay, per-record dispositions, orphan budget,
+  fairness. `GET /v1/status` already reports positions, but their acceptance
+  validation is still outstanding (see Tests).
 - Detached payloads (large values), per TEST-063, are not implemented.
 
 ## Tests (local-only, synthetic fixtures)
@@ -199,6 +240,10 @@ host fault injection, disk fill, real data or untrusted network exposure.
   overflow.
 - `limits.rs` — TEST-051 gzip bomb / oversized / record limit; tenant quota 429
   vs global pressure 503.
+- `status.rs` — `GET /v1/status` authorization, tenant isolation, response shape
+  and pending-attempt fields. `attempt_probe.rs` and `attempt_restart.rs` check
+  those fields under saturation, restart, probe outage, lowered limits and mode
+  switches.
 - `consumer.rs` — I3b sink consumer: drain/dispatch/retire on success; revoked
   credential held and never dispatched; ambiguous drop-reply not retired;
   partial/permanent rejections preserved and fail closed (never retried);
@@ -209,7 +254,9 @@ host fault injection, disk fill, real data or untrusted network exposure.
 
 **Outstanding (I4):** TEST-058 (store outage/backlog drain), TEST-060/061
 (positions/duplicates), TEST-057 throughput. `TEST-057` must additionally
-account for I2's separate maintenance syncs later.
+account for I2's separate maintenance syncs later. For TEST-060, `consumer.rs`
+samples `GET /v1/status` in-process against a synthetic sink; that is partial
+evidence and does not complete it.
 
 ## No claims
 

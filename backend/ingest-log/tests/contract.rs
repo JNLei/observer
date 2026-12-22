@@ -382,6 +382,8 @@ impl IngestLog for MemLog {
             committed,
             indexed,
             faulted: s.faulted,
+            attempts_outstanding: s.attempts.values().filter(|a| a.tenant == tenant).count() as u64,
+            attempt_mode: s.attempt_mode,
             ..Default::default()
         };
         let mut oldest_held_ns: Option<i64> = None;
