@@ -2757,21 +2757,73 @@ async fn probe_ambiguous_revoke_flags3_beta_progress() {
 // weighted old,old,old,live selection, and re-flooring on outage recovery.
 // ---------------------------------------------------------------------------
 
-/// D1: 1000-row backlog plus fixed-rate live appends. The live lane keeps
-/// delivering while the old lane drains its backlog, so live settle latency is
-/// bounded by the live queue (not the 1000-old backlog) and, during contention,
-/// the old lane takes a ~3/4 share of the dispatch bandwidth. Measured only,
-/// reported against a stated experimental bound — no production claim.
+/// How D1 paces its live appends.
+#[derive(Clone, Copy, Debug)]
+enum D1Load {
+    /// Append as soon as fewer than this many live rows are open in the log.
+    /// The live queue, and so its wait, is then a fixed number of dispatches.
+    Bounded(usize),
+    /// Append and then sleep this long, whatever the consumer has settled. The
+    /// live queue grows with the host's time per row, and so does the p95.
+    OpenLoop(Duration),
+}
+
+const D1_BACKLOG: u64 = 1000;
+const D1_LIVE: u64 = 100;
+/// Failure deadline for the backlog ingest, and again for the measurement.
+const D1_DEADLINE: Duration = Duration::from_secs(60);
+
+/// Await one D1 step, failing once `deadline` passes.
+async fn d1_step<F: std::future::Future>(deadline: Instant, what: &str, step: F) -> F::Output {
+    tokio::time::timeout_at(deadline.into(), step)
+        .await
+        .unwrap_or_else(|_| panic!("D1 deadline passed waiting for {what}"))
+}
+
+/// D1: 1000-row backlog plus 100 live appends. The live lane keeps delivering
+/// while the old lane drains its backlog, so live settle latency is bounded by
+/// the live queue (not the 1000-old backlog) and, during contention, the old
+/// lane takes a ~3/4 share of the dispatch bandwidth. Measured only, checked
+/// against a stated experimental bound — no production claim.
+///
+/// At most 20 live rows are open at once, so the bound tests lane selection
+/// rather than how far a slow host falls behind a fixed append rate.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn d1_lanes_three_quarters_share_and_live_p95() {
+    measure_d1(D1Load::Bounded(20)).await;
+}
+
+/// D1's original fixed-rate workload: the same rows and checks, with a 20 ms
+/// sleep after each live append and no bound on the live queue. Its p95 depends
+/// on host speed, so it is opt-in. A breached bound fails the run, after both
+/// metrics are printed:
+///
+/// ```text
+/// cargo test --locked -p observer-observe --test consumer -- \
+///     --ignored --exact d1_open_loop_measurement --nocapture
+/// ```
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "opt-in measurement: live p95 depends on host speed"]
+async fn d1_open_loop_measurement() {
+    measure_d1(D1Load::OpenLoop(Duration::from_millis(20))).await;
+}
+
+async fn measure_d1(load: D1Load) {
     let dir = TempDir::new();
     let p = provision(&dir.0, Capture::Full);
     let (port, app) = spawn(&dir.0, Config::default()).await;
-    ingest_logs(port, &p.token, 1000); // backlog -> old lane (floor = 1000)
+    // Backlog -> old lane (floor = 1000).
+    let token = p.token.clone();
+    let backlog = tokio::task::spawn_blocking(move || ingest_logs(port, &token, D1_BACKLOG));
+    d1_step(Instant::now() + D1_DEADLINE, "backlog ingest", backlog)
+        .await
+        .unwrap();
 
     let sink = spawn_routing_sink().await;
     let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
     let (tx, rx) = watch::channel(false);
+    let run_start = Instant::now();
+    let deadline = run_start + D1_DEADLINE;
     let handle = tokio::spawn(consumer::run(
         Signal::Logs,
         app.logs().clone(),
@@ -2783,125 +2835,158 @@ async fn d1_lanes_three_quarters_share_and_live_p95() {
 
     // Let the old lane establish a steady drain (and capture the floor) before
     // appending live rows.
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while sink.ok("alpha").await < 20 && std::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    d1_step(deadline, "the old lane to start draining", async {
+        while sink.ok("alpha").await < 20 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
 
-    // Durable-settle poller (N2): record when each live row leaves the open set
-    // — an upper bound on its durable settle time, since a poll sees the row
-    // disappear only after its settle commit. Polls only the live range
-    // (`tenant_seq > 1000`) so the 1000-row old backlog does not hide them.
+    // The open live rows, i.e. those not yet durably settled. Reads only the
+    // live range so the old backlog does not hide them.
     let alpha_id = app
         .authority()
         .resolve(&p.tenant, &p.credential_id)
         .unwrap()
         .0;
-    let settle_times: Arc<Mutex<HashMap<u64, Instant>>> = Arc::new(Mutex::new(HashMap::new()));
-    let (poller_app, settle_times2) = (app.clone(), settle_times.clone());
+    let log = app.logs().clone();
+    let open_live = move || log.read_open(alpha_id, D1_BACKLOG as i64, 200, usize::MAX);
+
+    // Durable-settle poller (N2): a row whose append was acknowledged before a
+    // read, and which that read no longer finds open, has settled. The time
+    // after the read is an upper bound on its durable settle time.
+    let acked = Arc::new(AtomicU64::new(D1_BACKLOG));
+    let (poller_open_live, poller_acked) = (open_live.clone(), acked.clone());
     let poller = tokio::spawn(async move {
-        let deadline = Instant::now() + Duration::from_secs(45);
-        let mut remaining: HashSet<u64> = (1001..=1100).collect();
-        let mut seen: HashSet<u64> = HashSet::new();
-        while !remaining.is_empty() && Instant::now() < deadline {
-            if let Ok(open) = poller_app.logs().read_open(alpha_id, 1000, 200, usize::MAX) {
-                let open_seqs: HashSet<u64> = open.iter().map(|b| b.tenant_seq as u64).collect();
-                // Only a row that was first seen open and then disappears has
-                // settled; rows not yet ingested must not count as settled.
-                for s in remaining.clone() {
-                    if open_seqs.contains(&s) {
-                        seen.insert(s);
-                    } else if seen.contains(&s) {
-                        settle_times2.lock().await.insert(s, Instant::now());
-                        remaining.remove(&s);
-                    }
+        let mut settled: HashMap<u64, Instant> = HashMap::new();
+        let mut peak_open = 0usize;
+        while settled.len() < D1_LIVE as usize {
+            let acked = poller_acked.load(Ordering::SeqCst);
+            if let Ok(open) = poller_open_live() {
+                let now = Instant::now();
+                peak_open = peak_open.max(open.len());
+                let open: HashSet<u64> = open.iter().map(|b| b.tenant_seq as u64).collect();
+                for seq in (D1_BACKLOG + 1..=acked).filter(|s| !open.contains(s)) {
+                    settled.entry(seq).or_insert(now);
                 }
             }
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
+        (settled, peak_open)
     });
 
-    // Fixed-rate live appends while the old backlog is still draining, so both
-    // lanes stay ready for the whole measurement window. Appending at 50/s
-    // (above the ~25/s live-lane drain) keeps the live lane backlogged, so the
-    // contention share is observable without ballooning the live queue.
+    // Live appends while the old backlog is still draining. Both loads append
+    // faster than the live lane drains, so both lanes stay ready for the whole
+    // window. This is the only appender, so a bound checked here holds.
     let t_start = Instant::now();
-    let mut ingest_times: HashMap<u64, Instant> = HashMap::new();
-    for seq in 1001..=1100u64 {
+    let mut ingest_times: Vec<(u64, Instant)> = Vec::new();
+    let mut append_time = Duration::ZERO;
+    for seq in D1_BACKLOG + 1..=D1_BACKLOG + D1_LIVE {
+        if let D1Load::Bounded(max_open) = load {
+            d1_step(deadline, "room in the live queue", async {
+                while !open_live().is_ok_and(|open| open.len() < max_open) {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            })
+            .await;
+        }
+        let token = p.token.clone();
         let t = Instant::now();
-        ingest_one(port, &p.token, seq);
-        ingest_times.insert(seq, t);
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        let append = tokio::task::spawn_blocking(move || ingest_one(port, &token, seq));
+        d1_step(deadline, "a live append", append).await.unwrap();
+        append_time += t.elapsed();
+        acked.store(seq, Ordering::SeqCst);
+        ingest_times.push((seq, t));
+        if let D1Load::OpenLoop(pace) = load {
+            tokio::time::sleep(pace).await;
+        }
     }
     let t_end = Instant::now();
 
-    // Drain everything, then shut down. Each settle is a synchronous-FULL
-    // commit (~10 ms on this host), so 1200 rows need a generous deadline.
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    while !drained(app.logs().as_ref()) && std::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    let _ = tx.send(true);
-    let _stats = handle.await.unwrap();
-    assert!(drained(app.logs().as_ref()), "all 1200 rows drain");
-    poller.await.unwrap();
-
-    // Durable settle latency (N2): the poller-observed upper bound on when each
-    // live row left the open set, measured from its ingest — p95, measured only.
-    let settle_times = settle_times.lock().await;
-    let mut latencies: Vec<u128> = Vec::new();
-    for seq in 1001..=1100u64 {
-        let ing = ingest_times[&seq];
-        if let Some(settled) = settle_times.get(&seq) {
-            latencies.push(settled.duration_since(ing).as_millis());
+    // Drain everything, then shut down.
+    d1_step(deadline, "every row to drain", async {
+        while !drained(app.logs().as_ref()) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-    }
-    assert_eq!(latencies.len(), 100, "every live row durably settled");
+    })
+    .await;
+    let drain_time = run_start.elapsed();
+    let _ = tx.send(true);
+    let stats = d1_step(deadline, "the consumer to stop", handle)
+        .await
+        .unwrap();
+    assert_eq!(stats.retired, D1_BACKLOG + D1_LIVE, "every row settled");
+    let (settled, peak_open) = d1_step(deadline, "the settle poller", poller)
+        .await
+        .unwrap();
+
+    // Durable settle latency (N2) of every live row, from just before its
+    // ingest to the poller-observed upper bound on its settle.
+    let mut latencies: Vec<u128> = ingest_times
+        .iter()
+        .map(|(seq, t)| settled[seq].duration_since(*t).as_millis())
+        .collect();
     latencies.sort_unstable();
     let p95 = latencies[latencies.len() * 95 / 100];
-    // Stated experimental bound: live durable-settle p95 is bounded by the
-    // live-lane queue (its 1/4 share), not by the 1000-row old backlog. A
-    // strict-FIFO consumer would queue a late live row behind the whole
-    // ~10 s backlog drain; the lanes keep it under 5 s here. Measured only —
-    // no production claim.
-    eprintln!(
-        "D1 live durable settle p95 = {p95} ms (n={})",
-        latencies.len()
-    );
-    assert!(
-        p95 < 5000,
-        "live p95 {p95} ms exceeds the stated experimental bound of 5000 ms"
-    );
 
     // 3/4 share during contention: old-lane rows (seq <= 1000) vs live-lane
     // rows (seq > 1000) delivered within the append window.
     let mut old = 0usize;
     let mut live = 0usize;
-    for seq in 1..=1000u64 {
+    for seq in 1..=D1_BACKLOG + D1_LIVE {
         if sink
             .delivered_time(seq)
             .await
             .is_some_and(|t| t >= t_start && t <= t_end)
         {
-            old += 1;
+            if seq <= D1_BACKLOG {
+                old += 1;
+            } else {
+                live += 1;
+            }
         }
     }
-    for seq in 1001..=1100u64 {
-        if sink
-            .delivered_time(seq)
-            .await
-            .is_some_and(|t| t >= t_start && t <= t_end)
-        {
-            live += 1;
-        }
+    let old_share = old as f64 / (old + live) as f64;
+
+    // Print both metrics before checking either, so one failure cannot hide
+    // the other.
+    eprintln!(
+        "D1 workload: {load:?}, backlog={D1_BACKLOG} live={D1_LIVE}, peak open live rows={peak_open}"
+    );
+    eprintln!(
+        "D1 live durable settle p95 = {p95} ms (n={}, p50={} ms, max={} ms, bound < 5000 ms)",
+        latencies.len(),
+        latencies[latencies.len() / 2],
+        latencies[latencies.len() - 1],
+    );
+    eprintln!("D1 share: old={old} live={live} old_share={old_share:.3} (contention window)");
+    eprintln!(
+        "D1 timing: window={} ms, drain={} ms ({:.1} ms/row), mean append={:.1} ms",
+        t_end.duration_since(t_start).as_millis(),
+        drain_time.as_millis(),
+        drain_time.as_secs_f64() * 1000.0 / stats.retired as f64,
+        append_time.as_secs_f64() * 1000.0 / D1_LIVE as f64,
+    );
+
+    if let D1Load::Bounded(max_open) = load {
+        assert!(
+            peak_open <= max_open,
+            "{peak_open} open live rows exceed the workload's bound of {max_open}"
+        );
     }
-    eprintln!("D1 share: old={old} live={live} (contention window)");
+    // Stated experimental bound: live durable-settle p95 is bounded by the
+    // live-lane queue (its 1/4 share), not by the 1000-row old backlog, which a
+    // strict-FIFO consumer would drain first. Measured only — no production
+    // claim.
+    assert!(
+        p95 < 5000,
+        "live p95 {p95} ms exceeds the stated experimental bound of 5000 ms"
+    );
     assert!(old >= 40, "old lane made progress during contention: {old}");
     assert!(
         live >= 12,
         "live lane got a share during contention: {live}"
     );
-    let old_share = old as f64 / (old + live) as f64;
     assert!(
         (0.70..=0.80).contains(&old_share),
         "old lane ~3/4 share during contention, got {old_share:.3} (old={old} live={live})"
