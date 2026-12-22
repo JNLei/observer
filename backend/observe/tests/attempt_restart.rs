@@ -137,6 +137,38 @@ fn spawn_consumer(
     (tx, handle)
 }
 
+/// Phase 1 for a committed-with-dropped-reply prior intent, synchronised on
+/// durable state rather than timing: pass the legacy fence for real (the mode
+/// becomes Probe with no row yet), take resolve evidence away, then ingest the
+/// row so its commit-drop attempt can never be settled before the graceful
+/// stop. Evidence is restored on return.
+async fn committed_unsettled_prior(
+    app: &Arc<App>,
+    port: u16,
+    token: &str,
+    sink: &AttemptSink,
+    url: &str,
+    probe_addr: SocketAddr,
+    seq: &mut u64,
+) {
+    let (tx, handle) = spawn_consumer(app, url.to_string(), probe_cfg(probe_addr));
+    wait_for(
+        || async { app.logs().attempt_mode().unwrap() == Some(AttemptMode::Probe) },
+        Duration::from_secs(5),
+    )
+    .await;
+    sink.set_resolve_down(true).await;
+    ingest_n(port, token, 1, seq);
+    wait_for(
+        || async { sink.deliveries_for("alpha").await == 1 },
+        Duration::from_secs(5),
+    )
+    .await;
+    let _ = tx.send(true);
+    let _ = handle.await.unwrap();
+    sink.set_resolve_down(false).await;
+}
+
 // ---------------------------------------------------------------------------
 // Cold probe-down restart: a committed prior intent is loaded and charged in
 // memory only (no writes, no sends), and three restarts leave the intent set
@@ -152,23 +184,12 @@ async fn cold_probe_down_restarts_are_write_free() {
     sink.set_mode("alpha", SinkMode::CommitThenDropReply).await;
 
     let mut seq = 0u64;
-    ingest_n(port, &p.token, 1, &mut seq);
-
     let probe_addr: SocketAddr = format!("127.0.0.1:{}", sink.probe_port()).parse().unwrap();
     let url = format!("http://127.0.0.1:{}/v1/logs", sink.http_port());
 
     // Phase 1: commit with a dropped reply; stop before the consumer resolves
     // it, leaving a durable committed intent.
-    {
-        let (tx, handle) = spawn_consumer(&app, url.clone(), probe_cfg(probe_addr));
-        wait_for(
-            || async { sink.deliveries_for("alpha").await == 1 },
-            Duration::from_secs(5),
-        )
-        .await;
-        let _ = tx.send(true);
-        let _ = handle.await.unwrap();
-    }
+    committed_unsettled_prior(&app, port, &p.token, &sink, &url, probe_addr, &mut seq).await;
     let prior = app.logs().attempts().unwrap();
     assert_eq!(prior.len(), 1, "one durable committed intent expected");
 
@@ -204,22 +225,11 @@ async fn prior_committed_settles_zero_sends() {
     sink.set_mode("alpha", SinkMode::CommitThenDropReply).await;
 
     let mut seq = 0u64;
-    ingest_n(port, &p.token, 1, &mut seq);
-
     let probe_addr: SocketAddr = format!("127.0.0.1:{}", sink.probe_port()).parse().unwrap();
     let url = format!("http://127.0.0.1:{}/v1/logs", sink.http_port());
 
     // Phase 1: commit, stop before the settle (durable committed intent).
-    {
-        let (tx, handle) = spawn_consumer(&app, url.clone(), probe_cfg(probe_addr));
-        wait_for(
-            || async { sink.deliveries_for("alpha").await == 1 },
-            Duration::from_secs(5),
-        )
-        .await;
-        let _ = tx.send(true);
-        let _ = handle.await.unwrap();
-    }
+    committed_unsettled_prior(&app, port, &p.token, &sink, &url, probe_addr, &mut seq).await;
     assert_eq!(app.logs().attempts().unwrap().len(), 1);
 
     // Phase 2: the probe resolves `committed` → settle accepted, zero sends.
@@ -324,21 +334,10 @@ async fn registry_wipe_restart_fail_closed() {
     sink.set_mode("alpha", SinkMode::CommitThenDropReply).await;
 
     let mut seq = 0u64;
-    ingest_n(port, &p.token, 1, &mut seq);
-
     let probe_addr: SocketAddr = format!("127.0.0.1:{}", sink.probe_port()).parse().unwrap();
     let url = format!("http://127.0.0.1:{}/v1/logs", sink.http_port());
 
-    {
-        let (tx, handle) = spawn_consumer(&app, url.clone(), probe_cfg(probe_addr));
-        wait_for(
-            || async { sink.deliveries_for("alpha").await == 1 },
-            Duration::from_secs(5),
-        )
-        .await;
-        let _ = tx.send(true);
-        let _ = handle.await.unwrap();
-    }
+    committed_unsettled_prior(&app, port, &p.token, &sink, &url, probe_addr, &mut seq).await;
     let prior = app.logs().attempts().unwrap();
     assert_eq!(prior.len(), 1);
 
@@ -480,21 +479,10 @@ async fn held_prior_intent_committed_flags() {
     sink.set_mode("alpha", SinkMode::CommitThenDropReply).await;
 
     let mut seq = 0u64;
-    ingest_n(port, &p.token, 1, &mut seq);
-
     let probe_addr: SocketAddr = format!("127.0.0.1:{}", sink.probe_port()).parse().unwrap();
     let url = format!("http://127.0.0.1:{}/v1/logs", sink.http_port());
 
-    {
-        let (tx, handle) = spawn_consumer(&app, url.clone(), probe_cfg(probe_addr));
-        wait_for(
-            || async { sink.deliveries_for("alpha").await == 1 },
-            Duration::from_secs(5),
-        )
-        .await;
-        let _ = tx.send(true);
-        let _ = handle.await.unwrap();
-    }
+    committed_unsettled_prior(&app, port, &p.token, &sink, &url, probe_addr, &mut seq).await;
     assert_eq!(app.logs().attempts().unwrap().len(), 1);
 
     // Offline revoke: hold the still-unsettled row; the intent stays.
@@ -561,7 +549,11 @@ async fn warm_probe_down_prior_kept_unrelated_deliver() {
         let (tx, handle) = spawn_consumer(&app, url.clone(), probe_cfg(probe_addr));
         wait_for(
             || async {
-                sink.attempts_for("alpha").await == 1 && sink.deliveries_for("beta").await == 1
+                sink.attempts_for("alpha").await == 1
+                    && sink.deliveries_for("beta").await == 1
+                    // beta's settle is durable (its 200 was processed), so
+                    // only alpha's open intent remains at the graceful stop.
+                    && app.logs().attempts().unwrap().len() == 1
             },
             Duration::from_secs(5),
         )
@@ -816,8 +808,16 @@ fn spawn_release_sampler(
 ) {
     let log = app.logs().clone();
     let (tx, mut rx) = watch::channel(false);
+    // Seed synchronously, before the caller starts the consumer, so an intent
+    // released before the task's first sample is still observed leaving.
+    let initial: Vec<AttemptId> = log
+        .attempts()
+        .unwrap()
+        .into_iter()
+        .map(|a| a.attempt)
+        .collect();
     let handle = tokio::spawn(async move {
-        let mut seen: std::collections::HashSet<AttemptId> = Default::default();
+        let mut seen: std::collections::HashSet<AttemptId> = initial.into_iter().collect();
         let mut left: HashMap<AttemptId, Instant> = HashMap::new();
         loop {
             if let Ok(cur) = log.attempts() {
@@ -928,27 +928,20 @@ async fn run_control(mutant: Option<Mutant>, fixture: Fixture) -> HashSet<Violat
     sink.set_mode("alpha", mode).await;
 
     let mut seq = 0u64;
-    ingest_n(port, &p.token, 1, &mut seq);
-
     let probe_addr: SocketAddr = format!("127.0.0.1:{}", sink.probe_port()).parse().unwrap();
     let url = format!("http://127.0.0.1:{}/v1/logs", sink.http_port());
 
     // Phase 1: reach the prior-attempt state, then stop gracefully.
-    {
+    if fixture == Fixture::Committed {
+        committed_unsettled_prior(&app, port, &p.token, &sink, &url, probe_addr, &mut seq).await;
+    } else {
+        ingest_n(port, &p.token, 1, &mut seq);
         let (tx, handle) = spawn_consumer(&app, url.clone(), probe_cfg(probe_addr));
-        if fixture == Fixture::Committed {
-            wait_for(
-                || async { sink.deliveries_for("alpha").await == 1 },
-                Duration::from_secs(5),
-            )
-            .await;
-        } else {
-            wait_for(
-                || async { sink.attempts_for("alpha").await == 1 },
-                Duration::from_secs(5),
-            )
-            .await;
-        }
+        wait_for(
+            || async { sink.attempts_for("alpha").await == 1 },
+            Duration::from_secs(5),
+        )
+        .await;
         let _ = tx.send(true);
         let _ = handle.await.unwrap();
     }
@@ -1185,6 +1178,11 @@ async fn legacy_fence_gates_on_missing_mode() {
 // is paired with a disposable mutant check of the guard it covers.
 // ---------------------------------------------------------------------------
 
+/// Durable drain: no intent and no unsettled row in the logs signal.
+fn drained(app: &Arc<App>) -> bool {
+    app.logs().attempts().unwrap().is_empty() && rows(app).iter().all(|b| b.outcome.is_some())
+}
+
 /// Every retained row of the logs signal, ascending by position.
 fn rows(app: &Arc<App>) -> Vec<StoredBatch> {
     app.logs().read(0, usize::MAX).unwrap()
@@ -1358,6 +1356,7 @@ async fn legacy_start_clears_probe_mode_then_probe_refences() {
         assert!(Instant::now() < deadline, "no legacy delivery");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    wait_for(|| async { drained(&app) }, Duration::from_secs(5)).await;
     let stats = stop(tx, handle).await;
     assert_eq!(stats.faulted, 0);
     assert_eq!(app.logs().attempt_mode().unwrap(), None);
@@ -1402,10 +1401,11 @@ async fn legacy_after_probe_on_fenced_sink_stalls_without_quarantine() {
     let probe_addr: SocketAddr = format!("127.0.0.1:{}", sink.probe_port()).parse().unwrap();
     let url = format!("http://127.0.0.1:{}/v1/logs", sink.http_port());
 
-    // Probe run: fences the sink and delivers row 1.
+    // Probe run: fences the sink and delivers row 1 (settle durable before the
+    // stop, so the legacy start below has no intent to park on).
     let (tx, handle) = spawn_consumer(&app, url.clone(), probe_cfg(probe_addr));
     wait_for(
-        || async { sink.deliveries_for("alpha").await == 1 },
+        || async { sink.deliveries_for("alpha").await == 1 && drained(&app) },
         Duration::from_secs(5),
     )
     .await;
@@ -1423,8 +1423,15 @@ async fn legacy_after_probe_on_fenced_sink_stalls_without_quarantine() {
     )
     .await;
     let stats = stop(tx, handle).await;
+    // After the stop the sink's count is final; a single tenant has at most
+    // one request in flight, so at most one refusal went unprocessed.
+    let refused = sink.legacy_refused().await as u64;
     assert_eq!(stats.permanent, 0, "fenced refusal must not quarantine");
-    assert!(stats.retryable >= 3, "retryable {}", stats.retryable);
+    assert!(
+        stats.retryable + 1 >= refused && stats.retryable >= 2,
+        "retryable {} of {refused} refusals",
+        stats.retryable
+    );
     let open: Vec<_> = rows(&app)
         .into_iter()
         .filter(|b| b.outcome.is_none())
@@ -1888,29 +1895,14 @@ async fn wait_marker(path: &std::path::Path) {
 
 /// Phase 1 (in-process, graceful): one committed-with-dropped-reply intent
 /// with the mode durably Probe; evidence is unavailable (`resolve` down), so
-/// the intent cannot settle before the stop. Returns the closed log's intents.
+/// the intent cannot settle before the stop; the log is closed on return.
 #[cfg(feature = "failpoints")]
 async fn committed_prior_graceful(dir: &std::path::Path, p: &Provisioned, sink: &AttemptSink) {
     let (port, app, server) = open_served(dir).await;
     sink.set_mode("alpha", SinkMode::CommitThenDropReply).await;
     let probe_addr: SocketAddr = format!("127.0.0.1:{}", sink.probe_port()).parse().unwrap();
     let url = format!("http://127.0.0.1:{}/v1/logs", sink.http_port());
-    let (tx, handle) = spawn_consumer(&app, url, probe_cfg(probe_addr));
-    // Pass the legacy fence for real (empty log), then take evidence away
-    // before the row exists.
-    wait_for(
-        || async { app.logs().attempt_mode().unwrap() == Some(AttemptMode::Probe) },
-        Duration::from_secs(5),
-    )
-    .await;
-    sink.set_resolve_down(true).await;
-    ingest_n(port, &p.token, 1, &mut 0u64);
-    wait_for(
-        || async { sink.deliveries_for("alpha").await == 1 },
-        Duration::from_secs(5),
-    )
-    .await;
-    let _ = stop(tx, handle).await;
+    committed_unsettled_prior(&app, port, &p.token, sink, &url, probe_addr, &mut 0u64).await;
     assert_eq!(app.logs().attempts().unwrap().len(), 1);
     close_served(app, server).await;
 }
