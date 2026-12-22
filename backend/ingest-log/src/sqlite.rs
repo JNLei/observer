@@ -21,12 +21,17 @@ use sha2::{Digest, Sha256};
 
 use crate::failpoint::{self, Failpoint, FailpointConfig};
 use crate::{
-    Appended, AttemptId, AttemptIntent, Batch, BatchState, CommitGuard, CredentialId,
+    Appended, AttemptId, AttemptIntent, AttemptMode, Batch, BatchState, CommitGuard, CredentialId,
     DurabilityClass, Error, ErrorKind, IngestLog, LegacyClass, LegacyHoldClass, Outcome, Position,
     RegistryBinding, Result, Settled, Settlement, Stats, StoredAttempt, StoredBatch, TenantId,
     TenantSeq, TenantStats, TenantStatus, FLAG_INVALID_PARTIAL, FLAG_POSSIBLY_IN_SINK,
     FLAG_REVOKED_AFTER_DISPATCH,
 };
+
+/// Meta value for [`AttemptMode::Probe`] (S6c).
+const MODE_PROBE: &str = "probe";
+/// Meta value for [`AttemptMode::Legacy`] (S6c).
+const MODE_LEGACY: &str = "legacy";
 
 /// Minimum linked SQLite version (WAL-reset fix and the WAL contract used here).
 const MIN_SUPPORTED_SQLITE: &str = "3.51.3";
@@ -322,6 +327,10 @@ enum Command {
         id: [u8; 16],
         reply: mpsc::Sender<Result<RegistryBinding>>,
     },
+    SetAttemptMode {
+        mode: Option<AttemptMode>,
+        reply: mpsc::Sender<Result<()>>,
+    },
 }
 
 struct AppendRequest {
@@ -350,6 +359,7 @@ enum Prep {
     OkBeginAttempts,
     OkEndAttempts(u64),
     OkBindRegistry(RegistryBinding),
+    OkSetAttemptMode,
 }
 
 /// Shared state between the [`SqliteLog`] handle and the writer thread.
@@ -901,6 +911,58 @@ impl SqliteLog {
             .map_err(|_| Error::new(ErrorKind::Closed, "writer closed"))?
     }
 
+    /// Read the durable attempt-accounting mode (S6c). See
+    /// [`IngestLog::attempt_mode`].
+    pub fn attempt_mode(&self) -> Result<Option<AttemptMode>> {
+        let conn = self.read_connection()?;
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'attempt_mode'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(Error::from_sqlite)?;
+        match existing.as_deref() {
+            None => Ok(None),
+            Some(MODE_PROBE) => Ok(Some(AttemptMode::Probe)),
+            Some(MODE_LEGACY) => Ok(Some(AttemptMode::Legacy)),
+            Some(other) => Err(Error::new(
+                ErrorKind::Corrupt,
+                format!("unknown attempt_mode value {other:?}"),
+            )),
+        }
+    }
+
+    /// Durably record (or clear) the attempt-accounting mode (S6c). See
+    /// [`IngestLog::set_attempt_mode`].
+    pub fn set_attempt_mode(&self, mode: Option<AttemptMode>) -> Result<()> {
+        let (reply, rx) = mpsc::channel();
+        self.send(Command::SetAttemptMode { mode, reply })?;
+        rx.recv()
+            .map_err(|_| Error::new(ErrorKind::Closed, "writer closed"))?
+    }
+
+    /// Read the bound sink registry ID, if any (S6c). See
+    /// [`IngestLog::attempt_registry`].
+    pub fn attempt_registry(&self) -> Result<Option<[u8; 16]>> {
+        let conn = self.read_connection()?;
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'registry_id'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(Error::from_sqlite)?;
+        match existing {
+            None => Ok(None),
+            Some(hex) => hex_decode(&hex)
+                .map(Some)
+                .ok_or_else(|| Error::new(ErrorKind::Corrupt, "corrupt registry_id meta value")),
+        }
+    }
+
     /// Open a fresh read-only WAL read connection (long-reader tests,
     /// low-level reads). Opened with `SQLITE_OPEN_READ_ONLY` and `query_only`
     /// so a read path can never write.
@@ -1056,6 +1118,18 @@ impl IngestLog for SqliteLog {
 
     fn bind_attempt_registry(&self, id: [u8; 16]) -> Result<RegistryBinding> {
         self.bind_attempt_registry(id)
+    }
+
+    fn attempt_mode(&self) -> Result<Option<AttemptMode>> {
+        self.attempt_mode()
+    }
+
+    fn set_attempt_mode(&self, mode: Option<AttemptMode>) -> Result<()> {
+        self.set_attempt_mode(mode)
+    }
+
+    fn attempt_registry(&self) -> Result<Option<[u8; 16]>> {
+        self.attempt_registry()
     }
 
     fn read_open(
@@ -1990,6 +2064,9 @@ fn commit_progress(conn: &mut Connection, group: Vec<Command>, inner: &Arc<Inner
             Command::BindRegistry { id, .. } => {
                 bind_registry_tx(&tx, *id).map(Prep::OkBindRegistry)
             }
+            Command::SetAttemptMode { mode, .. } => {
+                set_attempt_mode_tx(&tx, *mode).map(|_| Prep::OkSetAttemptMode)
+            }
             Command::Append(_) => unreachable!("progress phase has no appends"),
         };
         match step {
@@ -2016,6 +2093,22 @@ fn commit_progress(conn: &mut Connection, group: Vec<Command>, inner: &Arc<Inner
                             let _ = failpoint::maybe_trigger(
                                 &inner.failpoint,
                                 Failpoint::MarkAfterCommit,
+                            );
+                        }
+                        // S6c crash windows: pause after a begin-attempts (the
+                        // intents are durable, the send never happened) and
+                        // after an end-attempts (the release is durable, the
+                        // reply never arrived) — before the reply.
+                        if matches!(cmd, Command::BeginAttempts { .. }) {
+                            let _ = failpoint::maybe_trigger(
+                                &inner.failpoint,
+                                Failpoint::BeginAttemptsAfterCommit,
+                            );
+                        }
+                        if matches!(cmd, Command::EndAttempts { .. }) {
+                            let _ = failpoint::maybe_trigger(
+                                &inner.failpoint,
+                                Failpoint::EndAttemptsAfterCommit,
                             );
                         }
                         preps.push(prep);
@@ -2523,6 +2616,47 @@ fn hex_encode(bytes: &[u8; 16]) -> String {
     s
 }
 
+/// 32 lowercase hex characters → 16 bytes (`None` on a non-hex/odd-length
+/// string). Inverse of [`hex_encode`].
+fn hex_decode(s: &str) -> Option<[u8; 16]> {
+    if s.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+/// Durably record (or clear) the attempt-accounting mode (S6c). Runs inside the
+/// caller's IMMEDIATE transaction; `None` deletes the meta row.
+fn set_attempt_mode_tx(tx: &Transaction<'_>, mode: Option<AttemptMode>) -> Result<()> {
+    match mode {
+        None => {
+            tx.execute("DELETE FROM meta WHERE key = 'attempt_mode'", [])
+                .map_err(Error::from_sqlite)?;
+        }
+        Some(AttemptMode::Probe) => {
+            tx.execute(
+                "INSERT INTO meta(key, value) VALUES('attempt_mode', ?1) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![MODE_PROBE],
+            )
+            .map_err(Error::from_sqlite)?;
+        }
+        Some(AttemptMode::Legacy) => {
+            tx.execute(
+                "INSERT INTO meta(key, value) VALUES('attempt_mode', ?1) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![MODE_LEGACY],
+            )
+            .map_err(Error::from_sqlite)?;
+        }
+    }
+    Ok(())
+}
+
 /// Per-request admission checks (guard, tenant quota, global quota). Errors are
 /// per-request refusals, never a group or partition refusal.
 fn quota_check(tx: &Transaction<'_>, batch: &Batch, inner: &Inner) -> Result<()> {
@@ -2694,6 +2828,12 @@ fn reply_success(group: Vec<Command>, preps: Vec<Prep>) {
             (Command::BindRegistry { reply, .. }, Prep::Reject(e)) => {
                 let _ = reply.send(Err(e));
             }
+            (Command::SetAttemptMode { reply, .. }, Prep::OkSetAttemptMode) => {
+                let _ = reply.send(Ok(()));
+            }
+            (Command::SetAttemptMode { reply, .. }, Prep::Reject(e)) => {
+                let _ = reply.send(Err(e));
+            }
             _ => {
                 // Mismatch: writer invariant broken; drop the reply so the
                 // waiter gets a channel error rather than a false success.
@@ -2733,6 +2873,9 @@ fn reply_all_err(group: Vec<Command>, e: Error) {
                 let _ = reply.send(Err(e.clone()));
             }
             Command::BindRegistry { reply, .. } => {
+                let _ = reply.send(Err(e.clone()));
+            }
+            Command::SetAttemptMode { reply, .. } => {
                 let _ = reply.send(Err(e.clone()));
             }
         }

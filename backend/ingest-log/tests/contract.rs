@@ -14,10 +14,10 @@ use std::sync::Mutex;
 use sha2::{Digest, Sha256};
 
 use observer_ingest_log::{
-    test_payload, Appended, AttemptId, AttemptIntent, Batch, BatchState, DurabilityClass, Error,
-    ErrorKind, IngestLog, Outcome, Position, RegistryBinding, Result, Settled, Settlement, Stats,
-    StoredAttempt, StoredBatch, TenantId, TenantSeq, TenantStats, TenantStatus,
-    FLAG_AMBIGUOUS_ATTEMPT, FLAG_INVALID_PARTIAL, FLAG_POSSIBLY_IN_SINK,
+    test_payload, Appended, AttemptId, AttemptIntent, AttemptMode, Batch, BatchState,
+    DurabilityClass, Error, ErrorKind, IngestLog, Outcome, Position, RegistryBinding, Result,
+    Settled, Settlement, Stats, StoredAttempt, StoredBatch, TenantId, TenantSeq, TenantStats,
+    TenantStatus, FLAG_AMBIGUOUS_ATTEMPT, FLAG_INVALID_PARTIAL, FLAG_POSSIBLY_IN_SINK,
 };
 
 // ---------------------------------------------------------------------------
@@ -32,6 +32,7 @@ struct MemState {
     tenant_bytes: HashMap<TenantId, u64>,
     attempts: HashMap<Position, AttemptIntent>,
     registry: Option<[u8; 16]>,
+    attempt_mode: Option<AttemptMode>,
     syncs: u64,
     faulted: bool,
 }
@@ -50,6 +51,7 @@ impl Default for MemState {
             tenant_bytes: HashMap::new(),
             attempts: HashMap::new(),
             registry: None,
+            attempt_mode: None,
             syncs: 0,
             faulted: false,
         }
@@ -282,6 +284,19 @@ impl IngestLog for MemLog {
             Some(existing) if existing == id => Ok(RegistryBinding::Matches),
             Some(_) => Ok(RegistryBinding::Mismatch),
         }
+    }
+
+    fn attempt_mode(&self) -> Result<Option<AttemptMode>> {
+        Ok(self.inner.lock().unwrap().attempt_mode)
+    }
+
+    fn set_attempt_mode(&self, mode: Option<AttemptMode>) -> Result<()> {
+        self.inner.lock().unwrap().attempt_mode = mode;
+        Ok(())
+    }
+
+    fn attempt_registry(&self) -> Result<Option<[u8; 16]>> {
+        Ok(self.inner.lock().unwrap().registry)
     }
 
     fn read_open(

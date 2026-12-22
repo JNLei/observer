@@ -39,6 +39,9 @@ pub enum SinkMode {
     Hang,
     /// Register open, refuse immediately (terminal without commit), reply 503.
     Serve503,
+    /// Register open, hold with no max-handle abort until the test releases it
+    /// (deterministic overlap for the C-open control), then commit + 200.
+    HoldOpen,
 }
 
 /// Terminal state of one attempt at the sink.
@@ -104,6 +107,15 @@ struct State {
     /// Attempts that committed with the reply dropped
     /// (`CommitThenDropReply` mode): the committed lost-reply shape.
     committed_lost: usize,
+    /// Number of header-less (legacy) handlers currently open (S6c fence).
+    legacy_open: usize,
+    /// Set by `resolve legacy`: any later header-less arrival is refused (S6c).
+    legacy_fenced: bool,
+    /// Sink generation: incremented by `restart`, so a handler registered
+    /// before the restart can never commit after it (S6c).
+    generation: u64,
+    /// When true the probe (control) socket accepts and closes immediately.
+    probe_down: bool,
 }
 
 pub struct AttemptSink {
@@ -112,6 +124,7 @@ pub struct AttemptSink {
     state: Arc<Mutex<State>>,
     release: Arc<Notify>,
     held: Arc<Notify>,
+    hold_release: Arc<Notify>,
 }
 
 fn hex16(bytes: &[u8; 16]) -> String {
@@ -226,6 +239,7 @@ impl AttemptSink {
         }));
         let release = Arc::new(Notify::new());
         let held = Arc::new(Notify::new());
+        let hold_release = Arc::new(Notify::new());
 
         let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let http_port = http_listener.local_addr().unwrap().port();
@@ -237,6 +251,7 @@ impl AttemptSink {
             let state = state.clone();
             let release = release.clone();
             let held = held.clone();
+            let hold_release = hold_release.clone();
             tokio::spawn(async move {
                 loop {
                     let Ok((mut stream, _)) = http_listener.accept().await else {
@@ -245,6 +260,7 @@ impl AttemptSink {
                     let state = state.clone();
                     let release = release.clone();
                     let held = held.clone();
+                    let hold_release = hold_release.clone();
                     tokio::spawn(async move {
                         let Some((headers, body)) = read_request(&mut stream).await else {
                             return;
@@ -265,6 +281,62 @@ impl AttemptSink {
                             .copied()
                             .unwrap_or(SinkMode::Ok);
 
+                        // Header-less (legacy) work: tracked for the S6c fence.
+                        // A fenced sink refuses any later header-less arrival
+                        // without a commit and without a 200.
+                        if id.is_none() {
+                            let fenced = {
+                                let mut st = state.lock().await;
+                                if st.legacy_fenced {
+                                    true
+                                } else {
+                                    st.legacy_open += 1;
+                                    false
+                                }
+                            };
+                            if fenced {
+                                let _ = write_response(&mut stream, 409, &[]).await;
+                                return;
+                            }
+                            match mode {
+                                SinkMode::HoldOpen => {
+                                    hold_release.notified().await;
+                                }
+                                SinkMode::Hang => {
+                                    let ms = state.lock().await.max_handle_ms;
+                                    tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                                }
+                                _ => {}
+                            }
+                            let committed = matches!(
+                                mode,
+                                SinkMode::Ok | SinkMode::CommitThenDropReply | SinkMode::HoldOpen
+                            );
+                            if committed {
+                                if let Some(rid) = &record_id {
+                                    let mut st = state.lock().await;
+                                    st.delivered
+                                        .entry(rid.clone())
+                                        .or_default()
+                                        .push(Instant::now());
+                                }
+                            }
+                            {
+                                let mut st = state.lock().await;
+                                st.legacy_open = st.legacy_open.saturating_sub(1);
+                            }
+                            match mode {
+                                SinkMode::Ok | SinkMode::HoldOpen => {
+                                    let _ = write_response(&mut stream, 200, &[]).await;
+                                }
+                                SinkMode::CommitThenDropReply | SinkMode::Hang => {}
+                                SinkMode::Serve503 => {
+                                    let _ = write_response(&mut stream, 503, &[]).await;
+                                }
+                            }
+                            return;
+                        }
+
                         // Delayed registration (one-shot per tenant).
                         let delayed = {
                             let mut st = state.lock().await;
@@ -282,6 +354,9 @@ impl AttemptSink {
 
                         // Atomic registration + fence check.
                         let started = Instant::now();
+                        // Capture the sink generation so a restart (which
+                        // bumps it) makes this handler unable to commit.
+                        let gen = state.lock().await.generation;
                         let (disposition, _existing) = {
                             let mut st = state.lock().await;
                             let terminal = id
@@ -332,26 +407,37 @@ impl AttemptSink {
                         match mode {
                             SinkMode::Ok => {
                                 let now = Instant::now();
-                                {
+                                let replied = {
                                     let mut st = state.lock().await;
+                                    let stale = st.generation != gen;
                                     let rec = st.attempts.get_mut(&attempt).expect("registered");
-                                    rec.phase = AttemptPhase::Committed { rejected: 0 };
-                                    rec.terminal = Some(now);
-                                    if let Some(rid) = &record_id {
-                                        st.delivered.entry(rid.clone()).or_default().push(now);
-                                        st.per_tenant_deliveries
-                                            .entry(tenant.clone())
-                                            .and_modify(|n| *n += 1)
-                                            .or_insert(1);
+                                    if !stale {
+                                        rec.phase = AttemptPhase::Committed { rejected: 0 };
+                                        rec.terminal = Some(now);
+                                        if let Some(rid) = &record_id {
+                                            st.delivered.entry(rid.clone()).or_default().push(now);
+                                            st.per_tenant_deliveries
+                                                .entry(tenant.clone())
+                                                .and_modify(|n| *n += 1)
+                                                .or_insert(1);
+                                        }
+                                        true
+                                    } else {
+                                        rec.phase = AttemptPhase::Aborted;
+                                        rec.terminal = Some(now);
+                                        false
                                     }
+                                };
+                                if replied {
+                                    let _ = write_response(&mut stream, 200, &[]).await;
                                 }
-                                let _ = write_response(&mut stream, 200, &[]).await;
                             }
                             SinkMode::CommitThenDropReply => {
                                 let now = Instant::now();
-                                {
-                                    let mut st = state.lock().await;
-                                    let rec = st.attempts.get_mut(&attempt).expect("registered");
+                                let mut st = state.lock().await;
+                                let stale = st.generation != gen;
+                                let rec = st.attempts.get_mut(&attempt).expect("registered");
+                                if !stale {
                                     rec.phase = AttemptPhase::Committed { rejected: 0 };
                                     rec.terminal = Some(now);
                                     st.committed_lost += 1;
@@ -362,6 +448,9 @@ impl AttemptSink {
                                             .and_modify(|n| *n += 1)
                                             .or_insert(1);
                                     }
+                                } else {
+                                    rec.phase = AttemptPhase::Aborted;
+                                    rec.terminal = Some(now);
                                 }
                                 // Drop the reply.
                             }
@@ -385,6 +474,34 @@ impl AttemptSink {
                                     rec.terminal = Some(now);
                                 }
                                 let _ = write_response(&mut stream, 503, &[]).await;
+                            }
+                            SinkMode::HoldOpen => {
+                                hold_release.notified().await;
+                                let now = Instant::now();
+                                let replied = {
+                                    let mut st = state.lock().await;
+                                    let stale = st.generation != gen;
+                                    let rec = st.attempts.get_mut(&attempt).expect("registered");
+                                    if !stale {
+                                        rec.phase = AttemptPhase::Committed { rejected: 0 };
+                                        rec.terminal = Some(now);
+                                        if let Some(rid) = &record_id {
+                                            st.delivered.entry(rid.clone()).or_default().push(now);
+                                            st.per_tenant_deliveries
+                                                .entry(tenant.clone())
+                                                .and_modify(|n| *n += 1)
+                                                .or_insert(1);
+                                        }
+                                        true
+                                    } else {
+                                        rec.phase = AttemptPhase::Aborted;
+                                        rec.terminal = Some(now);
+                                        false
+                                    }
+                                };
+                                if replied {
+                                    let _ = write_response(&mut stream, 200, &[]).await;
+                                }
                             }
                         }
                         // Record the attempt interval.
@@ -421,6 +538,13 @@ impl AttemptSink {
                     };
                     let state = state.clone();
                     tokio::spawn(async move {
+                        // `set_probe_down(true)`: accept on the control socket,
+                        // then close immediately (the consumer sees the socket
+                        // reachable-but-closed and treats the call as
+                        // unreachable, exactly the "probe down" shape).
+                        if state.lock().await.probe_down {
+                            return;
+                        }
                         // Serve multiple commands per connection (the consumer
                         // sends `hello` then `resolve <ids>` on one socket — B1).
                         let mut tmp = [0u8; 1024];
@@ -447,13 +571,11 @@ impl AttemptSink {
                                 format!("{{\"registry\":\"{}\"}}", hex16(&rid))
                             } else if let Some(rest) = line.strip_prefix("resolve ") {
                                 if rest == "legacy" {
-                                    let open = state
-                                        .lock()
-                                        .await
-                                        .attempts
-                                        .values()
-                                        .filter(|r| r.phase == AttemptPhase::Open)
-                                        .count();
+                                    // Atomically fence header-less work and
+                                    // report the count still open (S6c §3.2).
+                                    let mut st = state.lock().await;
+                                    st.legacy_fenced = true;
+                                    let open = st.legacy_open;
                                     format!("{{\"open\":{open}}}")
                                 } else {
                                     let mut out = String::from("{");
@@ -513,6 +635,7 @@ impl AttemptSink {
             state,
             release,
             held,
+            hold_release,
         }
     }
 
@@ -557,6 +680,53 @@ impl AttemptSink {
         st.attempts.clear();
         st.delivered.clear();
         st.intervals.clear();
+    }
+
+    /// Simulate a sink restart with the registry kept (S6c): the registry id and
+    /// terminal states are kept, every `Open` becomes `Aborted` with
+    /// `terminal = now`, header-less work is gone, and a generation bump makes
+    /// pre-restart handlers unable to commit.
+    pub async fn restart(&self) {
+        let mut st = self.state.lock().await;
+        let now = Instant::now();
+        for rec in st.attempts.values_mut() {
+            if rec.phase == AttemptPhase::Open {
+                rec.phase = AttemptPhase::Aborted;
+                rec.terminal = Some(now);
+            }
+        }
+        st.legacy_open = 0;
+        st.generation += 1;
+    }
+
+    /// Bring the control socket down (accept then close immediately) or back up.
+    pub async fn set_probe_down(&self, down: bool) {
+        self.state.lock().await.probe_down = down;
+    }
+
+    /// Hold the next (and subsequent) requests for `tenant` open with no
+    /// max-handle abort until [`AttemptSink::release_hold_open`].
+    pub async fn hold_open_until_released(&self, tenant: &str) {
+        self.state
+            .lock()
+            .await
+            .modes
+            .insert(tenant.to_string(), SinkMode::HoldOpen);
+    }
+
+    /// Release every held-open handler.
+    pub fn release_hold_open(&self) {
+        self.hold_release.notify_waiters();
+    }
+
+    /// Number of header-less (legacy) handlers currently open (S6c fence).
+    pub async fn legacy_open(&self) -> usize {
+        self.state.lock().await.legacy_open
+    }
+
+    /// Whether `resolve legacy` has fenced header-less work (S6c).
+    pub async fn legacy_fenced(&self) -> bool {
+        self.state.lock().await.legacy_fenced
     }
 
     pub fn release_registration(&self) {
