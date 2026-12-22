@@ -362,10 +362,62 @@ enum Prep {
     OkSetAttemptMode,
 }
 
+/// The acquired exclusive `flock` on the `.lock` sidecar.
+///
+/// A `flock` belongs to the open file description, so closing this descriptor
+/// does not release it while a duplicate exists. A process being spawned by
+/// another thread holds such a duplicate between fork and exec, which would
+/// make an immediate reopen fail as [`ErrorKind::AlreadyOpen`]. Dropping the
+/// owner therefore unlocks explicitly. An owner that dies without dropping it
+/// (SIGKILL) still releases the lock through the kernel's descriptor cleanup.
+struct LockFile {
+    file: File,
+    /// The acquiring process. An inherited copy dropped in a forked child must
+    /// not unlock the live parent, which shares the open file description.
+    owner_pid: u32,
+}
+
+impl LockFile {
+    /// Acquire the lock for the database at `path` without blocking.
+    fn acquire(path: &Path) -> Result<LockFile> {
+        let lock_path = sidecar_path(path, ".lock");
+        let file = FsOpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .map_err(|e| Error::io(format!("open lock file {}: {e}", lock_path.display())))?;
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(Error::new(
+                ErrorKind::AlreadyOpen,
+                format!("database already open: {err}"),
+            ));
+        }
+        Ok(LockFile {
+            file,
+            owner_pid: std::process::id(),
+        })
+    }
+}
+
+impl Drop for LockFile {
+    fn drop(&mut self) {
+        if std::process::id() == self.owner_pid {
+            // Best effort: on failure the close that follows is the fallback.
+            let _ = unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+        }
+    }
+}
+
 /// Shared state between the [`SqliteLog`] handle and the writer thread.
 struct Inner {
     path: PathBuf,
-    _lock_file: File,
+    /// Released when the last owner drops: [`SqliteLog`] joins the writer
+    /// (which drains and closes its connection) before dropping its reference.
+    _lock_file: LockFile,
     committed: AtomicU64,
     syncs: AtomicU64,
     faulted: AtomicBool,
@@ -437,23 +489,14 @@ impl SqliteLog {
             ));
         }
 
-        let lock_path = sidecar_path(&path, ".lock");
-        let lock_file = FsOpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&lock_path)
-            .map_err(|e| Error::io(format!("open lock file {}: {e}", lock_path.display())))?;
-        let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if rc != 0 {
-            let err = std::io::Error::last_os_error();
-            return Err(Error::new(
-                ErrorKind::AlreadyOpen,
-                format!("database already open: {err}"),
-            ));
-        }
+        let lock_file = LockFile::acquire(&path)?;
+        Self::open_locked(path, options, lock_file)
+    }
 
+    /// Finish opening the already locked database. `lock_file` is a parameter
+    /// so that on an error it is released after every local, including the
+    /// connection, has been dropped.
+    fn open_locked(path: PathBuf, options: &OpenOptions, lock_file: LockFile) -> Result<SqliteLog> {
         // A zero-length file (a kill between file creation and the first
         // SQLite write) is treated as a brand-new database, not refused.
         let existed_nonempty = fs::metadata(&path).map(|m| m.len() > 0).unwrap_or(false);
@@ -3214,3 +3257,6 @@ fn version_less_than(a: &str, b: &str) -> bool {
         _ => true,
     }
 }
+
+#[cfg(test)]
+mod lock_tests;
