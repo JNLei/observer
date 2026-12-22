@@ -819,20 +819,32 @@ fn spawn_release_sampler(
     let handle = tokio::spawn(async move {
         let mut seen: std::collections::HashSet<AttemptId> = initial.into_iter().collect();
         let mut left: HashMap<AttemptId, Instant> = HashMap::new();
-        loop {
+        // One real snapshot of the durable attempt set. Records the first
+        // instant each seen id left it; a read failure records nothing (never
+        // infer a release without evidence).
+        let sample = |seen: &mut std::collections::HashSet<AttemptId>,
+                      left: &mut HashMap<AttemptId, Instant>| {
             if let Ok(cur) = log.attempts() {
                 let now = Instant::now();
                 let cur: std::collections::HashSet<AttemptId> =
                     cur.into_iter().map(|a| a.attempt).collect();
-                for id in &seen {
+                for id in seen.iter() {
                     if !cur.contains(id) {
                         left.entry(*id).or_insert(now);
                     }
                 }
                 seen.extend(cur);
             }
+        };
+        loop {
+            sample(&mut seen, &mut left);
             tokio::select! {
-                _ = rx.changed() => break,
+                _ = rx.changed() => {
+                    // Final snapshot before returning: a settle between the
+                    // last poll and the stop must still be observed.
+                    sample(&mut seen, &mut left);
+                    break;
+                }
                 _ = tokio::time::sleep(Duration::from_millis(2)) => {}
             }
         }
@@ -890,6 +902,42 @@ fn classify(
         }
     }
     v
+}
+
+/// Regression (S6c sampler fix): a settle between the sampler's last poll and
+/// the stop must still be observed. The release and the stop are issued in one
+/// synchronous turn (no await between them), so the regular 2 ms cadence cannot
+/// observe the release; only the final snapshot taken on stop can.
+#[cfg(any(feature = "failpoints", feature = "test-mutants"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn release_sampler_observes_settle_between_poll_and_stop() {
+    let dir = TempDir::new();
+    let p = provision(&dir.0, Capture::Full);
+    let (port, app) = spawn(&dir.0, Config::default()).await;
+    let sink = AttemptSink::spawn().await;
+    let mut seq = 0u64;
+    ingest_n(port, &p.token, 1, &mut seq);
+    let id = prior_id(1);
+    let r = rows(&app);
+    seed_prior(&app, &sink, &[(&r[0], id)]).await;
+    assert_eq!(app.logs().attempts().unwrap().len(), 1);
+
+    let (stop_sampler, sampler) = spawn_release_sampler(&app);
+    // Let the sampler run at least one regular poll so `seen` holds the id.
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    // Release the intent durably, then stop the sampler in the same
+    // synchronous turn: the release is invisible to the regular cadence and
+    // only the final snapshot on stop observes it.
+    let removed = app.logs().end_attempts(&[id]).unwrap();
+    assert_eq!(removed, 1, "intent durably released");
+    let _ = stop_sampler.send(true);
+
+    let left = sampler.await.unwrap();
+    assert!(
+        left.contains_key(&id),
+        "settle between poll and stop not observed"
+    );
 }
 
 // ---------------------------------------------------------------------------
