@@ -93,6 +93,26 @@ count can miss header-less sends.
 The service binary has no option that selects probe accounting, so a deployment
 that has never used it reports `"none"` / `null`.
 
+## Synthetic sink attempt registry (benchmark only, P1 S6e)
+
+`p1-bench sink --attempt-registry --max-handle-ms N` keeps one durable row per
+delivery attempt in the sink's own SQLite file and answers `hello`,
+`resolve <id>...` and `resolve legacy` on its control socket. It is off by
+default, no run script uses it, and it says nothing about a real store.
+
+* An attempt becomes `committed` in the same transaction as its deliveries and
+  rejections. Otherwise it ends as `aborted` (deadline `N`, or a sink restart)
+  or `refused`, and can never commit afterwards.
+* Work continues after a client disconnects and keeps its connection slot until
+  it has stopped. A connection closed without a reply means "ask the registry".
+* One process owns a registry, enforced by a lock file beside the database. A
+  registry database does not start without the flag.
+* `resolve legacy` refuses header-less requests (503) for the life of that
+  database, for both signals. Use a new sink database to go back.
+* After a failed COMMIT the sink gives no evidence until it is restarted.
+* Restoring an older copy of the database keeps its registry ID and cannot be
+  detected. Do not restore one during a trial.
+
 ## Trust boundary
 
 Tenant, credential and capture-policy version come only from the authority,

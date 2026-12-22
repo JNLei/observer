@@ -5,12 +5,15 @@
 mod gen;
 mod reconcile;
 mod record;
+mod registry;
 mod sink;
 mod wire;
 
 use anyhow::{anyhow, bail, Result};
 use std::collections::HashMap;
+use std::num::NonZeroU32;
 use std::path::PathBuf;
+use std::time::Duration;
 
 fn parse_args() -> Result<(String, HashMap<String, Vec<String>>)> {
     let mut it = std::env::args().skip(1);
@@ -56,6 +59,22 @@ fn parse<T: std::str::FromStr>(
     }
 }
 
+/// `--attempt-registry --max-handle-ms N` turns the sink's attempt registry on.
+/// Either flag alone is an error: a silently ignored one would weaken evidence.
+fn attempt_registry(flags: &HashMap<String, Vec<String>>) -> Result<Option<Duration>> {
+    match (flags.get("attempt-registry"), flags.get("max-handle-ms")) {
+        (None, None) => Ok(None),
+        (None, Some(_)) => bail!("--max-handle-ms requires --attempt-registry"),
+        (Some(v), _) if !v.is_empty() => bail!("--attempt-registry takes no value"),
+        (Some(_), _) => {
+            let ms: NonZeroU32 = required(flags, "max-handle-ms")?
+                .parse()
+                .map_err(|_| anyhow!("--max-handle-ms must be a positive integer"))?;
+            Ok(Some(Duration::from_millis(ms.get().into())))
+        }
+    }
+}
+
 fn main() -> Result<()> {
     let (command, flags) = parse_args()?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -89,6 +108,7 @@ fn main() -> Result<()> {
             tenant_b: one(&flags, "tenant-b"),
             reject_modulus: parse(&flags, "reject-modulus", 0u64)?,
             trust_stamps: flags.contains_key("trust-stamps"),
+            attempt_registry: attempt_registry(&flags)?,
         })),
         "reconcile" => {
             let seed: u64 = parse(&flags, "seed", 0)?;

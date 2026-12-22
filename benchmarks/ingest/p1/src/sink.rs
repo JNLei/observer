@@ -8,8 +8,14 @@
 //! `bench.record_id`, rather than trusting the record's own `bench.tenant`
 //! claim. Every arm verifies `bench.run` matches the trial's run ID, so a
 //! leaked Collector from an earlier trial cannot feed a later one.
+//!
+//! With the opt-in attempt registry (see [`crate::registry`]) each request runs
+//! in a detached, supervised task. A reply other than 200 is evidence that the
+//! attempt can never commit, so it is sent only after that is durable; in any
+//! other doubtful case the connection is closed without a reply.
 
 use crate::record;
+use crate::registry::{self, AttemptKey, DbError, End, Registration, State};
 use crate::wire;
 use anyhow::{anyhow, Result};
 use bytes::Bytes;
@@ -23,24 +29,31 @@ use hyper::{Method, Request, Response};
 use hyper_util::rt::TokioIo;
 use rusqlite::{params, Connection};
 use serde_json::json;
+use std::fs::File;
 use std::future::Future;
 use std::io::Read;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Mutex, Semaphore};
-use tokio::time::timeout;
+use tokio::sync::{oneshot, Mutex, OwnedSemaphorePermit, Semaphore};
+use tokio::time::{timeout, Instant};
 
 const PROTO: &str = "application/x-protobuf";
 const MAX_BODY: usize = 64 * 1024 * 1024;
 const IO_TIME: Duration = Duration::from_secs(10);
 const BLOCK_HOLD: Duration = Duration::from_secs(3600);
 const DELAY: Duration = Duration::from_secs(2);
+const MAX_CONNECTIONS: usize = 512;
+/// Attempt identity is read only from this header, never from telemetry.
+const ATTEMPT_HEADER: &str = "x-observer-attempt";
+/// Pause between tries to record how a finished attempt ended.
+const SETTLE_RETRY: Duration = Duration::from_millis(100);
 
 type Reply = Response<Full<Bytes>>;
 type AnyError = anyhow::Error;
@@ -54,6 +67,8 @@ pub enum Mode {
     Serve400,
     Partial,
     CommitThenDropReply,
+    /// Registry only: never commit or reply; the attempt deadline ends it.
+    Hang,
 }
 
 impl FromStr for Mode {
@@ -73,6 +88,14 @@ impl FromStr for Mode {
 }
 
 impl Mode {
+    /// `hang` needs the registry's deadline, so it stays unknown without it.
+    fn parse(name: &str, registry: bool) -> Result<Self, String> {
+        if registry && name == "hang" {
+            return Ok(Mode::Hang);
+        }
+        Mode::from_str(name)
+    }
+
     fn name(self) -> &'static str {
         match self {
             Mode::Ok => "ok",
@@ -82,6 +105,7 @@ impl Mode {
             Mode::Serve400 => "400",
             Mode::Partial => "partial",
             Mode::CommitThenDropReply => "commit_then_drop_reply",
+            Mode::Hang => "hang",
         }
     }
 }
@@ -112,6 +136,18 @@ pub struct SinkArgs {
     /// `bench.tenant` claim. No bearer token is checked in this mode (the
     /// intake already authenticated).
     pub trust_stamps: bool,
+    /// Opt-in attempt registry: the longest one attempt may run.
+    pub attempt_registry: Option<Duration>,
+}
+
+struct Registry {
+    id: String,
+    max_handle: Duration,
+    /// Set when COMMIT failed, so what is durable is unknown. No attempt is
+    /// admitted, committed, ended or reported again until a restart.
+    faulted: AtomicBool,
+    /// Held for the process lifetime: the startup sweep needs a dead owner.
+    _lock: File,
 }
 
 struct Sink {
@@ -124,6 +160,62 @@ struct Sink {
     trust_stamps: bool,
     sqlite_version: String,
     pragmas: Mutex<std::collections::BTreeMap<String, String>>,
+    registry: Option<Registry>,
+}
+
+impl Sink {
+    /// Run one registry operation, failing closed once evidence is unreliable.
+    fn tracked<T>(
+        &self,
+        f: impl FnOnce(&mut Connection) -> Result<T, DbError>,
+    ) -> Result<T, String> {
+        let Ok(mut db) = self.db.lock() else {
+            return Err("database lock poisoned".to_string());
+        };
+        if self.faulted() {
+            return Err("attempt registry faulted; restart required".to_string());
+        }
+        f(&mut db).map_err(|e| {
+            if matches!(e, DbError::Commit(_)) {
+                self.fault();
+            }
+            e.to_string()
+        })
+    }
+
+    fn committed(&self, key: &AttemptKey) -> bool {
+        let state = self
+            .tracked(|db| registry::state(db, key).map_err(|e| DbError::Statement(e.to_string())));
+        matches!(state, Ok(Some(State::Committed { .. })))
+    }
+
+    /// Answer a request that will never run. Its ID may still name an earlier
+    /// request that does, so fence the ID and stay silent unless that is final.
+    fn reject(&self, attempt: Option<&AttemptKey>, code: u16) -> Result<Reply, AnyError> {
+        if let Some(key) = attempt {
+            let keys = std::slice::from_ref(key);
+            let states = self.tracked(|db| registry::resolve(db, keys, now_ns() as i64));
+            match states.as_deref() {
+                Ok([State::Aborted | State::Refused]) => {}
+                _ => return Err(anyhow!("attempt may still commit")),
+            }
+        }
+        Ok(failure(code))
+    }
+
+    fn fault(&self) {
+        if let Some(r) = &self.registry {
+            r.faulted.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn faulted(&self) -> bool {
+        self.db.is_poisoned()
+            || self
+                .registry
+                .as_ref()
+                .is_some_and(|r| r.faulted.load(Ordering::SeqCst))
+    }
 }
 
 fn now_ns() -> u128 {
@@ -223,17 +315,29 @@ struct Rejection {
 
 /// Commit accepted deliveries plus recorded rejections in one immediate
 /// transaction, returning the commit-completion timestamp (taken after
-/// `COMMIT`) and the inserted row ids.
+/// `COMMIT`) and the inserted row ids. A tracked attempt becomes `committed` in
+/// the same transaction, or nothing is written because it already ended.
 fn commit(
     deliveries: &[Delivery],
     rejections: &[Rejection],
     received_ns: u128,
     sink: &Sink,
+    attempt: Option<&AttemptKey>,
 ) -> Result<(u128, Vec<i64>), String> {
     let mut db = sink.db.lock().unwrap();
+    if attempt.is_some() && sink.faulted() {
+        return Err("attempt registry faulted".to_string());
+    }
     let tx = db
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
+    if let Some(key) = attempt {
+        let won = registry::commit_in(&tx, key, rejections.len(), now_ns() as i64)
+            .map_err(|e| e.to_string())?;
+        if !won {
+            return Err("attempt already ended".to_string());
+        }
+    }
     let mut ids = Vec::with_capacity(deliveries.len());
     {
         let mut stmt = tx
@@ -265,7 +369,10 @@ fn commit(
             }
         }
     }
-    tx.commit().map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| {
+        sink.fault();
+        e.to_string()
+    })?;
     // The durability point: committed_ns is taken after COMMIT returned, not
     // before. It is written in the same UPDATE as replied_ns below so a request
     // costs one commit plus one finalize, not three syncs.
@@ -380,19 +487,24 @@ async fn bind_tenant(
     }
 }
 
-async fn ingest(req: Request<Incoming>, sink: Arc<Sink>) -> Result<Reply, AnyError> {
+async fn ingest(
+    req: Request<Incoming>,
+    sink: Arc<Sink>,
+    attempt: Option<AttemptKey>,
+    permit: Arc<OwnedSemaphorePermit>,
+) -> Result<Reply, AnyError> {
     let received_ns = now_ns();
     let signal = match req.uri().path() {
         "/v1/logs" => "logs",
         "/v1/traces" => "traces",
-        _ => return Ok(failure(404)),
+        _ => return sink.reject(attempt.as_ref(), 404),
     };
     if !req
         .headers()
         .get(CONTENT_TYPE)
         .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(PROTO.as_bytes()))
     {
-        return Ok(failure(415));
+        return sink.reject(attempt.as_ref(), 415);
     }
 
     // Request-level auth (arm A3): the bearer token selects the tenant.
@@ -409,7 +521,7 @@ async fn ingest(req: Request<Incoming>, sink: Arc<Sink>) -> Result<Reply, AnyErr
                 Some("b".to_string())
             } else {
                 sink.counts.lock().await.auth_violations += 1;
-                return Ok(failure(403));
+                return sink.reject(attempt.as_ref(), 403);
             }
         }
         None => None,
@@ -418,8 +530,24 @@ async fn ingest(req: Request<Incoming>, sink: Arc<Sink>) -> Result<Reply, AnyErr
     let mode = *sink.mode.lock().await;
     let body = match read_body(req).await {
         Ok(b) => b,
-        Err(code) => return Ok(failure(code)),
+        Err(code) => return sink.reject(attempt.as_ref(), code),
     };
+    if let Some(max_handle) = sink.registry.as_ref().map(|r| r.max_handle) {
+        // No await between the complete body and the spawn: from here the work
+        // no longer depends on the connection, which hyper drops on disconnect.
+        let (reply, answer) = oneshot::channel();
+        let work = Work {
+            signal,
+            body,
+            received_ns,
+            mode,
+            expected_tenant,
+        };
+        tokio::spawn(supervise(sink, work, attempt, max_handle, reply, permit));
+        return answer
+            .await
+            .map_err(|_| anyhow!("attempt closed without a reply"));
+    }
     match mode {
         Mode::Block => {
             tokio::time::sleep(BLOCK_HOLD).await;
@@ -427,13 +555,160 @@ async fn ingest(req: Request<Incoming>, sink: Arc<Sink>) -> Result<Reply, AnyErr
         }
         Mode::Delay => {
             tokio::time::sleep(DELAY).await;
-            ingest_store(signal, &body, sink, received_ns, mode, expected_tenant).await
+            ingest_store(
+                signal,
+                &body,
+                sink,
+                received_ns,
+                mode,
+                expected_tenant,
+                None,
+            )
+            .await
         }
         Mode::Serve503 => Ok(failure(503)),
         Mode::Serve400 => Ok(failure(400)),
         Mode::Ok | Mode::Partial | Mode::CommitThenDropReply => {
-            ingest_store(signal, &body, sink, received_ns, mode, expected_tenant).await
+            ingest_store(
+                signal,
+                &body,
+                sink,
+                received_ns,
+                mode,
+                expected_tenant,
+                None,
+            )
+            .await
         }
+        Mode::Hang => Err(anyhow!("hang requires the attempt registry")),
+    }
+}
+
+enum BadIdentity {
+    Malformed,
+    Repeated,
+}
+
+/// The request's attempt identity. A malformed or repeated header is an error,
+/// never header-less work.
+fn attempt_header(headers: &hyper::HeaderMap) -> Result<Option<AttemptKey>, BadIdentity> {
+    let mut values = headers.get_all(ATTEMPT_HEADER).iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(BadIdentity::Repeated);
+    }
+    let key = value.to_str().ok().and_then(AttemptKey::parse);
+    key.map(Some).ok_or(BadIdentity::Malformed)
+}
+
+/// One fully received request, independent of its connection.
+struct Work {
+    signal: &'static str,
+    body: Vec<u8>,
+    received_ns: u128,
+    mode: Mode,
+    expected_tenant: Option<String>,
+}
+
+async fn run_attempt(work: Work, sink: Arc<Sink>, key: AttemptKey) -> Result<Reply, AnyError> {
+    match work.mode {
+        // Only the deadline ends these; `block` never reaches its untracked
+        // 200-without-commit here.
+        Mode::Hang | Mode::Block => return std::future::pending().await,
+        Mode::Serve503 => return Ok(failure(503)),
+        Mode::Serve400 => return Ok(failure(400)),
+        Mode::Delay => tokio::time::sleep(DELAY).await,
+        Mode::Ok | Mode::Partial | Mode::CommitThenDropReply => {}
+    }
+    ingest_store(
+        work.signal,
+        &work.body,
+        sink,
+        work.received_ns,
+        work.mode,
+        work.expected_tenant,
+        Some(&key),
+    )
+    .await
+}
+
+/// Own one tracked attempt from registration to its durable end. `reply` is
+/// dropped, closing the connection, whenever a reply could be untrue. `_permit`
+/// is held until the work has really stopped, even if the client is gone.
+async fn supervise(
+    sink: Arc<Sink>,
+    work: Work,
+    attempt: Option<AttemptKey>,
+    max_handle: Duration,
+    reply: oneshot::Sender<Reply>,
+    _permit: Arc<OwnedSemaphorePermit>,
+) {
+    let deadline = Instant::now() + max_handle;
+    let started_ns = now_ns() as i64;
+    let key = match attempt {
+        Some(key) => match sink.tracked(|db| registry::register(db, &key, started_ns)) {
+            Ok(Registration::Registered) => key,
+            Ok(Registration::Existing(State::Aborted | State::Refused)) => {
+                let _ = reply.send(failure(503));
+                return;
+            }
+            // The original attempt is running or committed: only a probe may
+            // report it, because any status here would speak for that attempt.
+            Ok(Registration::Existing(State::Open | State::Committed { .. })) => return,
+            Err(e) => return eprintln!("sink attempt not registered: {e}"),
+        },
+        None => match sink.tracked(|db| registry::register_legacy(db, started_ns)) {
+            Ok(Some(key)) => key,
+            Ok(None) => {
+                // Retryable, so a legacy consumer stalls instead of rejecting.
+                let _ = reply.send(failure(503));
+                return;
+            }
+            Err(e) => return eprintln!("sink attempt not registered: {e}"),
+        },
+    };
+
+    let mut worker = tokio::spawn(run_attempt(work, sink.clone(), key.clone()));
+    let mut finished = tokio::select! {
+        result = &mut worker => Some(result),
+        () = tokio::time::sleep_until(deadline) => None,
+    };
+    if finished.is_none() {
+        let ended = sink.tracked(|db| registry::terminate(db, &key, End::Aborted, now_ns() as i64));
+        if !matches!(ended, Ok(false)) || !sink.committed(&key) {
+            // Cancellation is only a request: wait until the task has stopped.
+            worker.abort();
+        }
+        finished = Some(worker.await);
+    }
+
+    if let Some(Ok(Ok(response))) = finished {
+        let status = response.status().as_u16();
+        let truthful = if status == 200 {
+            sink.committed(&key)
+        } else {
+            let end = End::Refused(status);
+            let ended = sink.tracked(|db| registry::terminate(db, &key, end, now_ns() as i64));
+            matches!(ended, Ok(true))
+        };
+        if truthful {
+            let _ = reply.send(response);
+            return;
+        }
+    }
+    drop(reply);
+    // Nothing can commit any more, but the row may still be open. Keep trying to
+    // record that, unless the registry can no longer give evidence at all.
+    while let Err(e) =
+        sink.tracked(|db| registry::terminate(db, &key, End::Aborted, now_ns() as i64))
+    {
+        eprintln!("sink attempt end not recorded: {e}");
+        if sink.faulted() {
+            return;
+        }
+        tokio::time::sleep(SETTLE_RETRY).await;
     }
 }
 
@@ -444,6 +719,7 @@ async fn ingest_store(
     received_ns: u128,
     mode: Mode,
     expected_tenant: Option<String>,
+    attempt: Option<&AttemptKey>,
 ) -> Result<Reply, AnyError> {
     sink.counts.lock().await.requests += 1;
     let modulus = sink.reject_modulus;
@@ -546,7 +822,7 @@ async fn ingest_store(
     }
 
     let stored = deliveries.len();
-    let (committed_ns, ids) = match commit(&deliveries, &rejections, received_ns, &sink) {
+    let (committed_ns, ids) = match commit(&deliveries, &rejections, received_ns, &sink, attempt) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("sink commit failed: {e}");
@@ -563,7 +839,9 @@ async fn ingest_store(
     if mode == Mode::CommitThenDropReply {
         // Durably stored, then the reply is dropped: the Collector sees a reset
         // and will retry, producing a duplicate delivery the reconciler sees.
-        let _ = finalize(&ids, committed_ns, &sink, false);
+        if finalize(&ids, committed_ns, &sink, false).is_err() {
+            sink.fault();
+        }
         return Err(anyhow!("reply dropped after commit"));
     }
     let reply = if signal == "logs" {
@@ -573,17 +851,69 @@ async fn ingest_store(
     };
     if let Err(e) = finalize(&ids, committed_ns, &sink, true) {
         eprintln!("sink replied-mark failed: {e}");
+        sink.fault();
     }
     sink.counts.lock().await.replied += stored as u64;
     Ok(response(200, PROTO, reply))
 }
 
-async fn handle(req: Request<Incoming>, sink: Arc<Sink>) -> Result<Reply, AnyError> {
+async fn handle(
+    req: Request<Incoming>,
+    sink: Arc<Sink>,
+    permit: Arc<OwnedSemaphorePermit>,
+) -> Result<Reply, AnyError> {
+    let attempt = if sink.registry.is_some() {
+        match attempt_header(req.headers()) {
+            Ok(attempt) => attempt,
+            Err(BadIdentity::Malformed) => return Ok(failure(400)),
+            // Any status could be read as the end of one of the named attempts.
+            Err(BadIdentity::Repeated) => return Err(anyhow!("repeated attempt header")),
+        }
+    } else {
+        None
+    };
     match (req.method(), req.uri().path()) {
-        (&Method::POST, "/v1/logs") | (&Method::POST, "/v1/traces") => ingest(req, sink).await,
+        (&Method::POST, "/v1/logs") | (&Method::POST, "/v1/traces") => {
+            ingest(req, sink, attempt, permit).await
+        }
         (&Method::GET, "/health") => Ok(response(200, "application/json", "{\"ok\":true}")),
-        _ => Ok(failure(404)),
+        _ => sink.reject(attempt.as_ref(), 404),
     }
+}
+
+/// Answer `hello`, `resolve <id>...` or `resolve legacy`. Every failure is a
+/// non-JSON line, which the consumer never reads as evidence.
+fn probe(sink: &Sink, registry: &Registry, command: &str, args: Option<&str>) -> String {
+    let answer = match (command, args.map(str::trim)) {
+        ("hello", None) if sink.faulted() => Err("attempt registry faulted".to_string()),
+        ("hello", None) => Ok(json!({ "registry": registry.id })),
+        ("resolve", Some("legacy")) => sink
+            .tracked(registry::fence_legacy)
+            .map(|open| json!({ "open": open })),
+        ("resolve", Some(ids)) => resolve(sink, ids),
+        _ => Err(format!("invalid {command}")),
+    };
+    match answer {
+        Ok(json) => format!("{json}\n"),
+        Err(e) => format!("error={}\n", e.replace('\n', " ")),
+    }
+}
+
+fn resolve(sink: &Sink, ids: &str) -> Result<serde_json::Value, String> {
+    // Check every ID before fencing any.
+    let keys: Vec<AttemptKey> = ids
+        .split_whitespace()
+        .map(|id| AttemptKey::parse(id).ok_or("malformed attempt id"))
+        .collect::<Result<_, _>>()?;
+    if keys.is_empty() || keys.len() > registry::MAX_RESOLVE_IDS {
+        return Err("invalid attempt id count".to_string());
+    }
+    let states = sink.tracked(|db| registry::resolve(db, &keys, now_ns() as i64))?;
+    let answers = keys.iter().zip(states);
+    Ok(answers
+        .map(|(key, state)| (key.as_str().to_string(), json!(state.wire())))
+        .collect::<serde_json::Map<_, _>>()
+        .into())
 }
 
 async fn control_client(stream: TcpStream, sink: Arc<Sink>) -> Result<()> {
@@ -597,9 +927,13 @@ async fn control_client(stream: TcpStream, sink: Arc<Sink>) -> Result<()> {
         let mut parts = line.splitn(2, ' ');
         let command = parts.next().unwrap_or("");
         let out = match command {
+            "hello" | "resolve" if sink.registry.is_some() => {
+                let registry = sink.registry.as_ref().expect("checked");
+                probe(&sink, registry, command, parts.next())
+            }
             "mode" => {
                 if let Some(name) = parts.next() {
-                    match Mode::from_str(name) {
+                    match Mode::parse(name, sink.registry.is_some()) {
                         Ok(m) => {
                             *sink.mode.lock().await = m;
                             format!("mode={}\n", m.name())
@@ -661,6 +995,7 @@ async fn control_client(stream: TcpStream, sink: Arc<Sink>) -> Result<()> {
 
 fn open_db(
     path: &PathBuf,
+    registry: bool,
 ) -> Result<(
     Connection,
     String,
@@ -670,6 +1005,7 @@ fn open_db(
         std::fs::create_dir_all(parent)?;
     }
     let conn = Connection::open(path)?;
+    registry::preflight(&conn, registry)?;
     let sqlite_version: String = conn.query_row("SELECT sqlite_version()", [], |r| r.get(0))?;
     // Set durability pragmas, then read each back so the returned value is the
     // verified state (setting `synchronous`/`fullfsync` returns no row).
@@ -709,8 +1045,25 @@ fn open_db(
     Ok((conn, sqlite_version, pragmas))
 }
 
-pub async fn run(args: SinkArgs) -> Result<()> {
-    let (conn, sqlite_version, pragmas) = open_db(&args.db)?;
+/// Create or reopen the registry and sweep the previous process's attempts.
+/// Runs after the durability pragmas and before any socket can answer.
+fn open_registry(conn: &mut Connection, path: &Path, max_handle: Duration) -> Result<Registry> {
+    let lock = registry::lock(path)?;
+    let exists = registry::preflight(conn, true)?;
+    Ok(Registry {
+        id: registry::open(conn, exists, now_ns() as i64)?,
+        max_handle,
+        faulted: AtomicBool::new(false),
+        _lock: lock,
+    })
+}
+
+fn open_sink(args: SinkArgs) -> Result<Arc<Sink>> {
+    let (mut conn, sqlite_version, pragmas) = open_db(&args.db, args.attempt_registry.is_some())?;
+    let registry = args
+        .attempt_registry
+        .map(|max_handle| open_registry(&mut conn, &args.db, max_handle))
+        .transpose()?;
     // Tokens are compared against the full `Authorization: Bearer <token>`
     // header the Collector forwards, so keep the scheme prefix.
     let tenants = match (args.tenant_a, args.tenant_b) {
@@ -719,8 +1072,8 @@ pub async fn run(args: SinkArgs) -> Result<()> {
         }
         _ => None,
     };
-    let mode = Mode::from_str(&args.mode).map_err(anyhow::Error::msg)?;
-    let sink = Arc::new(Sink {
+    let mode = Mode::parse(&args.mode, registry.is_some()).map_err(anyhow::Error::msg)?;
+    Ok(Arc::new(Sink {
         db: StdMutex::new(conn),
         mode: Mutex::new(mode),
         counts: Mutex::default(),
@@ -730,52 +1083,69 @@ pub async fn run(args: SinkArgs) -> Result<()> {
         trust_stamps: args.trust_stamps,
         sqlite_version,
         pragmas: Mutex::new(pragmas),
-    });
+        registry,
+    }))
+}
 
-    let control: SocketAddr = args.control.parse()?;
-    let listen: SocketAddr = args.listen.parse()?;
+pub async fn run(args: SinkArgs) -> Result<()> {
+    let (control, listen) = (args.control.clone(), args.listen.clone());
+    let sink = open_sink(args)?;
+    let mode = *sink.mode.lock().await;
+
+    let control: SocketAddr = control.parse()?;
+    let listen: SocketAddr = listen.parse()?;
     if !control.ip().is_loopback() || !listen.ip().is_loopback() {
         return Err(anyhow!("sink endpoints must be loopback"));
     }
 
     let ctl_listener = TcpListener::bind(control).await?;
-    let ctl_sink = sink.clone();
-    tokio::spawn(async move {
-        loop {
-            let Ok((stream, _)) = ctl_listener.accept().await else {
-                continue;
-            };
-            let ctl_sink = ctl_sink.clone();
-            tokio::spawn(async move {
-                let _ = control_client(stream, ctl_sink).await;
-            });
-        }
-    });
+    tokio::spawn(serve_control(ctl_listener, sink.clone()));
 
     let listener = TcpListener::bind(listen).await?;
-    let connections = Arc::new(Semaphore::new(512));
     println!(
         "SINK_READY sqlite={} mode={}",
         sink.sqlite_version,
         mode.name()
     );
+    serve_data(listener, sink, MAX_CONNECTIONS).await
+}
+
+async fn serve_control(listener: TcpListener, sink: Arc<Sink>) {
     loop {
-        let permit = connections.clone().acquire_owned().await?;
+        let Ok((stream, _)) = listener.accept().await else {
+            continue;
+        };
+        let sink = sink.clone();
+        tokio::spawn(async move {
+            let _ = control_client(stream, sink).await;
+        });
+    }
+}
+
+async fn serve_data(listener: TcpListener, sink: Arc<Sink>, limit: usize) -> Result<()> {
+    let connections = Arc::new(Semaphore::new(limit));
+    loop {
+        // A detached attempt shares its connection's permit, so work whose
+        // client has gone still counts against the limit.
+        let permit = Arc::new(connections.clone().acquire_owned().await?);
         let (stream, _) = listener.accept().await?;
         let sink = sink.clone();
         tokio::spawn(async move {
-            let _permit = permit;
             let mut http = http1::Builder::new();
             http.keep_alive(true)
                 .max_buf_size(64 * 1024)
                 .timer(hyper_util::rt::TokioTimer::new())
                 .header_read_timeout(IO_TIME);
             let service = service_fn(move |req| {
-                let sink = sink.clone();
-                Box::pin(async move { handle(req, sink).await })
+                let (sink, permit) = (sink.clone(), permit.clone());
+                Box::pin(async move { handle(req, sink, permit).await })
                     as std::pin::Pin<Box<dyn Future<Output = Result<Reply, AnyError>> + Send>>
             });
             let _ = http.serve_connection(TokioIo::new(stream), service).await;
         });
     }
 }
+
+#[cfg(test)]
+#[path = "sink_tests.rs"]
+mod tests;
