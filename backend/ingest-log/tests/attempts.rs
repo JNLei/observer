@@ -6,8 +6,8 @@
 mod common;
 
 use observer_ingest_log::{
-    AttemptId, AttemptIntent, ErrorKind, IngestLog, OpenOptions, RegistryBinding, Settled,
-    Settlement, SqliteLog, StoredAttempt, FLAG_AMBIGUOUS_ATTEMPT,
+    AttemptId, AttemptIntent, AttemptMode, ErrorKind, IngestLog, OpenOptions, RegistryBinding,
+    Settled, Settlement, SqliteLog, StoredAttempt, FLAG_AMBIGUOUS_ATTEMPT,
 };
 
 fn intent(
@@ -562,5 +562,53 @@ fn registry_binding() {
         log.bind_attempt_registry(id1).unwrap(),
         RegistryBinding::Mismatch
     );
+    common::cleanup(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// S6c: attempt_mode / set_attempt_mode / attempt_registry round-trip, clear,
+// and the unknown-value Corrupt rule.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn attempt_mode_and_registry_round_trip() {
+    let dir = common::temp_dir("attempts-s6c-mode");
+    let id = [0x5Cu8; 16];
+    {
+        let log = common::open(&dir, "m");
+        // Absent by default (the pre-S6c legacy default).
+        assert_eq!(log.attempt_mode().unwrap(), None);
+        assert_eq!(log.attempt_registry().unwrap(), None);
+        log.bind_attempt_registry(id).unwrap();
+        assert_eq!(log.attempt_registry().unwrap(), Some(id));
+        log.set_attempt_mode(Some(AttemptMode::Probe)).unwrap();
+        assert_eq!(log.attempt_mode().unwrap(), Some(AttemptMode::Probe));
+    }
+    // Both persist across reopen.
+    let log = common::open(&dir, "m");
+    assert_eq!(log.attempt_mode().unwrap(), Some(AttemptMode::Probe));
+    assert_eq!(log.attempt_registry().unwrap(), Some(id));
+    // Clearing returns to the legacy default.
+    log.set_attempt_mode(None).unwrap();
+    assert_eq!(log.attempt_mode().unwrap(), None);
+    drop(log);
+
+    // An explicit Legacy record round-trips.
+    {
+        let log = common::open(&dir, "m");
+        log.set_attempt_mode(Some(AttemptMode::Legacy)).unwrap();
+        assert_eq!(log.attempt_mode().unwrap(), Some(AttemptMode::Legacy));
+    }
+    // An unknown stored value is Corrupt.
+    {
+        let conn = rusqlite::Connection::open(common::db_path(&dir, "m")).unwrap();
+        conn.execute(
+            "UPDATE meta SET value = 'bogus' WHERE key = 'attempt_mode'",
+            [],
+        )
+        .unwrap();
+    }
+    let log = common::open(&dir, "m");
+    assert_eq!(log.attempt_mode().unwrap_err().kind, ErrorKind::Corrupt);
     common::cleanup(&dir);
 }

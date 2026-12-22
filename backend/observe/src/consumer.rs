@@ -40,9 +40,10 @@ use http_body_util::Full;
 use hyper::{body::Incoming, client::conn::http1, header, Method, Request, Response, Uri};
 use hyper_util::rt::TokioIo;
 use observer_ingest_log::{
-    AttemptId, AttemptIntent, BatchState, Error as LogError, ErrorKind as LogErrorKind, IngestLog,
-    Position, RegistryBinding, Settled, Settlement, SqliteLog, StoredAttempt, StoredBatch,
-    TenantId, TenantSeq, FLAG_AMBIGUOUS_ATTEMPT, FLAG_POSSIBLY_IN_SINK,
+    AttemptId, AttemptIntent, AttemptMode, BatchState, Error as LogError,
+    ErrorKind as LogErrorKind, IngestLog, Position, RegistryBinding, Settled, Settlement,
+    SqliteLog, StoredAttempt, StoredBatch, TenantId, TenantSeq, FLAG_AMBIGUOUS_ATTEMPT,
+    FLAG_POSSIBLY_IN_SINK,
 };
 use opentelemetry_proto::tonic::collector::{
     logs::v1::ExportLogsServiceRequest, trace::v1::ExportTraceServiceRequest,
@@ -139,6 +140,12 @@ pub enum Mutant {
     /// Treat an `unknown` probe answer as terminal (`processed_after_release`).
     #[cfg(feature = "test-mutants")]
     UnknownAsTerminal,
+    /// At start, release every stored prior-epoch intent via `end_attempts`
+    /// without evidence, then proceed (S6c negative control: the prior attempt
+    /// is ignored, so a committed prior row is re-dispatched —
+    /// `CommittedRetried`).
+    #[cfg(feature = "test-mutants")]
+    IgnorePriorIntents,
 }
 
 /// The effective mutant in force. Without the `test-mutants` feature this is
@@ -346,13 +353,8 @@ pub async fn run(
         signal,
     };
 
-    // C16′: no mode may silently ignore prior outstanding attempts. Any durable
-    // intent here is from a prior epoch (this run draws a fresh one); full
-    // restart reconciliation is S6c, so fail closed rather than re-dispatch or
-    // ignore. This also covers a legacy run over a log a prior Probe run left
-    // intents in, and a probe run whose grouped `begin_attempts` commit was
-    // hidden by a fault (read back durable state after uncertainty, never retry
-    // blindly).
+    // S6c restart reconciliation (§3.1): load prior intents, read the durable
+    // mode, then reconcile per mode before any dispatch.
     let stored = match load_attempts(&log).await {
         Ok(stored) => stored,
         Err(e) => {
@@ -367,17 +369,8 @@ pub async fn run(
             return run.stats;
         }
     };
-    if !stored.is_empty() {
-        run.stats.log_errors += 1;
-        run.stats.faulted += 1;
-        eprintln!(
-            "observe consumer {}: {} prior attempt intents on start; restart reconciliation (S6c) required — parking",
-            signal.name(),
-            stored.len()
-        );
-        park_diagnostic(signal);
-        return run.stats;
-    }
+
+    let probe = matches!(cfg.attempt_accounting, AttemptAccounting::Probe { .. });
     if let AttemptAccounting::Probe { probe_addr } = cfg.attempt_accounting {
         // The probe shares the sink's loopback-only trust domain (§2): refuse a
         // non-loopback probe address up front, before any connection.
@@ -392,6 +385,124 @@ pub async fn run(
             park_diagnostic(signal);
             return run.stats;
         }
+    }
+
+    // Read the durable attempt mode once, before any dispatch (§3.2). An
+    // unknown value is Corrupt, which parks.
+    let durable_mode = match read_attempt_mode(&log).await {
+        Ok(m) => m,
+        Err(e) => {
+            run.stats.log_errors += 1;
+            run.stats.faulted += 1;
+            eprintln!(
+                "observe consumer {}: reading attempt mode faulted ({:?}); parking",
+                signal.name(),
+                e.kind
+            );
+            park_diagnostic(signal);
+            return run.stats;
+        }
+    };
+
+    if !probe {
+        // Legacy mode: keep the S6b park on any stored intent (reconciliation
+        // is Probe-only), but clear a mode key left by a prior Probe run
+        // durably before the first dispatch (fail-safe on clear fault).
+        if !stored.is_empty() {
+            run.stats.log_errors += 1;
+            run.stats.faulted += 1;
+            eprintln!(
+                "observe consumer {}: {} prior attempt intents on start; restart reconciliation (S6c) required — parking",
+                signal.name(),
+                stored.len()
+            );
+            park_diagnostic(signal);
+            return run.stats;
+        }
+        if durable_mode.is_some() {
+            match set_attempt_mode(&log, None).await {
+                Ok(()) => {}
+                Err(e) => {
+                    run.stats.log_errors += 1;
+                    run.stats.faulted += 1;
+                    eprintln!(
+                        "observe consumer {}: clearing attempt mode faulted ({:?}); parking",
+                        signal.name(),
+                        e.kind
+                    );
+                    park_diagnostic(signal);
+                    return run.stats;
+                }
+            }
+        }
+    } else {
+        // §2: intents with an unbound registry fail closed (impossible by
+        // construction — a bind precedes the first intent — but enforced rather
+        // than assumed, so a wiped log can never silently trust an unknown sink).
+        if !stored.is_empty() {
+            match read_attempt_registry(&log).await {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    run.stats.log_errors += 1;
+                    run.stats.faulted += 1;
+                    eprintln!(
+                        "observe consumer {}: prior intents but no bound registry; parking",
+                        signal.name()
+                    );
+                    park_diagnostic(signal);
+                    return run.stats;
+                }
+                Err(e) => {
+                    run.stats.log_errors += 1;
+                    run.stats.faulted += 1;
+                    eprintln!(
+                        "observe consumer {}: reading registry faulted ({:?}); parking",
+                        signal.name(),
+                        e.kind
+                    );
+                    park_diagnostic(signal);
+                    return run.stats;
+                }
+            }
+        }
+        // §3.2: only a durably recorded `Probe` mode proves the sink was fenced.
+        // A missing key (pre-S6c) and an explicit `Legacy` key both mean
+        // header-less work may still be open → fence until `resolve legacy`
+        // reports `open == 0` and the mode is durably upgraded to `Probe`.
+        sched.legacy_fence_pending = durable_mode != Some(AttemptMode::Probe);
+
+        // §3.3/§3.4: reconcile every prior intent to its exact row and admit
+        // the charges in ascending position order, before the loop. The
+        // IgnorePriorIntents mutant (test-only) releases them without evidence
+        // instead.
+        #[cfg(feature = "test-mutants")]
+        let ignore = cfg_mutant(&cfg) == Mutant::IgnorePriorIntents;
+        #[cfg(not(feature = "test-mutants"))]
+        let ignore = false;
+        if ignore {
+            let ids: Vec<AttemptId> = stored.iter().map(|a| a.attempt).collect();
+            if !ids.is_empty() {
+                match end_attempts(&log, &ids).await {
+                    Ok(_) => {}
+                    Err(e) => {
+                        run.stats.log_errors += 1;
+                        run.stats.faulted += 1;
+                        eprintln!(
+                            "observe consumer {}: ignore-prior-intents release faulted ({:?}); parking",
+                            signal.name(),
+                            e.kind
+                        );
+                        park_diagnostic(signal);
+                        return run.stats;
+                    }
+                }
+            }
+        } else if reconcile_prior_intents(&ctx, &mut run, &mut sched, &stored).await == Flow::Park {
+            run.stats.faulted += 1;
+            park_diagnostic(signal);
+            return run.stats;
+        }
+
         // Draw a fresh epoch (re-drawn on collision with a stored intent).
         sched.sequencer = Some(AttemptSequencer::new(&stored));
     }
@@ -884,8 +995,10 @@ struct BatchRef {
     position: Position,
     tenant_seq: TenantSeq,
     batch_id: [u8; 16],
-    /// The lane (`LANE_OLD`/`LANE_LIVE`) this batch was dispatched from.
-    lane: usize,
+    /// The lane (`LANE_OLD`/`LANE_LIVE`) this batch was dispatched from, or
+    /// `None` for a prior-epoch charge (loaded at restart), which must never
+    /// advance any lane cursor (S6c).
+    lane: Option<usize>,
 }
 
 /// Attempt-identity header name. The consumer sets this itself; the sink reads
@@ -968,6 +1081,10 @@ struct ProbeReply {
     /// `hello` outcome, when a `hello` was requested. `Ok(id)` is the sink's
     /// registry id; `Err(())` is an unreachable/malformed/mismatched hello.
     hello: Option<std::result::Result<[u8; 16], ()>>,
+    /// `resolve legacy` outcome when the fence was pending: `Some(open)` is the
+    /// number of header-less handlers still open at the sink. `None` means no
+    /// legacy resolve was sent (or the call was unreachable/malformed).
+    legacy_open: Option<u64>,
     /// Per-attempt answers for the `resolve` carried by the call.
     answers: HashMap<AttemptId, ProbeAnswer>,
     /// The socket was unreachable (connect/read/write failed): back off and
@@ -1125,7 +1242,9 @@ impl Witness {
     fn of(b: BatchRef) -> Self {
         Self {
             tenant: b.tenant,
-            lane: b.lane,
+            // A witness is always a live dispatch (prior-epoch charges are
+            // resolved by the probe, never dispatched).
+            lane: b.lane.expect("live dispatch witness carries a lane"),
             position: b.position,
         }
     }
@@ -1303,6 +1422,17 @@ struct Sched {
     /// A successful `hello` bound this epoch's registry (`true` once done).
     /// Cleared on a registry-id mismatch, which blocks fresh dispatch.
     hello_done: bool,
+    /// The durable `attempt_mode` key was not `Probe` at probe start, so
+    /// header-less work may still be open at the sink: no dispatch until a
+    /// matching hello plus `resolve legacy` reports `open == 0` and the mode is
+    /// durably upgraded to `Probe` (S6c legacy fence). The sink-side fence is
+    /// **permanent per registry**: a later legacy reopen against a fenced sink
+    /// stalls safely **only if the refusal is retryable** (the S6c test double
+    /// answers 503, so the row stays open and is retried; a permanent 4xx would
+    /// be classified Permanent and quarantine the row, so S6e must keep the
+    /// fence refusal retryable), and lifting it
+    /// belongs to S6e.
+    legacy_fence_pending: bool,
     /// The in-flight probe (control-socket) call, if any; at most one.
     probe_in_flight: Option<oneshot::Receiver<ProbeReply>>,
     /// Earliest instant the next probe may fire.
@@ -1333,6 +1463,7 @@ impl Sched {
             sequencer: None,
             orphans: Orphans::new(),
             hello_done: false,
+            legacy_fence_pending: false,
             probe_in_flight: None,
             probe_until: Instant::now(),
             probe_backoff: cfg.backoff_min,
@@ -1829,8 +1960,10 @@ struct Candidate {
 /// a send whose intent was not already durable.
 async fn fill(ctx: &Ctx<'_>, run: &mut Run, sched: &mut Sched, limit: usize) -> Flow {
     let probe = matches!(ctx.cfg.attempt_accounting, AttemptAccounting::Probe { .. });
-    // Probe mode: no dispatch before the registry `hello` succeeded this epoch.
-    if probe && !sched.hello_done {
+    // Probe mode: no dispatch before the registry `hello` succeeded this epoch,
+    // and none while the legacy fence is pending (S6c: header-less work may
+    // still be open at the sink).
+    if probe && (!sched.hello_done || sched.legacy_fence_pending) {
         return Flow::Continue;
     }
 
@@ -1956,7 +2089,7 @@ async fn fill(ctx: &Ctx<'_>, run: &mut Run, sched: &mut Sched, limit: usize) -> 
                     run,
                 )
                 .await;
-                if apply_settle_outcome(sched, tenant, lane, so) == Flow::Park {
+                if apply_settle_outcome(sched, tenant, Some(lane), so) == Flow::Park {
                     return Flow::Park;
                 }
             }
@@ -2057,14 +2190,33 @@ fn clear_slot(sched: &mut Sched, tenant: TenantId) {
     }
 }
 
+/// Clear one tenant's in-flight slot after a charged (overflow or live) attempt
+/// is released — but keep the slot if the tenant still has another overflow
+/// orphan (its charge still occupies the slot), pointing it at that entry's
+/// position (S6c changed-limit accounting: a tenant can hold more than one
+/// overflow entry under a smaller per-tenant cap).
+fn clear_charge_slot(sched: &mut Sched, tenant: TenantId) {
+    let next = sched
+        .orphans
+        .by_attempt
+        .values()
+        .find(|e| e.charged_in_flight && e.b.tenant == tenant)
+        .map(|e| e.b.position);
+    if let Some(s) = sched.tenants.get_mut(&tenant) {
+        s.in_flight = next;
+    }
+}
+
 /// Remove a resolved orphan and free its tenant slot **only if it was still
 /// charged as in-flight** (overflow). A non-overflow orphan freed the tenant's
 /// active-dispatch slot at admission (the tenant's other lane may be actively
-/// dispatching), so clearing it here would wipe a concurrent dispatch.
+/// dispatching), so clearing it here would wipe a concurrent dispatch. With
+/// changed limits a tenant may hold more than one overflow entry, so the slot
+/// is only cleared when no overflow entry remains (S6c §3.4).
 fn remove_orphan(sched: &mut Sched, id: &AttemptId) {
     if let Some(e) = sched.orphans.remove(id) {
         if e.charged_in_flight {
-            clear_slot(sched, e.b.tenant);
+            clear_charge_slot(sched, e.b.tenant);
         }
     }
 }
@@ -2132,7 +2284,7 @@ async fn release_attempt(
         Ok(_) => {
             sched.orphans.remove(&id);
             if charged {
-                clear_slot(sched, b.tenant);
+                clear_charge_slot(sched, b.tenant);
             }
             sched.note_peaks();
             Release::Released
@@ -2189,11 +2341,17 @@ async fn apply_evidence(
             // Authoritative terminal evidence: settle locally exactly once,
             // zero redispatch. A committed attempt is never retried.
             let b = entry.b;
-            let flags = if rejected == 0 {
+            let mut flags = if rejected == 0 {
                 run.retry.record_success(b.tenant, b.position)
             } else {
                 run.retry.record_terminal_non_success(b.position)
             };
+            // S6c: a prior-epoch committed charge is a lost reply (the crash
+            // dropped it before settle), and the in-memory retry state is empty
+            // after a restart, so the ambiguity flags are ORed in directly.
+            if b.lane.is_none() {
+                flags |= FLAG_AMBIGUOUS_ATTEMPT | FLAG_POSSIBLY_IN_SINK;
+            }
             if rejected != 0 {
                 quarantine_diagnostic(ctx.signal, b.tenant, b.position, "partial", Some(rejected));
             }
@@ -2298,6 +2456,36 @@ async fn apply_probe_reply(
     match bind_attempt_registry(ctx.log, id).await {
         Ok(RegistryBinding::Bound | RegistryBinding::Matches) => {
             sched.hello_done = true;
+            // S6c legacy fence: `resolve legacy` ran on this same verified
+            // connection. Only `open == 0`, durably recorded as the Probe mode,
+            // clears the gate. `open > 0` keeps the gate and backs off.
+            if let Some(open) = reply.legacy_open {
+                if open == 0 {
+                    match set_attempt_mode(ctx.log, Some(AttemptMode::Probe)).await {
+                        Ok(()) => sched.legacy_fence_pending = false,
+                        Err(e) if is_non_faulting(e.kind) => {
+                            // Keep the fence; retry on the next probe (S6c).
+                            run.stats.settle_retries += 1;
+                            sched.probe_backoff =
+                                grow_backoff(sched.probe_backoff, ctx.cfg.backoff_max);
+                            sched.probe_until = Instant::now() + sched.probe_backoff;
+                            return Flow::Continue;
+                        }
+                        Err(_) => {
+                            run.stats.log_errors += 1;
+                            eprintln!(
+                                "observe consumer {}: recording attempt mode faulted; parking",
+                                ctx.signal.name()
+                            );
+                            return Flow::Park;
+                        }
+                    }
+                } else {
+                    // Header-less work still open: keep the gate, back off.
+                    sched.probe_backoff = grow_backoff(sched.probe_backoff, ctx.cfg.backoff_max);
+                    sched.probe_until = Instant::now() + sched.probe_backoff;
+                }
+            }
         }
         Ok(RegistryBinding::Mismatch) => {
             // A wiped/changed sink database. "Never seen" no longer implies
@@ -2370,13 +2558,14 @@ async fn drive_probe(ctx: &Ctx<'_>, run: &mut Run, sched: &mut Sched) -> Flow {
         return Flow::Continue;
     }
     let ids: Vec<AttemptId> = sched.orphans.by_attempt.keys().copied().collect();
-    if sched.hello_done && ids.is_empty() {
+    if sched.hello_done && !sched.legacy_fence_pending && ids.is_empty() {
         return Flow::Continue; // nothing outstanding to resolve
     }
+    let fence_pending = sched.legacy_fence_pending;
     let (tx, rx) = oneshot::channel();
     let timeout = ctx.cfg.probe_timeout;
     tokio::spawn(async move {
-        let reply = probe_sink(probe_addr, timeout, &ids).await;
+        let reply = probe_sink(probe_addr, timeout, &ids, fence_pending).await;
         let _ = tx.send(reply);
     });
     sched.probe_in_flight = Some(rx);
@@ -2408,7 +2597,7 @@ async fn handle_result(
         position,
         tenant_seq,
         batch_id,
-        lane,
+        lane: Some(lane),
     };
     let probe = matches!(ctx.cfg.attempt_accounting, AttemptAccounting::Probe { .. });
 
@@ -2530,7 +2719,7 @@ async fn handle_result(
                 ctx.log, position, batch_id, tenant_seq, settlement, ctx.signal, run,
             )
             .await;
-            apply_settle_outcome(sched, tenant, lane, so)
+            apply_settle_outcome(sched, tenant, Some(lane), so)
         }
         Outcome::Partial { rejected } => {
             run.stats.dispatched += 1;
@@ -2554,7 +2743,7 @@ async fn handle_result(
                 ctx.log, position, batch_id, tenant_seq, settlement, ctx.signal, run,
             )
             .await;
-            apply_settle_outcome(sched, tenant, lane, so)
+            apply_settle_outcome(sched, tenant, Some(lane), so)
         }
         Outcome::InvalidPartial => {
             run.stats.dispatched += 1;
@@ -2572,7 +2761,7 @@ async fn handle_result(
                 ctx.log, position, batch_id, tenant_seq, settlement, ctx.signal, run,
             )
             .await;
-            apply_settle_outcome(sched, tenant, lane, so)
+            apply_settle_outcome(sched, tenant, Some(lane), so)
         }
         Outcome::Permanent { status } => {
             run.stats.permanent += 1;
@@ -2589,7 +2778,7 @@ async fn handle_result(
                 ctx.log, position, batch_id, tenant_seq, settlement, ctx.signal, run,
             )
             .await;
-            apply_settle_outcome(sched, tenant, lane, so)
+            apply_settle_outcome(sched, tenant, Some(lane), so)
         }
         Outcome::Retryable {
             status,
@@ -2699,7 +2888,13 @@ async fn handle_retryable(
         }
         return Flow::Continue;
     }
-    let scope = store_wide(ctx, sched, b.tenant, b.lane).await;
+    let scope = store_wide(
+        ctx,
+        sched,
+        b.tenant,
+        b.lane.expect("live dispatch carries a lane"),
+    )
+    .await;
     if scope != Scope::Tenant {
         enter_outage(sched, ctx.cfg, scope, Witness::of(b));
         return Flow::Continue;
@@ -2776,7 +2971,13 @@ async fn handle_ambiguous(
     let scope = if connect {
         Scope::StoreMulti
     } else {
-        store_wide(ctx, sched, b.tenant, b.lane).await
+        store_wide(
+            ctx,
+            sched,
+            b.tenant,
+            b.lane.expect("live dispatch carries a lane"),
+        )
+        .await
     };
     if scope != Scope::Tenant {
         enter_outage(sched, ctx.cfg, scope, Witness::of(b));
@@ -2918,21 +3119,26 @@ async fn apply_settle(
 /// Apply a settle result to the tenant's lane cursor (advance past a settled
 /// row, or defer into `pending_settle` and still advance so it is never
 /// re-read). The lane is the one the batch was dispatched from, so a settle on
-/// one lane never moves the other lane's cursor.
+/// one lane never moves the other lane's cursor. `None` means a prior-epoch
+/// charge: no lane cursor exists for it, so it is never advanced (S6c).
 fn apply_settle_outcome(
     sched: &mut Sched,
     tenant: TenantId,
-    lane: usize,
+    lane: Option<usize>,
     so: SettleOutcome,
 ) -> Flow {
     match so {
         SettleOutcome::Advanced(seq) => {
-            advance_lane(sched, tenant, lane, seq);
+            if let Some(lane) = lane {
+                advance_lane(sched, tenant, lane, seq);
+            }
             Flow::Continue
         }
         SettleOutcome::Deferred(pending, seq) => {
             sched.pending.insert(pending);
-            advance_lane(sched, tenant, lane, seq);
+            if let Some(lane) = lane {
+                advance_lane(sched, tenant, lane, seq);
+            }
             Flow::Continue
         }
         SettleOutcome::Fault => Flow::Park,
@@ -3106,6 +3312,137 @@ async fn load_attempts(log: &Arc<SqliteLog>) -> std::result::Result<Vec<StoredAt
         .map_err(|_| LogError::new(LogErrorKind::Closed, "attempts task join failed"))?
 }
 
+/// Read the durable attempt-accounting mode (S6c), on the blocking pool.
+async fn read_attempt_mode(
+    log: &Arc<SqliteLog>,
+) -> std::result::Result<Option<AttemptMode>, LogError> {
+    let log = log.clone();
+    tokio::task::spawn_blocking(move || log.attempt_mode())
+        .await
+        .map_err(|_| LogError::new(LogErrorKind::Closed, "attempt_mode task join failed"))?
+}
+
+/// Durably record (or clear) the attempt-accounting mode (S6c).
+async fn set_attempt_mode(
+    log: &Arc<SqliteLog>,
+    mode: Option<AttemptMode>,
+) -> std::result::Result<(), LogError> {
+    let log = log.clone();
+    tokio::task::spawn_blocking(move || log.set_attempt_mode(mode))
+        .await
+        .map_err(|_| LogError::new(LogErrorKind::Closed, "set_attempt_mode task join failed"))?
+}
+
+/// Read the bound sink registry ID, if any (S6c), on the blocking pool.
+async fn read_attempt_registry(
+    log: &Arc<SqliteLog>,
+) -> std::result::Result<Option<[u8; 16]>, LogError> {
+    let log = log.clone();
+    tokio::task::spawn_blocking(move || log.attempt_registry())
+        .await
+        .map_err(|_| LogError::new(LogErrorKind::Closed, "attempt_registry task join failed"))?
+}
+
+/// Read the single retained batch at `position`, if it still exists (S6c exact
+/// intent-to-row mapping). `read` does not filter holds or outcomes, so a held
+/// row is returned and the caller re-checks identity and `outcome IS NULL`.
+async fn read_one(
+    log: &Arc<SqliteLog>,
+    position: Position,
+) -> std::result::Result<Option<StoredBatch>, LogError> {
+    let log = log.clone();
+    tokio::task::spawn_blocking(move || {
+        let rows = log.read(position, 1)?;
+        Ok(rows.into_iter().find(|b| b.position == position))
+    })
+    .await
+    .map_err(|_| LogError::new(LogErrorKind::Closed, "read task join failed"))?
+}
+
+/// Reconcile prior-epoch attempt intents at probe start (S6c §3.3/§3.4): map
+/// every intent to its exact retained row, then admit the charges in ascending
+/// position order under the current caps. Returns [`Flow::Park`] on any mapping
+/// fault, with zero dispatch. `stored` is already ascending (`ORDER BY pos`).
+async fn reconcile_prior_intents(
+    ctx: &Ctx<'_>,
+    run: &mut Run,
+    sched: &mut Sched,
+    stored: &[StoredAttempt],
+) -> Flow {
+    for intent in stored {
+        let row = match read_one(ctx.log, intent.position).await {
+            Ok(Some(r)) => r,
+            Ok(None) => {
+                run.stats.log_errors += 1;
+                eprintln!(
+                    "observe consumer {}: prior intent at position {} has no row; parking",
+                    ctx.signal.name(),
+                    intent.position
+                );
+                return Flow::Park;
+            }
+            Err(e) => {
+                run.stats.log_errors += 1;
+                eprintln!(
+                    "observe consumer {}: reading prior intent row {} faulted ({:?}); parking",
+                    ctx.signal.name(),
+                    intent.position,
+                    e.kind
+                );
+                return Flow::Park;
+            }
+        };
+        // Exact identity: position, batch_id, tenant and an unsettled row.
+        if row.batch_id != intent.batch_id || row.tenant != intent.tenant || row.outcome.is_some() {
+            run.stats.log_errors += 1;
+            eprintln!(
+                "observe consumer {}: prior intent at position {} maps to a mismatched/settled row; parking",
+                ctx.signal.name(),
+                intent.position
+            );
+            return Flow::Park;
+        }
+        let b = BatchRef {
+            tenant: row.tenant,
+            position: row.position,
+            tenant_seq: row.tenant_seq,
+            batch_id: row.batch_id,
+            lane: None, // prior epoch: no lane cursor exists
+        };
+        admit_orphan(sched, ctx.cfg, intent.attempt, b);
+        // Overflow (charged in-flight) keeps the tenant's single in-flight slot
+        // occupied, so `has_state` retains it and `fill` never dispatches that
+        // tenant while its charge is outstanding (§3.4). Create the tenant
+        // through the same discovery path (correct `live_floor`).
+        if sched
+            .orphans
+            .get(&intent.attempt)
+            .is_some_and(|e| e.charged_in_flight)
+        {
+            if let std::collections::hash_map::Entry::Vacant(e) = sched.tenants.entry(row.tenant) {
+                match tenant_seq(ctx.log, row.tenant).await {
+                    Ok(seq) => {
+                        e.insert(TenantSched::new(seq));
+                    }
+                    Err(_) => {
+                        run.stats.log_errors += 1;
+                        eprintln!(
+                            "observe consumer {}: reading tenant {} high-water mark faulted; parking",
+                            ctx.signal.name(),
+                            row.tenant
+                        );
+                        return Flow::Park;
+                    }
+                }
+            }
+            if let Some(s) = sched.tenants.get_mut(&row.tenant) {
+                s.in_flight = Some(row.position);
+            }
+        }
+    }
+    Flow::Continue
+}
+
 async fn sleep(d: Duration, shutdown: &mut watch::Receiver<bool>) {
     tokio::select! {
         _ = tokio::time::sleep(d) => {}
@@ -3185,22 +3522,31 @@ fn parse_resolve(line: &[u8]) -> std::result::Result<HashMap<AttemptId, ProbeAns
     Ok(out)
 }
 
-/// One probe (control-socket) call: optionally `hello`, then `resolve` for the
-/// given ids. Runs as its own task and never blocks the loop. On any connect,
-/// read, write, timeout or malformed reply the whole call is `unreachable`
-/// (nothing in it is evidence).
-/// One probe (control-socket) call: `hello`, then `resolve` for the given ids,
-/// on the **same connection** so the registry id can be verified before any
-/// `resolve` answer is trusted (B1). Runs as its own task and never blocks the
-/// loop. On any connect, read, write, timeout, malformed reply, or a
-/// non-loopback address the whole call is `unreachable` (nothing in it is
-/// evidence).
-async fn probe_sink(addr: SocketAddr, timeout: Duration, ids: &[AttemptId]) -> ProbeReply {
+/// Parse a `resolve legacy` reply line (`{"open": <n>}`) into the count of
+/// header-less handlers still open at the sink.
+fn parse_legacy(line: &[u8]) -> std::result::Result<u64, ()> {
+    let v: serde_json::Value = serde_json::from_slice(line).map_err(|_| ())?;
+    v.get("open").and_then(|o| o.as_u64()).ok_or(())
+}
+
+/// One probe (control-socket) call: `hello`, then (when the fence is pending)
+/// `resolve legacy`, then `resolve <ids>`, all on the **same connection** so the
+/// registry id can be verified before any answer is trusted (B1, S6c §3.1).
+/// Runs as its own task and never blocks the loop. On any connect, read, write,
+/// timeout, malformed reply, or a non-loopback address the whole call is
+/// `unreachable` (nothing in it is evidence).
+async fn probe_sink(
+    addr: SocketAddr,
+    timeout: Duration,
+    ids: &[AttemptId],
+    fence_pending: bool,
+) -> ProbeReply {
     // The probe shares the sink's loopback-only trust domain (§2): a
     // non-loopback address is never dialled.
     if !addr.ip().is_loopback() {
         return ProbeReply {
             hello: None,
+            legacy_open: None,
             answers: HashMap::new(),
             unreachable: true,
         };
@@ -3211,6 +3557,15 @@ async fn probe_sink(addr: SocketAddr, timeout: Duration, ids: &[AttemptId]) -> P
         stream.write_all(b"hello\n").await.map_err(|_| ())?;
         let line = read_probe_line(&mut stream).await.map_err(|_| ())?;
         let hello = parse_hello(&line);
+        let mut legacy_open = None;
+        if fence_pending {
+            stream
+                .write_all(b"resolve legacy\n")
+                .await
+                .map_err(|_| ())?;
+            let buf = read_probe_line(&mut stream).await.map_err(|_| ())?;
+            legacy_open = Some(parse_legacy(&buf).map_err(|_| ())?);
+        }
         let mut answers = HashMap::new();
         if !ids.is_empty() {
             let mut line = String::from("resolve");
@@ -3223,16 +3578,18 @@ async fn probe_sink(addr: SocketAddr, timeout: Duration, ids: &[AttemptId]) -> P
             let buf = read_probe_line(&mut stream).await.map_err(|_| ())?;
             answers = parse_resolve(&buf).map_err(|_| ())?;
         }
-        Ok::<_, ()>((hello, answers))
+        Ok::<_, ()>((hello, legacy_open, answers))
     };
     match tokio::time::timeout(timeout, work).await {
-        Ok(Ok((hello, answers))) => ProbeReply {
+        Ok(Ok((hello, legacy_open, answers))) => ProbeReply {
             hello: Some(hello),
+            legacy_open,
             answers,
             unreachable: false,
         },
         _ => ProbeReply {
             hello: None,
+            legacy_open: None,
             answers: HashMap::new(),
             unreachable: true,
         },

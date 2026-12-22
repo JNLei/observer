@@ -84,6 +84,14 @@ pub enum Failpoint {
     /// the first N times). The partition stays live, so the S6 consumer retries
     /// only the begin and never re-derives intents.
     BeginAttemptsRejectOnce,
+    /// Pause after a `begin_attempts` group commits but before the reply (kill
+    /// window: the intents are durable, the consumer never sees the reply and
+    /// never sends — S6c "after the intent, before the send").
+    BeginAttemptsAfterCommit,
+    /// Pause after an `end_attempts` group commits but before the reply (kill
+    /// window: the release is durable, the consumer never sees the reply — S6c
+    /// "kill during reconciliation").
+    EndAttemptsAfterCommit,
     /// Inject a transient read failure (`Io`) in `open_tenants` exactly once
     /// (or the first N times). The consumer must treat it as a discovery
     /// error, not an empty tenant set: keep scheduler state, count the error
@@ -112,6 +120,8 @@ impl Failpoint {
             "migrate_v4_before_commit" => Failpoint::MigrateV4BeforeCommit,
             "migrate_v4_after_commit" => Failpoint::MigrateV4AfterCommit,
             "begin_attempts_reject_once" => Failpoint::BeginAttemptsRejectOnce,
+            "begin_attempts_after_commit" => Failpoint::BeginAttemptsAfterCommit,
+            "end_attempts_after_commit" => Failpoint::EndAttemptsAfterCommit,
             "open_tenants_error" => Failpoint::OpenTenantsError,
             _ => return None,
         })
@@ -137,6 +147,8 @@ impl Failpoint {
             Failpoint::MigrateV4BeforeCommit => "migrate_v4_before_commit",
             Failpoint::MigrateV4AfterCommit => "migrate_v4_after_commit",
             Failpoint::BeginAttemptsRejectOnce => "begin_attempts_reject_once",
+            Failpoint::BeginAttemptsAfterCommit => "begin_attempts_after_commit",
+            Failpoint::EndAttemptsAfterCommit => "end_attempts_after_commit",
             Failpoint::OpenTenantsError => "open_tenants_error",
         }
     }

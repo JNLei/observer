@@ -255,7 +255,23 @@ where
     panic!("wait_for timed out after {timeout:?}");
 }
 
+/// Durable drain: no intent and no unsettled row remains in the logs signal.
+fn durably_drained(app: &Arc<App>) -> bool {
+    app.logs().attempts().unwrap().is_empty()
+        && app
+            .logs()
+            .read(0, usize::MAX)
+            .unwrap()
+            .iter()
+            .all(|r| r.outcome.is_some())
+}
+
 /// Wait until `attempts()` is empty, returning the elapsed time since `start`.
+///
+/// An empty attempt set is **capacity returned**, not drained: between two
+/// commit-drop batches the signal outage/probing cycle leaves `|attempts| == 0`
+/// while rows are still open (`test_066_transient_empty_is_not_drained`). Use
+/// [`durably_drained`] plus exact delivery counts before shutdown.
 async fn wait_empty(app: &Arc<App>, start: Instant, bound: Duration) -> Duration {
     loop {
         let n = app.logs().attempts().unwrap().len();
@@ -335,6 +351,14 @@ async fn test_066_in_process_attempt_probe() {
     // Chaos phase: hang heads orphan (abort at 300 ms, redispatch, repeat) and
     // commit-drop batches commit with a lost reply, filling the orphan budget.
     tokio::time::sleep(Duration::from_secs(3)).await;
+    // Isolation: the commit-drop tenants kept progressing while every hang
+    // tenant was saturating its orphan share.
+    let c1_chaos = sink.deliveries_for("c1").await;
+    let c2_chaos = sink.deliveries_for("c2").await;
+    assert!(
+        c1_chaos >= 1 && c2_chaos >= 1,
+        "commit-drop tenants starved during chaos: c1={c1_chaos} c2={c2_chaos}"
+    );
 
     // Intake isolation: intake on both signals keeps returning 200 while
     // orphans are outstanding (3 extra logs to the hang tenant, 3 spans to a
@@ -369,6 +393,27 @@ async fn test_066_in_process_attempt_probe() {
     )
     .await;
     let recovery = wait_empty(&app, t_ok, RECOVERY_BOUND).await;
+    // Diagnostic only: what the old oracle (shutdown at the first empty
+    // attempt set) would have seen for the commit-drop tenants.
+    let c1_at_empty = sink.deliveries_for("c1").await;
+    let c2_at_empty = sink.deliveries_for("c2").await;
+
+    // Bounded actual completion: every tenant's exact delivery count, then a
+    // durable drain (no intent, no unsettled row), before shutdown. An empty
+    // attempt set alone does not imply this (see `wait_empty`).
+    wait_for(
+        || async {
+            sink.deliveries_for("c1").await == C_TOTAL
+                && sink.deliveries_for("c2").await == C_TOTAL
+                && sink.deliveries_for("alpha").await == ALPHA_TOTAL + 3
+                && sink.deliveries_for("h1").await == H_TOTAL
+                && sink.deliveries_for("h2").await == H_TOTAL
+                && sink.deliveries_for("h3").await == H_TOTAL
+        },
+        Duration::from_secs(10),
+    )
+    .await;
+    wait_for(|| async { durably_drained(&app) }, Duration::from_secs(5)).await;
     let capacity_returned = app.logs().attempts().unwrap().is_empty();
     assert!(capacity_returned);
 
@@ -450,7 +495,8 @@ async fn test_066_in_process_attempt_probe() {
     eprintln!(
         "TEST-066 measurements: total_attempts={} hang_aborts={} committed_lost={} \
          distinct_delivered={} left={} left_clean={} left_late={} left_absent={} \
-         overlap={} duplicates={} recovery={recovery:?}",
+         overlap={} duplicates={} recovery={recovery:?} \
+         c_chaos=({c1_chaos},{c2_chaos}) c_at_first_empty=({c1_at_empty},{c2_at_empty})",
         m.total_attempts,
         m.hang_aborts,
         m.committed_lost,
@@ -461,6 +507,93 @@ async fn test_066_in_process_attempt_probe() {
         m.left_absent_terminal,
         m.overlap_pairs,
         m.duplicates,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// TEST-066 oracle diagnosis (controlled schedule): an empty durable attempt set
+// is NOT a drain. One commit-drop tenant on a single lane: each lost reply puts
+// the signal in outage (growing backoff), the probe settles the committed
+// attempt, and the next row is only dispatched when the outage expires — so
+// `|attempts| == 0` while rows are still open. The old TEST-066 oracle (shut
+// down at the first empty set after the hang tenant recovered) therefore
+// observed incomplete commit-drop counts under load (the 24 vs 25 failure).
+// The consumer still completes every row exactly once within a bound.
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn test_066_transient_empty_is_not_drained() {
+    const ROWS: usize = 5;
+    let dir = TempDir::new();
+    let p = provision(&dir.0, Capture::Full);
+    let (port, app) = spawn(&dir.0, Config::default()).await;
+    let sink = AttemptSink::spawn().await;
+    sink.set_mode("alpha", SinkMode::CommitThenDropReply).await;
+    let mut seq = 0u64;
+    ingest_n(port, &p.token, ROWS as u64, &mut seq);
+
+    let probe_addr: SocketAddr = format!("127.0.0.1:{}", sink.probe_port()).parse().unwrap();
+    let mut cfg = probe_cfg(probe_addr);
+    // Controlled schedule: the outage backoff grows 50 → 100 → 200 → 400 ms,
+    // so each inter-batch gap with no durable intent is ≥ tens of ms.
+    cfg.backoff_min = Duration::from_millis(50);
+    cfg.backoff_max = Duration::from_millis(1000);
+    let url = format!("http://127.0.0.1:{}/v1/logs", sink.http_port());
+    let (tx, rx) = watch::channel(false);
+    let consumer = tokio::spawn(consumer::run(
+        Signal::Logs,
+        app.logs().clone(),
+        app.authority().clone(),
+        url,
+        cfg,
+        rx,
+    ));
+
+    // Old oracle: after a first delivery, the first empty attempt set.
+    wait_for(
+        || async { sink.deliveries_for("alpha").await >= 1 },
+        Duration::from_secs(5),
+    )
+    .await;
+    wait_empty(&app, Instant::now(), Duration::from_secs(5)).await;
+    // Read after the empty observation (deliveries are monotonic, so the count
+    // at the empty instant is at most this).
+    let delivered_at_empty = sink.deliveries_for("alpha").await;
+    let open_rows_at_empty = app
+        .logs()
+        .read(0, usize::MAX)
+        .unwrap()
+        .iter()
+        .filter(|r| r.outcome.is_none())
+        .count();
+    assert!(
+        delivered_at_empty < ROWS,
+        "schedule did not reproduce a transient empty set ({delivered_at_empty}/{ROWS})"
+    );
+    assert!(
+        open_rows_at_empty >= 1,
+        "an empty attempt set with incomplete deliveries must still hold open rows"
+    );
+
+    // New oracle: bounded actual completion with exact counts, then a durable
+    // drain before shutdown.
+    wait_for(
+        || async { sink.deliveries_for("alpha").await == ROWS },
+        Duration::from_secs(10),
+    )
+    .await;
+    wait_for(|| async { durably_drained(&app) }, Duration::from_secs(5)).await;
+    let _ = tx.send(true);
+    let stats = consumer.await.unwrap();
+    assert_eq!(stats.faulted, 0);
+    // One physical attempt per row: no committed retry, no duplicate.
+    assert_eq!(sink.attempts_for("alpha").await, ROWS);
+    let snap = sink.snapshot().await;
+    assert_eq!(snap.delivered.len(), ROWS);
+    assert!(snap.delivered.values().all(|v| v.len() == 1));
+    eprintln!(
+        "TEST-066 oracle diagnosis: delivered_at_first_empty={delivered_at_empty}/{ROWS} \
+         open_rows_at_first_empty={open_rows_at_empty}"
     );
 }
 

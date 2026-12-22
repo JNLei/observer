@@ -191,6 +191,27 @@ pub enum RegistryBinding {
     Mismatch,
 }
 
+/// Durable attempt-accounting mode recorded in `meta` (S6c).
+///
+/// `None` (no meta row) is the pre-S6c default and means "header-less work may
+/// exist": a `Probe` run that has never fenced the sink. `Probe` is recorded
+/// only after a matching `hello` plus a `resolve legacy` returning `open == 0`
+/// fences header-less work. `Legacy` is an explicit record of the legacy
+/// default (only ever written by tests; a legacy run clears the key instead).
+///
+/// **Mixed-version rollback limitation.** A pre-S6c (S6b) build, run in legacy
+/// mode, does not clear this key. If S6c runs in Probe mode, then S6b runs in
+/// legacy mode, then S6c runs in Probe mode again, the second S6c run sees the
+/// `Probe` key and skips the fence — header-less work could still be open, so a
+/// concurrent attempt is possible. S6b was never released standalone, so this
+/// is a documented limitation rather than a format bump (which would make the
+/// S6b binary refuse the file).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttemptMode {
+    Legacy,
+    Probe,
+}
+
 /// Durability class of an [`IngestLog`] implementation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DurabilityClass {
@@ -708,6 +729,22 @@ pub trait IngestLog: Send + Sync {
     /// later "never seen" answer must not be trusted (a wiped sink database),
     /// so the caller keeps the charge rather than releasing it.
     fn bind_attempt_registry(&self, id: [u8; 16]) -> Result<RegistryBinding>;
+
+    /// Read the durable attempt-accounting mode (S6c). `None` means no mode has
+    /// been recorded (the pre-S6c default; header-less work may exist). An
+    /// unknown stored value is [`ErrorKind::Corrupt`].
+    fn attempt_mode(&self) -> Result<Option<AttemptMode>>;
+
+    /// Durably record (or clear) the attempt-accounting mode (S6c). `None`
+    /// clears the key, returning the log to the legacy default. A probe run
+    /// writes `Probe` only once the sink's legacy fence reports `open == 0`; a
+    /// legacy run over a probe-used log clears the key before its first send.
+    fn set_attempt_mode(&self, mode: Option<AttemptMode>) -> Result<()>;
+
+    /// Read the bound sink registry ID, if any. `None` means no registry was
+    /// bound yet (the next `hello` returns [`RegistryBinding::Bound`]).
+    /// Read-only; never writes.
+    fn attempt_registry(&self) -> Result<Option<[u8; 16]>>;
 
     /// The durability class this implementation provides.
     fn durability_class(&self) -> DurabilityClass;
