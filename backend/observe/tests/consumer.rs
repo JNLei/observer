@@ -59,6 +59,9 @@ enum SinkMode {
     /// first request — a store-wide outage for a single tenant — then drop
     /// every later request (the half-open probe becomes ambiguous).
     Serve503ThenDrop,
+    /// Commit-then-withhold ([`RoutingSink`] only): record the 200, then never
+    /// reply; the connection stays open until the consumer gives up on it.
+    WithholdReply,
 }
 
 struct FakeSink {
@@ -221,6 +224,7 @@ async fn spawn_sink() -> FakeSink {
                     // the single-mode fake sink serves the 503 it would give
                     // on the first request.
                     SinkMode::Serve503ThenDrop => (503, None, Vec::new()),
+                    SinkMode::WithholdReply => unreachable!("RoutingSink only"),
                 };
                 let _ = write_response(&mut stream, status, retry_after, &resp).await;
             });
@@ -1908,7 +1912,12 @@ async fn spawn_routing_sink() -> RoutingSink {
                             .or_insert(1);
                     }
                 }
-                let _ = write_response(&mut stream, status, retry_after, &resp).await;
+                if mode == SinkMode::WithholdReply {
+                    // Committed above; the only way out is the peer closing.
+                    let _ = stream.read(&mut [0u8; 1]).await;
+                } else {
+                    let _ = write_response(&mut stream, status, retry_after, &resp).await;
+                }
                 c.fetch_sub(1, Ordering::SeqCst);
                 let mut cur_map = tif.lock().await;
                 if let Some(cur) = cur_map.get_mut(&tenant) {
@@ -3881,65 +3890,183 @@ async fn s1_deferral_survives_repeated_probes() {
     }
 }
 
-/// T9: a restart during the deferral loses the in-memory gate (E7); the fresh
-/// consumer re-discovers the floor at the high-water mark and, on a healthy
-/// sink, drains every row exactly once (no loss, no duplicate).
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn s1_restart_during_deferral_reopens_and_drains() {
-    let dir = TempDir::new();
-    let p = provision(&dir.0, Capture::Full);
-    let (port, app) = spawn(&dir.0, Config::default()).await;
-    let sink = spawn_routing_sink().await;
-    sink.set_batch_mode(1, SinkMode::Serve503NoRetry).await;
-    ingest_one(port, &p.token, 1);
-
-    let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
-    // First consumer: single-lane outage, then a live-lane deferral.
-    {
-        let (tx, rx) = watch::channel(false);
-        let handle = tokio::spawn(consumer::run(
-            Signal::Logs,
-            app.logs().clone(),
-            app.authority().clone(),
-            url.clone(),
-            s4c_cfg(4),
-            rx,
-        ));
-        wait_attempted(&sink, 1, 10).await;
-        ingest_one(port, &p.token, 2);
-        ingest_one(port, &p.token, 3);
-        wait_delivered(&sink, 2, 15).await;
-        let _ = tx.send(true);
-        let _ = handle.await.unwrap();
+/// Restart config (T9): a reply deadline long enough that a slow test host
+/// cannot turn a delivered reply into a timeout, which may legally duplicate.
+fn s1_restart_cfg() -> ConsumerConfig {
+    ConsumerConfig {
+        request_timeout: Duration::from_secs(5),
+        ..s4c_cfg(4)
     }
+}
 
-    // Reopen on a healthy sink: the head now succeeds.
-    sink.clear_batch_mode(1).await;
+type RunningConsumer = (watch::Sender<bool>, tokio::task::JoinHandle<ConsumerStats>);
+
+fn spawn_s1_restart(app: &Arc<App>, sink: &RoutingSink) -> RunningConsumer {
     let (tx, rx) = watch::channel(false);
     let handle = tokio::spawn(consumer::run(
         Signal::Logs,
         app.logs().clone(),
         app.authority().clone(),
-        url,
-        s4c_cfg(4),
+        format!("http://127.0.0.1:{}/v1/logs", sink.port),
+        s1_restart_cfg(),
         rx,
     ));
-    let deadline = std::time::Instant::now() + Duration::from_secs(15);
-    while !drained(app.logs().as_ref()) && std::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    let _ = tx.send(true);
-    let _stats = handle.await.unwrap();
+    (tx, handle)
+}
 
-    assert!(drained(app.logs().as_ref()), "reopen drains");
-    assert_eq!(
-        sink.delivered_seqs().await,
-        vec![1, 2, 3],
-        "every row delivered exactly once across restart"
-    );
-    for s in 1..=3u64 {
-        assert_eq!(sink.delivered_count(s).await, 1, "seq {s} delivered once");
+/// Request shutdown and join. The bound allows a stop that waits out one full
+/// request timeout; how fast the consumer stops is not asserted.
+async fn stop_s1_restart((tx, handle): RunningConsumer) -> ConsumerStats {
+    let _ = tx.send(true);
+    let bound = s1_restart_cfg().request_timeout + Duration::from_secs(10);
+    tokio::time::timeout(bound, handle)
+        .await
+        .expect("consumer stops within its bound")
+        .unwrap()
+}
+
+/// Wait until the retained rows are exactly `seqs`. A settled success deletes
+/// its row, so absence is durable settlement, not merely the sink's 200.
+async fn wait_retained(app: &Arc<App>, seqs: &[i64], secs: u64) {
+    let retained = || -> Vec<i64> {
+        let rows = app.logs().read(0, usize::MAX).unwrap();
+        rows.iter().map(|b| b.tenant_seq).collect()
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(secs);
+    while retained() != seqs && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    assert_eq!(retained(), seqs, "retained rows within {secs}s");
+}
+
+/// Wait until seq 1, the only row, has put the signal in a single-lane outage.
+/// A tenant has one send in flight, so a second attempt proves the first 503
+/// was handled while no other row (hence no other lane) was open.
+async fn wait_single_lane_outage(sink: &RoutingSink, secs: u64) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(secs);
+    while sink.attempts("alpha").await < 2 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(sink.attempts("alpha").await >= 2, "seq 1 was not re-probed");
+    assert_eq!(sink.attempted_seqs().await, vec![1]);
+}
+
+/// Per-seq 200 counts for seqs 1..=3 at one sink.
+async fn delivered_counts(sink: &RoutingSink) -> [usize; 3] {
+    [
+        sink.delivered_count(1).await,
+        sink.delivered_count(2).await,
+        sink.delivered_count(3).await,
+    ]
+}
+
+/// Record IDs of every request that carried `seq`, in arrival order.
+async fn record_ids(sink: &RoutingSink, seq: u64) -> Vec<String> {
+    let bodies = sink.received().await;
+    bodies
+        .iter()
+        .filter(|b| seq_of_request(b) == Some(seq))
+        .map(|b| record_id_of_request(b).expect("stamped record ID"))
+        .collect()
+}
+
+/// T9: a restart during the deferral loses the in-memory gate (E7); the fresh
+/// consumer re-discovers the floor at the high-water mark and, on a healthy
+/// sink, drains every row exactly once (no loss, no duplicate).
+///
+/// Each run has its own sink. The first never stops refusing seq 1, so a
+/// request abandoned by the stop cannot be answered 200 after the restart, and
+/// every delivery is attributed to one run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s1_restart_during_deferral_reopens_and_drains() {
+    let dir = TempDir::new();
+    let p = provision(&dir.0, Capture::Full);
+    let (port, app) = spawn(&dir.0, Config::default()).await;
+    let first = spawn_routing_sink().await;
+    first.set_batch_mode(1, SinkMode::Serve503NoRetry).await;
+    ingest_one(port, &p.token, 1);
+
+    // First consumer: seq 1 opens a single-lane outage, then seq 2 recovers it
+    // through the live lane. The recovery is decided before seq 2 is settled,
+    // so its durable settlement with seq 1 still open proves the deferral.
+    let run = spawn_s1_restart(&app, &first);
+    wait_single_lane_outage(&first, 10).await;
+    ingest_one(port, &p.token, 2);
+    wait_retained(&app, &[1], 15).await;
+    let stats = stop_s1_restart(run).await;
+    assert_eq!(stats.retired, 1, "only seq 2 settled: {stats:?}");
+    assert_eq!(delivered_counts(&first).await, [0, 1, 0], "first run");
+
+    // The witness never resolved, so the deferral was still held at the stop.
+    let rows = app.logs().read(0, usize::MAX).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].tenant_seq, 1);
+    assert_eq!(rows[0].state, BatchState::Pending);
+    assert_eq!(rows[0].outcome, None);
+
+    // Admitted with no consumer running, so the first stop cannot race it.
+    ingest_one(port, &p.token, 3);
+
+    // Reopen on a healthy sink: the head now succeeds.
+    let second = spawn_routing_sink().await;
+    let run = spawn_s1_restart(&app, &second);
+    wait_retained(&app, &[], 15).await;
+    let stats = stop_s1_restart(run).await;
+    assert_eq!(stats.retired, 2, "seqs 1 and 3 settled: {stats:?}");
+    assert_eq!(stats.quarantined, 0);
+
+    assert_eq!(delivered_counts(&first).await, [0, 1, 0], "first run");
+    assert_eq!(delivered_counts(&second).await, [1, 0, 1], "second run");
+}
+
+/// T9 control: a sink commit whose reply never arrives before the stop leaves
+/// the row unsettled, so Legacy mode must replay it (at-least-once). Only that
+/// row repeats, under the same record ID, and nothing is lost. This also shows
+/// that T9's exact counts do detect a duplicate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s1_restart_replays_only_the_committed_unsettled_row() {
+    let dir = TempDir::new();
+    let p = provision(&dir.0, Capture::Full);
+    let (port, app) = spawn(&dir.0, Config::default()).await;
+    let first = spawn_routing_sink().await;
+    first.set_batch_mode(1, SinkMode::Serve503NoRetry).await;
+    first.set_batch_mode(2, SinkMode::WithholdReply).await;
+    ingest_one(port, &p.token, 1);
+
+    let run = spawn_s1_restart(&app, &first);
+    wait_single_lane_outage(&first, 10).await;
+    ingest_one(port, &p.token, 2);
+    wait_delivered(&first, 2, 15).await;
+    // The reply stays unavailable through the whole stop, however long it takes.
+    let stats = stop_s1_restart(run).await;
+    assert_eq!(stats.retired, 0, "nothing settled: {stats:?}");
+    assert_eq!(delivered_counts(&first).await, [0, 1, 0], "first run");
+
+    // Durable evidence before the restart: seq 2 is committed at the sink but
+    // still pending here. Its ambiguity flags are deliberately not asserted.
+    let rows = app.logs().read(0, usize::MAX).unwrap();
+    let seqs: Vec<_> = rows.iter().map(|b| b.tenant_seq).collect();
+    assert_eq!(seqs, [1, 2]);
+    for b in &rows {
+        assert_eq!(b.state, BatchState::Pending, "seq {}", b.tenant_seq);
+        assert_eq!(b.outcome, None, "seq {}", b.tenant_seq);
+    }
+
+    ingest_one(port, &p.token, 3);
+
+    let second = spawn_routing_sink().await;
+    let run = spawn_s1_restart(&app, &second);
+    wait_retained(&app, &[], 15).await;
+    let stats = stop_s1_restart(run).await;
+    assert_eq!(stats.retired, 3, "every row settled: {stats:?}");
+    assert_eq!(stats.quarantined, 0);
+
+    // Totals across the restart are exactly 1/2/1.
+    assert_eq!(delivered_counts(&first).await, [0, 1, 0], "first run");
+    assert_eq!(delivered_counts(&second).await, [1, 1, 1], "second run");
+    let original = record_ids(&first, 2).await;
+    assert_eq!(original.len(), 1, "one send of seq 2 before the stop");
+    assert_eq!(record_ids(&second, 2).await, original, "same record ID");
 }
 
 /// T10: a lost reply on the witness never quarantines (ambiguity is never
