@@ -19,7 +19,8 @@ use std::time::{Duration, Instant};
 use common::attempt_sink::{AttemptSink, SinkMode};
 use common::*;
 use observer_ingest_log::{
-    IngestLog, FLAG_AMBIGUOUS_ATTEMPT, FLAG_POSSIBLY_IN_SINK, FLAG_REVOKED_AFTER_DISPATCH,
+    AttemptMode, IngestLog, FLAG_AMBIGUOUS_ATTEMPT, FLAG_POSSIBLY_IN_SINK,
+    FLAG_REVOKED_AFTER_DISPATCH,
 };
 use observer_observe::{
     authority::{Action, Capture, CredentialConfig, Key, TenantConfig},
@@ -43,6 +44,23 @@ fn probe_cfg(probe_addr: SocketAddr) -> ConsumerConfig {
         probe_timeout: Duration::from_millis(100),
         orphan_max: 8,
         orphan_per_tenant_max: 2,
+        ..Default::default()
+    }
+}
+
+/// Header-less (legacy) consumer config for the S6c fence regression. The
+/// attempt header is absent (`Legacy`), but `stamp_identity` is on so the sink
+/// can route the request to its per-tenant mode and record the delivery.
+fn legacy_cfg() -> ConsumerConfig {
+    ConsumerConfig {
+        poll_interval: Duration::from_millis(2),
+        backoff_min: Duration::from_millis(2),
+        backoff_max: Duration::from_millis(40),
+        // Long enough that the header-less request stays in flight (held open
+        // at the sink) without a timeout retry while the test observes it.
+        request_timeout: Duration::from_secs(10),
+        stamp_identity: true,
+        attempt_accounting: AttemptAccounting::Legacy,
         ..Default::default()
     }
 }
@@ -904,4 +922,132 @@ async fn correct_consumer_committed_no_violation() {
 async fn correct_consumer_open_no_violation() {
     let v = run_control(None, SinkMode::HoldOpen, true).await;
     assert_eq!(v, HashSet::new(), "clean open fixture: {v:?}");
+}
+
+// ---------------------------------------------------------------------------
+// S6c legacy fence regression (blocker 2): a probe start must fence whenever
+// the durable mode is not `Probe` — a missing key (pre-S6c) AND an explicit
+// `Legacy` key both mean header-less work may still be open. A held header-less
+// handler gates headered dispatch and mode promotion until it is released.
+// ---------------------------------------------------------------------------
+
+/// Drive one fence case: `stored_mode` is the durable attempt mode at probe
+/// start (`Some(Legacy)` or `None`). Asserts the fence is actually reached,
+/// no headered dispatch or mode promotion while a header-less handler is open,
+/// and that release promotes the mode durably to `Probe` before the one
+/// headered dispatch.
+async fn assert_fence_holds_until_release(stored_mode: Option<AttemptMode>) {
+    let dir = TempDir::new();
+    let p = provision(&dir.0, Capture::Full);
+    let (port, app) = spawn(&dir.0, Config::default()).await;
+    let sink = AttemptSink::spawn().await;
+    sink.set_mode("alpha", SinkMode::HoldOpen).await;
+
+    // One open row for alpha. A legacy consumer sends it header-less and the
+    // sink holds that handler open (pre-fence legacy work still in flight).
+    let mut seq = 0u64;
+    ingest_n(port, &p.token, 1, &mut seq);
+
+    let url = format!("http://127.0.0.1:{}/v1/logs", sink.http_port());
+    {
+        let (tx, handle) = spawn_consumer(&app, url.clone(), legacy_cfg());
+        wait_for(
+            || async { sink.legacy_open().await == 1 },
+            Duration::from_secs(5),
+        )
+        .await;
+        let _ = tx.send(true);
+        let _ = handle.await.unwrap();
+    }
+    assert_eq!(
+        sink.legacy_open().await,
+        1,
+        "header-less handler still open"
+    );
+
+    // Record the durable mode exactly as this case requires.
+    app.logs().set_attempt_mode(stored_mode).unwrap();
+
+    // A probe consumer must fence and must not dispatch (headered) or promote
+    // the mode while the header-less handler is still open.
+    let probe_addr: SocketAddr = format!("127.0.0.1:{}", sink.probe_port()).parse().unwrap();
+    let (tx, handle) = spawn_consumer(&app, url.clone(), probe_cfg(probe_addr));
+    wait_for(
+        || async { sink.legacy_fenced().await },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    // Bounded negative window: while the header-less handler is open, no
+    // headered dispatch and no mode promotion.
+    let deadline = Instant::now() + Duration::from_millis(300);
+    while Instant::now() < deadline {
+        assert_eq!(
+            sink.attempts_for("alpha").await,
+            0,
+            "headered dispatch while header-less work is open"
+        );
+        assert_eq!(
+            app.logs().attempt_mode().unwrap(),
+            stored_mode,
+            "mode promoted before the header-less handler was released"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        sink.legacy_open().await,
+        1,
+        "handler still open before release"
+    );
+
+    // Let the subsequent headered dispatch complete: the held handler already
+    // captured its own mode, so this only affects new requests.
+    sink.set_mode("alpha", SinkMode::Ok).await;
+
+    // Release the handler: the fence clears only after the mode is durably
+    // recorded as Probe, then the open row is dispatched headered exactly once.
+    sink.release_hold_open();
+
+    // The first time a headered attempt appears, the mode must already be
+    // durably Probe — dispatch is never allowed to precede the promotion.
+    let dispatch_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let mode = app.logs().attempt_mode().unwrap();
+        let attempts = sink.attempts_for("alpha").await;
+        if attempts > 0 {
+            assert_eq!(
+                mode,
+                Some(AttemptMode::Probe),
+                "headered dispatch before the durable Probe mode"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < dispatch_deadline,
+            "no headered dispatch after release"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    wait_for(
+        || async { app.logs().attempts().unwrap().is_empty() },
+        Duration::from_secs(5),
+    )
+    .await;
+    let _ = tx.send(true);
+    let stats = handle.await.unwrap();
+    assert_eq!(
+        stats.dispatched, 1,
+        "exactly one headered dispatch after release"
+    );
+    assert_eq!(sink.attempts_for("alpha").await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn legacy_fence_gates_on_explicit_stored_legacy() {
+    assert_fence_holds_until_release(Some(AttemptMode::Legacy)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn legacy_fence_gates_on_missing_mode() {
+    assert_fence_holds_until_release(None).await;
 }

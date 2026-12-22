@@ -465,10 +465,11 @@ pub async fn run(
                 }
             }
         }
-        // §3.2: no durable mode key means header-less work may exist → fence
-        // until `resolve legacy` reports `open == 0` and the mode is durably
-        // recorded.
-        sched.legacy_fence_pending = durable_mode.is_none();
+        // §3.2: only a durably recorded `Probe` mode proves the sink was fenced.
+        // A missing key (pre-S6c) and an explicit `Legacy` key both mean
+        // header-less work may still be open → fence until `resolve legacy`
+        // reports `open == 0` and the mode is durably upgraded to `Probe`.
+        sched.legacy_fence_pending = durable_mode != Some(AttemptMode::Probe);
 
         // §3.3/§3.4: reconcile every prior intent to its exact row and admit
         // the charges in ascending position order, before the loop. The
@@ -1421,12 +1422,13 @@ struct Sched {
     /// A successful `hello` bound this epoch's registry (`true` once done).
     /// Cleared on a registry-id mismatch, which blocks fresh dispatch.
     hello_done: bool,
-    /// The durable `attempt_mode` key was absent at probe start, so header-less
-    /// work may still be open at the sink: no dispatch until a matching hello
-    /// plus `resolve legacy` reports `open == 0` and the mode is durably
-    /// recorded (S6c legacy fence). The sink-side fence is **permanent per
-    /// registry**: a later legacy reopen against a fenced sink stalls safely
-    /// (its header-less requests are refused), and lifting it belongs to S6e.
+    /// The durable `attempt_mode` key was not `Probe` at probe start, so
+    /// header-less work may still be open at the sink: no dispatch until a
+    /// matching hello plus `resolve legacy` reports `open == 0` and the mode is
+    /// durably upgraded to `Probe` (S6c legacy fence). The sink-side fence is
+    /// **permanent per registry**: a later legacy reopen against a fenced sink
+    /// stalls safely (its header-less requests are refused), and lifting it
+    /// belongs to S6e.
     legacy_fence_pending: bool,
     /// The in-flight probe (control-socket) call, if any; at most one.
     probe_in_flight: Option<oneshot::Receiver<ProbeReply>>,
