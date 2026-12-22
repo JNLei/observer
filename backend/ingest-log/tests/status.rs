@@ -588,12 +588,28 @@ fn mid_snapshot_settle_is_consistent() {
 
 /// D8: while every row has an intent and rows settle in order, each snapshot
 /// satisfies `indexed + attempts_outstanding == committed`.
+///
+/// A failure on either side ends the test with its own error: the writer stops
+/// the reader through a drop guard, so also while unwinding, and a reader that
+/// fails disconnects the channel the writer waits on.
 #[test]
 fn concurrent_settle_invariant() {
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::{channel, RecvTimeoutError};
     use std::time::{Duration, Instant};
 
+    /// Tells the reader to finish when dropped. `thread::scope` joins the
+    /// reader even when the writer panics, so a plain store after the settle
+    /// loop would be skipped and the join would never return.
+    struct StopOnDrop<'a>(&'a AtomicBool);
+    impl Drop for StopOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
     const ROWS: usize = 64;
+    const HALF: u64 = ROWS as u64 / 2;
     let dir = common::temp_dir("status-att-concurrent");
     let log = common::open(&dir, "c");
     let rows: Vec<Appended> = (0..ROWS).map(|t| append(&log, 1, 1, t as u8)).collect();
@@ -601,9 +617,11 @@ fn concurrent_settle_invariant() {
     begin(&log, &group, ROWS).unwrap();
 
     let done = AtomicBool::new(false);
-    let reads = AtomicU64::new(0);
     let seen = std::thread::scope(|scope| {
-        let reader = scope.spawn(|| {
+        let stop = StopOnDrop(&done);
+        let (observed, observations) = channel();
+        let (log, done) = (&log, &done);
+        let reader = scope.spawn(move || {
             let mut seen = std::collections::BTreeSet::new();
             loop {
                 let last = done.load(Ordering::SeqCst);
@@ -615,32 +633,37 @@ fn concurrent_settle_invariant() {
                     "mixed snapshot"
                 );
                 seen.insert(s.attempts_outstanding);
-                reads.fetch_add(1, Ordering::SeqCst);
+                // The writer may already have stopped listening.
+                let _ = observed.send(s.attempts_outstanding);
                 if last {
                     return seen;
                 }
             }
         });
-        for (i, a) in rows.iter().enumerate() {
-            if i == ROWS / 2 {
-                // Hold the halfway state until one whole read has started and
-                // finished in it (two completions), so an intermediate value
-                // is always observed.
-                let from = reads.load(Ordering::SeqCst);
+        'settle: for (i, a) in rows.iter().enumerate() {
+            if i as u64 == HALF {
+                // Hold the halfway state until the reader reports it, so an
+                // intermediate value is always observed.
                 let deadline = Instant::now() + Duration::from_secs(5);
-                while reads.load(Ordering::SeqCst) < from + 2 {
-                    if reader.is_finished() || Instant::now() > deadline {
-                        break;
+                loop {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    match observations.recv_timeout(left) {
+                        Ok(HALF) => break,
+                        Ok(_) => {}
+                        Err(RecvTimeoutError::Timeout) => panic!("halfway state never observed"),
+                        // The reader failed: join it below for its error.
+                        Err(RecvTimeoutError::Disconnected) => break 'settle,
                     }
-                    std::thread::sleep(Duration::from_millis(1));
                 }
             }
-            settle_attempt(&log, a).unwrap();
+            settle_attempt(log, a).unwrap();
         }
-        done.store(true, Ordering::SeqCst);
-        reader.join().unwrap()
+        drop(stop);
+        reader
+            .join()
+            .unwrap_or_else(|e| std::panic::resume_unwind(e))
     });
-    assert!(seen.contains(&(ROWS as u64 / 2)), "no intermediate read");
+    assert!(seen.contains(&HALF), "no intermediate read");
     assert!(seen.contains(&0), "final state read");
     common::cleanup(&dir);
 }

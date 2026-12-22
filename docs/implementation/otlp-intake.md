@@ -10,11 +10,22 @@ in `backend/observe`. Reviewed base: `91bd38bf9d909143e8e4a8a3fbc6e971df315d57`.
 capture/redaction, durable commit to per-signal logs, and OTLP
 success/partial/4xx/429/503 replies.
 
-**Explicitly not here (I4):** no positions/watermarks status API, no
-`indexed`/`queryable` positions, no recorded per-record dispositions, no
-orphan budget and no per-tenant fairness scheduling. A `200` means *durably
-committed to the local ingest log*; delivery to a configured sink is the
-asynchronous I3b consumer's job, never the ACK's.
+**Not part of I3a intake (I4):** recorded per-record dispositions, the orphan
+budget and per-tenant fairness scheduling. A `200` means *durably committed to
+the local ingest log*; delivery to a configured sink is the asynchronous I3b
+consumer's job, never the ACK's.
+
+**Positions** are reported separately by `GET /v1/status`, per signal and for
+the authenticated tenant only: `committed`, `indexed` and `queryable`. They have
+limits:
+
+- `indexed` means no open batch remains at or below it. Quarantined and held
+  batches do not stop it, so it is not proof of delivery; read it with
+  `completeness` and the `quarantined` and `held` counts.
+- `queryable` is `null` with basis `"unknown"` unless a configured sink is
+  explicitly declared synchronously visible. The declaration is not verified.
+- `upstream_coverage` is always `"unknown"`: positions say nothing about data
+  that producers never sent.
 
 ## Sink consumer (P1 I3b)
 
@@ -192,9 +203,9 @@ exactly (`application/json`), so `application/json; charset=utf-8` is a 415.
 
 ## Backlog
 
-- I4: async consumer, checkpoint/replay, positions
-  (`committed`/`indexed`/`queryable`), per-record dispositions, orphan budget,
-  fairness.
+- I4: async consumer, checkpoint/replay, per-record dispositions, orphan budget,
+  fairness. `GET /v1/status` already reports positions, but their acceptance
+  validation is still outstanding (see Tests).
 - Detached payloads (large values), per TEST-063, are not implemented.
 
 ## Tests (local-only, synthetic fixtures)
@@ -243,7 +254,9 @@ host fault injection, disk fill, real data or untrusted network exposure.
 
 **Outstanding (I4):** TEST-058 (store outage/backlog drain), TEST-060/061
 (positions/duplicates), TEST-057 throughput. `TEST-057` must additionally
-account for I2's separate maintenance syncs later.
+account for I2's separate maintenance syncs later. For TEST-060, `consumer.rs`
+samples `GET /v1/status` in-process against a synthetic sink; that is partial
+evidence and does not complete it.
 
 ## No claims
 
