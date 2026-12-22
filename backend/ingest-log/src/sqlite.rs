@@ -145,6 +145,9 @@ const OPEN_TENANTS_SQL: &str =
 /// Read every durable intent in position order (S6a).
 const ATTEMPTS_SELECT_SQL: &str =
     "SELECT pos, batch_id, tenant, epoch, counter, started_ns FROM attempts ORDER BY pos ASC";
+/// Count one tenant's durable intents (S6d). Scoped by tenant only: an intent
+/// on a held row still counts, and the count is never limited.
+const TENANT_ATTEMPTS_SQL: &str = "SELECT COUNT(*) FROM attempts WHERE tenant = ?1";
 /// Per-tenant status aggregate (C15). One statement over retained rows, so the
 /// counts and the completeness bounds come from the same snapshot. `?2` is the
 /// precomputed `indexed` boundary; `delivery_flags & 2` is `possibly_in_sink`
@@ -957,24 +960,7 @@ impl SqliteLog {
     /// Read the durable attempt-accounting mode (S6c). See
     /// [`IngestLog::attempt_mode`].
     pub fn attempt_mode(&self) -> Result<Option<AttemptMode>> {
-        let conn = self.read_connection()?;
-        let existing: Option<String> = conn
-            .query_row(
-                "SELECT value FROM meta WHERE key = 'attempt_mode'",
-                [],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(Error::from_sqlite)?;
-        match existing.as_deref() {
-            None => Ok(None),
-            Some(MODE_PROBE) => Ok(Some(AttemptMode::Probe)),
-            Some(MODE_LEGACY) => Ok(Some(AttemptMode::Legacy)),
-            Some(other) => Err(Error::new(
-                ErrorKind::Corrupt,
-                format!("unknown attempt_mode value {other:?}"),
-            )),
-        }
+        read_attempt_mode(&self.read_connection()?)
     }
 
     /// Durably record (or clear) the attempt-accounting mode (S6c). See
@@ -1307,6 +1293,16 @@ impl IngestLog for SqliteLog {
                 )
                 .map_err(Error::from_sqlite)?;
 
+            failpoint::maybe_trigger(&self.inner.failpoint, Failpoint::StatusMidSnapshot)?;
+
+            // S6d: same connection and transaction as the positions above, so a
+            // concurrent settle is seen entirely or not at all. An error is
+            // propagated, never reported as zero or as an absent mode.
+            let attempts_outstanding: i64 = conn
+                .query_row(TENANT_ATTEMPTS_SQL, params![tenant as i64], |r| r.get(0))
+                .map_err(Error::from_sqlite)?;
+            let attempt_mode = read_attempt_mode(&conn)?;
+
             let age_s = |ns: Option<i64>| {
                 ns.map(|t| (now_ns.saturating_sub(t).max(0) / 1_000_000_000) as u64)
             };
@@ -1336,6 +1332,8 @@ impl IngestLog for SqliteLog {
                 backlog_bytes: agg.backlog_bytes as u64,
                 oldest_unindexed_age_s: age_s(agg.oldest_unindexed_ns),
                 faulted,
+                attempts_outstanding: attempts_outstanding as u64,
+                attempt_mode,
             })
         })();
         // Read-only snapshot: rollback releases the snapshot and never writes.
@@ -1345,6 +1343,28 @@ impl IngestLog for SqliteLog {
 
     fn durability_class(&self) -> DurabilityClass {
         DurabilityClass::LocalSync
+    }
+}
+
+/// Read the durable attempt-accounting mode on `conn`, inside whatever
+/// transaction it has open. An unknown value is [`ErrorKind::Corrupt`].
+fn read_attempt_mode(conn: &Connection) -> Result<Option<AttemptMode>> {
+    let existing: Option<String> = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'attempt_mode'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(Error::from_sqlite)?;
+    match existing.as_deref() {
+        None => Ok(None),
+        Some(MODE_PROBE) => Ok(Some(AttemptMode::Probe)),
+        Some(MODE_LEGACY) => Ok(Some(AttemptMode::Legacy)),
+        Some(other) => Err(Error::new(
+            ErrorKind::Corrupt,
+            format!("unknown attempt_mode value {other:?}"),
+        )),
     }
 }
 

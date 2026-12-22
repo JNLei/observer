@@ -473,6 +473,38 @@ pub fn run_init(dir: &Path) {
 pub fn json_value(r: &Response) -> serde_json::Value {
     serde_json::from_slice(&r.body).unwrap()
 }
+
+/// `GET /v1/status` for one tenant: the `(attempt_evidence,
+/// attempts_outstanding)` pair of `signal`, from a single response (S6d).
+pub fn status_attempts(port: u16, token: &str, signal: &str) -> (String, Option<u64>) {
+    let r = request(
+        port,
+        "GET",
+        "/v1/status",
+        b"",
+        &[("authorization", bearer(token))],
+    );
+    assert_eq!(r.status, 200, "status request");
+    let v = json_value(&r);
+    let s = &v["signals"][signal];
+    let n = &s["attempts_outstanding"];
+    assert!(n.is_null() || n.is_u64(), "integer or null: {n}");
+    (
+        s["attempt_evidence"].as_str().expect("evidence").to_owned(),
+        n.as_u64(),
+    )
+}
+
+/// The pair reported under the durable probe mode.
+pub fn probe_count(n: u64) -> (String, Option<u64>) {
+    ("probe".to_owned(), Some(n))
+}
+
+/// The pair reported when nothing is tracked.
+pub fn untracked() -> (String, Option<u64>) {
+    ("none".to_owned(), None)
+}
+
 pub struct ChildGuard(pub std::process::Child);
 
 impl ChildGuard {

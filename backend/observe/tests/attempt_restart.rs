@@ -192,6 +192,7 @@ async fn cold_probe_down_restarts_are_write_free() {
     committed_unsettled_prior(&app, port, &p.token, &sink, &url, probe_addr, &mut seq).await;
     let prior = app.logs().attempts().unwrap();
     assert_eq!(prior.len(), 1, "one durable committed intent expected");
+    assert_eq!(status_attempts(port, &p.token, "logs"), probe_count(1));
 
     // Bring the probe down and restart three times: each restart loads the
     // intent, charges it in memory and sends nothing.
@@ -199,10 +200,13 @@ async fn cold_probe_down_restarts_are_write_free() {
     for _ in 0..3 {
         let (tx, handle) = spawn_consumer(&app, url.clone(), probe_cfg(probe_addr));
         tokio::time::sleep(Duration::from_millis(200)).await;
+        // S6d: the outage changes neither the evidence nor the count.
+        assert_eq!(status_attempts(port, &p.token, "logs"), probe_count(1));
         let _ = tx.send(true);
         let stats = handle.await.unwrap();
         assert_eq!(stats.dispatched, 0, "no hello: zero dispatch");
         assert_eq!(sink.attempts_for("alpha").await, 1, "no redispatch");
+        assert_eq!(status_attempts(port, &p.token, "logs"), probe_count(1));
     }
 
     // The intent set is byte-equal (never settled, never released), and intake
@@ -351,6 +355,8 @@ async fn registry_wipe_restart_fail_closed() {
     assert_eq!(stats.faulted, 0, "park-free fail-closed");
     assert_eq!(stats.dispatched, 0);
     assert_eq!(app.logs().attempts().unwrap(), prior, "intents byte-equal");
+    // S6d: `probe` is an accounting mode, not a claim the registry matches.
+    assert_eq!(status_attempts(port, &p.token, "logs"), probe_count(1));
     assert_eq!(sink.deliveries_for("alpha").await, 1, "no redispatch");
 }
 
@@ -423,6 +429,16 @@ async fn changed_limits_placement_and_drain() {
     // Before the sink aborts the open attempts: nothing dropped, no fresh send.
     let kept = app.logs().attempts().unwrap();
     assert_eq!(kept, prior, "all 12 intents retained, none dropped");
+    // S6d: status reports every prior charge, above the new limit of 3. The
+    // sink holds all of them open, so the per-tenant snapshots add up.
+    let mut reported = 0;
+    for name in &names {
+        let (evidence, count) = status_attempts(port, &tokens[name], "logs");
+        assert_eq!((evidence.as_str(), count), ("probe", Some(1)), "{name}");
+        reported += count.unwrap();
+    }
+    assert_eq!(reported, 12);
+    assert_eq!(app.logs().attempts().unwrap(), prior, "still quiescent");
     assert_eq!(sink.deliveries_for("alpha").await, 0, "no fresh send yet");
 
     // The sink restarts, aborting all open attempts; they are released and
@@ -447,6 +463,14 @@ async fn changed_limits_placement_and_drain() {
     .await;
     let _ = tx.send(true);
     let stats = handle.await.unwrap();
+
+    for name in &names {
+        assert_eq!(
+            status_attempts(port, &tokens[name], "logs"),
+            probe_count(0),
+            "{name} drained"
+        );
+    }
 
     // Placement: orphan_peak is the 2-slot budget, the rest overflow.
     assert_eq!(stats.orphan_peak, 2, "orphan_peak {}", stats.orphan_peak);
@@ -1166,6 +1190,8 @@ async fn assert_fence_holds_until_release(stored_mode: Option<AttemptMode>) {
         1,
         "handler still open before release"
     );
+    // S6d: a probe consumer whose fence is pending is not yet probe evidence.
+    assert_eq!(status_attempts(port, &p.token, "logs"), untracked());
 
     // Let the subsequent headered dispatch complete: the held handler already
     // captured its own mode, so this only affects new requests.
@@ -1207,6 +1233,7 @@ async fn assert_fence_holds_until_release(stored_mode: Option<AttemptMode>) {
         "exactly one headered dispatch after release"
     );
     assert_eq!(sink.attempts_for("alpha").await, 1);
+    assert_eq!(status_attempts(port, &p.token, "logs"), probe_count(0));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
@@ -1388,6 +1415,7 @@ async fn legacy_start_clears_probe_mode_then_probe_refences() {
     app.logs()
         .set_attempt_mode(Some(AttemptMode::Probe))
         .unwrap();
+    assert_eq!(status_attempts(port, &p.token, "logs"), probe_count(0));
     let url = format!("http://127.0.0.1:{}/v1/logs", sink.http_port());
 
     // Legacy run: the first header-less delivery is only ever observed with the
@@ -1399,6 +1427,7 @@ async fn legacy_start_clears_probe_mode_then_probe_refences() {
         let delivered = sink.snapshot().await.delivered.len();
         if delivered > 0 {
             assert_eq!(mode, None, "legacy send before the mode key was cleared");
+            assert_eq!(status_attempts(port, &p.token, "logs"), untracked());
             break;
         }
         assert!(Instant::now() < deadline, "no legacy delivery");
@@ -1408,6 +1437,7 @@ async fn legacy_start_clears_probe_mode_then_probe_refences() {
     let stats = stop(tx, handle).await;
     assert_eq!(stats.faulted, 0);
     assert_eq!(app.logs().attempt_mode().unwrap(), None);
+    assert_eq!(status_attempts(port, &p.token, "logs"), untracked());
     assert!(!sink.legacy_fenced().await);
 
     // Probe run: the cleared key forces the fence again before any send.
@@ -1420,6 +1450,7 @@ async fn legacy_start_clears_probe_mode_then_probe_refences() {
         if sink.attempts_for("alpha").await > 0 {
             assert!(sink.legacy_fenced().await, "headered send before the fence");
             assert_eq!(mode, Some(AttemptMode::Probe), "headered send before Probe");
+            assert_eq!(status_attempts(port, &p.token, "logs").0, "probe");
             break;
         }
         assert!(Instant::now() < deadline, "no headered send");

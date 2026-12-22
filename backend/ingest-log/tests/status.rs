@@ -7,8 +7,8 @@ mod common;
 use std::path::Path;
 
 use observer_ingest_log::{
-    Appended, Batch, IngestLog, OpenOptions, Settled, Settlement, SqliteLog,
-    FLAG_AMBIGUOUS_ATTEMPT, FLAG_POSSIBLY_IN_SINK,
+    Appended, AttemptId, AttemptIntent, AttemptMode, Batch, ErrorKind, IngestLog, OpenOptions,
+    Settled, Settlement, SqliteLog, FLAG_AMBIGUOUS_ATTEMPT, FLAG_POSSIBLY_IN_SINK,
 };
 
 fn append(log: &SqliteLog, tenant: u64, credential: u64, tag: u8) -> Appended {
@@ -361,5 +361,314 @@ fn legacy_rows_are_partial_held_and_never_unsent() {
     assert_eq!(s.oldest_held_age_s, Some(5));
     assert_eq!(s.backlog_bytes, 16, "only the pending row is open");
     assert!(!s.faulted);
+    common::cleanup(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// S6d: durable attempt counts and mode (D1-D9).
+// ---------------------------------------------------------------------------
+
+/// The attempt id these tests give the row at `position`.
+fn attempt(position: i64) -> AttemptId {
+    AttemptId {
+        epoch: 7,
+        counter: position as u64,
+    }
+}
+
+/// Begin one intent per `(tenant, row)` in a single group.
+fn begin(
+    log: &SqliteLog,
+    rows: &[(u64, &Appended)],
+    max: usize,
+) -> observer_ingest_log::Result<()> {
+    let group: Vec<AttemptIntent> = rows
+        .iter()
+        .map(|(tenant, a)| AttemptIntent {
+            attempt: attempt(a.position),
+            position: a.position,
+            batch_id: a.batch_id,
+            tenant: *tenant,
+        })
+        .collect();
+    log.begin_attempts(&group, max)
+}
+
+fn settle_attempt(log: &SqliteLog, a: &Appended) -> observer_ingest_log::Result<Settled> {
+    log.settle(
+        a.position,
+        &a.batch_id,
+        Settlement::accepted().with_attempt(attempt(a.position)),
+    )
+}
+
+fn outstanding(log: &SqliteLog, tenant: u64) -> u64 {
+    log.tenant_status(tenant, NOW_NS)
+        .unwrap()
+        .attempts_outstanding
+}
+
+/// D1: each tenant sees exactly its own intents.
+#[test]
+fn attempts_scoped_to_tenant() {
+    let dir = common::temp_dir("status-att-scope");
+    let log = common::open(&dir, "a");
+    let a1 = append(&log, 1, 1, 1);
+    let b1 = append(&log, 2, 1, 2);
+    let a2 = append(&log, 1, 1, 3);
+    let _c1 = append(&log, 3, 1, 4);
+    begin(&log, &[(1, &a1), (2, &b1), (1, &a2)], 12).unwrap();
+    assert_eq!(outstanding(&log, 1), 2);
+    assert_eq!(outstanding(&log, 2), 1);
+    assert_eq!(outstanding(&log, 3), 0);
+    assert_eq!(outstanding(&log, 99), 0, "unknown tenant");
+    common::cleanup(&dir);
+}
+
+/// D2: the mode is reported as stored, whatever intents exist.
+#[test]
+fn mode_absent_legacy_probe() {
+    let dir = common::temp_dir("status-att-mode");
+    let log = common::open(&dir, "m");
+    let _a = append(&log, 1, 1, 1);
+    let b = append(&log, 2, 1, 2);
+    begin(&log, &[(2, &b)], 12).unwrap();
+    for mode in [
+        None,
+        Some(AttemptMode::Legacy),
+        Some(AttemptMode::Probe),
+        None,
+    ] {
+        log.set_attempt_mode(mode).unwrap();
+        for (tenant, n) in [(1, 0), (2, 1)] {
+            let s = log.tenant_status(tenant, NOW_NS).unwrap();
+            assert_eq!(s.attempt_mode, mode, "tenant {tenant}");
+            assert_eq!(s.attempts_outstanding, n, "tenant {tenant} {mode:?}");
+        }
+    }
+    common::cleanup(&dir);
+}
+
+/// D3: settle and end each release exactly one; a refused settle none.
+#[test]
+fn settle_and_end_release_count() {
+    let dir = common::temp_dir("status-att-release");
+    let log = common::open(&dir, "r");
+    let a1 = append(&log, 1, 1, 1);
+    let a2 = append(&log, 1, 1, 2);
+    let a3 = append(&log, 1, 1, 3);
+    begin(&log, &[(1, &a1), (1, &a2), (1, &a3)], 12).unwrap();
+    assert_eq!(outstanding(&log, 1), 3);
+
+    let err = log
+        .settle(a1.position, &a1.batch_id, Settlement::accepted())
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Conflict);
+    assert_eq!(outstanding(&log, 1), 3, "a refused settle releases nothing");
+
+    assert_eq!(settle_attempt(&log, &a1).unwrap(), Settled::Deleted);
+    assert_eq!(outstanding(&log, 1), 2);
+    assert_eq!(log.end_attempts(&[attempt(a2.position)]).unwrap(), 1);
+    let s = log.tenant_status(1, NOW_NS).unwrap();
+    assert_eq!(s.attempts_outstanding, 1);
+    assert_eq!(s.indexed, 1, "ending an attempt leaves its row open");
+    common::cleanup(&dir);
+}
+
+/// D4: an intent on an authority-held row is still outstanding.
+#[test]
+fn held_intent_still_counted() {
+    let dir = common::temp_dir("status-att-held");
+    let log = common::open(&dir, "h");
+    let a1 = append(&log, 1, 1, 1);
+    let a2 = append(&log, 1, 2, 2);
+    begin(&log, &[(1, &a1), (1, &a2)], 12).unwrap();
+    assert_eq!(log.hold_authority(1, 1).unwrap(), 1);
+    let s = log.tenant_status(1, NOW_NS).unwrap();
+    assert_eq!(s.held, 1);
+    assert_eq!(s.attempts_outstanding, 2);
+    common::cleanup(&dir);
+}
+
+/// D5: a count above the current budget is reported in full, also after reopen.
+#[test]
+fn count_not_clamped() {
+    let dir = common::temp_dir("status-att-large");
+    let log = common::open(&dir, "l");
+    let rows: Vec<Appended> = (1..=14u8).map(|t| append(&log, 1, 1, t)).collect();
+    let group: Vec<(u64, &Appended)> = rows[..13].iter().map(|a| (1, a)).collect();
+    begin(&log, &group, 20).unwrap();
+    assert_eq!(outstanding(&log, 1), 13);
+
+    drop(log);
+    let log = common::open(&dir, "l");
+    assert_eq!(outstanding(&log, 1), 13, "after reopen");
+    let err = begin(&log, &[(1, &rows[13])], 3).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::AttemptBudget);
+    assert_eq!(outstanding(&log, 1), 13, "after a lower budget refused");
+    common::cleanup(&dir);
+}
+
+/// D6: an unreadable mode or count is an error, never zero or "no mode".
+#[test]
+fn errors_are_not_zero() {
+    let dir = common::temp_dir("status-att-errors");
+    let log = common::open(&dir, "e");
+    let _a = append(&log, 1, 1, 1);
+    let raw = rusqlite::Connection::open(common::db_path(&dir, "e")).unwrap();
+
+    raw.execute(
+        "INSERT INTO meta(key, value) VALUES('attempt_mode', 'bogus')",
+        [],
+    )
+    .unwrap();
+    let err = log.tenant_status(1, NOW_NS).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Corrupt);
+
+    raw.execute("DELETE FROM meta WHERE key = 'attempt_mode'", [])
+        .unwrap();
+    assert_eq!(outstanding(&log, 1), 0, "readable again");
+    raw.execute("DROP TABLE attempts", []).unwrap();
+    assert!(log.tenant_status(1, NOW_NS).is_err(), "missing table");
+    common::cleanup(&dir);
+}
+
+/// D7: a settle and a mode change committed in the middle of one snapshot are
+/// invisible to it, and fully visible to the next.
+#[cfg(feature = "failpoints")]
+#[test]
+fn mid_snapshot_settle_is_consistent() {
+    use observer_ingest_log::failpoint::{Failpoint, FailpointConfig};
+    use std::time::{Duration, Instant};
+
+    let dir = common::temp_dir("status-att-snapshot");
+    let opts = OpenOptions {
+        failpoint: Some(
+            FailpointConfig::at(Failpoint::StatusMidSnapshot, 1).with_barrier(dir.clone()),
+        ),
+        ..OpenOptions::default()
+    };
+    let log = std::sync::Arc::new(common::open_with(&dir, "s", &opts));
+    let a1 = append(&log, 1, 1, 1);
+    let a2 = append(&log, 1, 1, 2);
+    begin(&log, &[(1, &a1), (1, &a2)], 12).unwrap();
+    log.set_attempt_mode(Some(AttemptMode::Probe)).unwrap();
+
+    let reader = {
+        let log = log.clone();
+        std::thread::spawn(move || log.tenant_status(1, NOW_NS))
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !dir.join("status_mid_snapshot.reached").exists() {
+        assert!(Instant::now() < deadline, "reader never paused");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(settle_attempt(&log, &a1).unwrap(), Settled::Deleted);
+    log.set_attempt_mode(None).unwrap();
+    std::fs::write(dir.join("status_mid_snapshot.release"), b"").unwrap();
+
+    let paused = reader.join().unwrap().unwrap();
+    assert_eq!(
+        (
+            paused.indexed,
+            paused.attempts_outstanding,
+            paused.attempt_mode
+        ),
+        (0, 2, Some(AttemptMode::Probe)),
+        "entirely before the settle"
+    );
+    let next = log.tenant_status(1, NOW_NS).unwrap();
+    assert_eq!(
+        (next.indexed, next.attempts_outstanding, next.attempt_mode),
+        (1, 1, None),
+        "entirely after the settle"
+    );
+    common::cleanup(&dir);
+}
+
+/// D8: while every row has an intent and rows settle in order, each snapshot
+/// satisfies `indexed + attempts_outstanding == committed`.
+#[test]
+fn concurrent_settle_invariant() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    const ROWS: usize = 64;
+    let dir = common::temp_dir("status-att-concurrent");
+    let log = common::open(&dir, "c");
+    let rows: Vec<Appended> = (0..ROWS).map(|t| append(&log, 1, 1, t as u8)).collect();
+    let group: Vec<(u64, &Appended)> = rows.iter().map(|a| (1, a)).collect();
+    begin(&log, &group, ROWS).unwrap();
+
+    let done = AtomicBool::new(false);
+    let reads = AtomicU64::new(0);
+    let seen = std::thread::scope(|scope| {
+        let reader = scope.spawn(|| {
+            let mut seen = std::collections::BTreeSet::new();
+            loop {
+                let last = done.load(Ordering::SeqCst);
+                let s = log.tenant_status(1, NOW_NS).unwrap();
+                assert_eq!(s.committed, ROWS as i64);
+                assert_eq!(
+                    s.indexed + s.attempts_outstanding as i64,
+                    s.committed,
+                    "mixed snapshot"
+                );
+                seen.insert(s.attempts_outstanding);
+                reads.fetch_add(1, Ordering::SeqCst);
+                if last {
+                    return seen;
+                }
+            }
+        });
+        for (i, a) in rows.iter().enumerate() {
+            if i == ROWS / 2 {
+                // Hold the halfway state until one whole read has started and
+                // finished in it (two completions), so an intermediate value
+                // is always observed.
+                let from = reads.load(Ordering::SeqCst);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while reads.load(Ordering::SeqCst) < from + 2 {
+                    if reader.is_finished() || Instant::now() > deadline {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            settle_attempt(&log, a).unwrap();
+        }
+        done.store(true, Ordering::SeqCst);
+        reader.join().unwrap()
+    });
+    assert!(seen.contains(&(ROWS as u64 / 2)), "no intermediate read");
+    assert!(seen.contains(&0), "final state read");
+    common::cleanup(&dir);
+}
+
+/// D9: a rolled-back settle leaves the count unchanged and visibly faulted.
+#[cfg(feature = "failpoints")]
+#[test]
+fn settle_fault_keeps_count() {
+    use observer_ingest_log::failpoint::{Failpoint, FailpointConfig};
+
+    let dir = common::temp_dir("status-att-fault");
+    // `begin_attempts` is progress commit 1; the settle is 2.
+    let opts = OpenOptions {
+        failpoint: Some(FailpointConfig::at(Failpoint::ProgressCommitError, 2)),
+        ..OpenOptions::default()
+    };
+    let log = common::open_with(&dir, "f", &opts);
+    let a1 = append(&log, 1, 1, 1);
+    let a2 = append(&log, 1, 1, 2);
+    begin(&log, &[(1, &a1), (1, &a2)], 12).unwrap();
+    let err = settle_attempt(&log, &a1).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::CommitFailed);
+    let s = log.tenant_status(1, NOW_NS).unwrap();
+    assert_eq!((s.attempts_outstanding, s.faulted), (2, true));
+
+    drop(log);
+    let log = common::open(&dir, "f");
+    let s = log.tenant_status(1, NOW_NS).unwrap();
+    assert_eq!((s.attempts_outstanding, s.faulted), (2, false));
     common::cleanup(&dir);
 }

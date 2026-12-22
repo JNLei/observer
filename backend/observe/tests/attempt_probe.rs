@@ -170,6 +170,26 @@ async fn sample_loop(log: Arc<SqliteLog>, mut stop: watch::Receiver<bool>) -> Sa
     r
 }
 
+/// Poll `GET /v1/status` as every tenant until `stop`, returning the peak
+/// per-tenant count. Each response is its own snapshot, so the standard bounds
+/// are asserted per response, never on a live sum across tenants (S6d).
+fn sample_status_attempts(port: u16, tokens: &[String], stop: watch::Receiver<bool>) -> u64 {
+    let mut peak = 0;
+    while !*stop.borrow() {
+        for token in tokens {
+            let (evidence, count) = status_attempts(port, token, "logs");
+            // `none` only before the consumer has durably passed the fence.
+            assert!(evidence == "probe" || count.is_none(), "{count:?}");
+            let n = count.unwrap_or(0);
+            assert!(n <= 12, "signal bound exceeded: {n}");
+            assert!(n <= 3, "tenant bound (1 in flight + 2 orphans): {n}");
+            peak = peak.max(n);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    peak
+}
+
 /// Evaluate the oracle over the final sink snapshot and the sampled leave
 /// instants. Returns the violation set and the raw measurements. The leave
 /// instant from the sampler is an upper bound on the true release/settle
@@ -639,7 +659,11 @@ async fn test_066_pressure_outstanding_12() {
         rx,
     ));
     let (stop_tx, stop_rx) = watch::channel(false);
-    let sampler = tokio::spawn(sample_loop(app.logs().clone(), stop_rx));
+    let sampler = tokio::spawn(sample_loop(app.logs().clone(), stop_rx.clone()));
+    let status_sampler = tokio::task::spawn_blocking({
+        let tokens: Vec<String> = names.iter().map(|n| tokens[*n].clone()).collect();
+        move || sample_status_attempts(port, &tokens, stop_rx)
+    });
 
     // Discover the tenants (fixing `live_floor`), then fill the live lanes.
     tokio::time::sleep(Duration::from_millis(150)).await;
@@ -655,6 +679,7 @@ async fn test_066_pressure_outstanding_12() {
     let stats = consumer.await.unwrap();
     let _ = stop_tx.send(true);
     let sample = sampler.await.unwrap();
+    let status_peak = status_sampler.await.unwrap();
 
     assert_eq!(
         stats.outstanding_peak, 12,
@@ -672,6 +697,21 @@ async fn test_066_pressure_outstanding_12() {
         "sampled max attempts {}",
         sample.max_attempts
     );
+
+    // S6d: status reported outstanding attempts while the consumer ran. Totals
+    // across tenants are compared only now: the consumer has stopped and the
+    // sink still holds every attempt, so the separate snapshots agree.
+    assert!(status_peak >= 1, "status never reported an attempt");
+    let total: u64 = names
+        .iter()
+        .map(|n| {
+            let (evidence, count) = status_attempts(port, &tokens[*n], "logs");
+            assert_eq!(evidence, "probe", "{n}");
+            count.expect("tracked count")
+        })
+        .sum();
+    assert_eq!(total, app.logs().attempts().unwrap().len() as u64);
+    assert!(total >= 10, "quiescent total {total} not near-saturated");
 }
 
 // ---------------------------------------------------------------------------

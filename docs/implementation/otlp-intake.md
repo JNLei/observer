@@ -52,6 +52,36 @@ one in-flight dispatch (bounded by `request_timeout`); outstanding batches stay
 durably committed in the log. The I2 schema (dispositions, checkpoints,
 per-tenant positions) is left intact for I4.
 
+## Pending sink attempts in `GET /v1/status` (S6d)
+
+Each signal reports two fields for the authenticated tenant only, read from the
+ingest log in the same snapshot as `committed` and `indexed`:
+
+| `attempt_evidence` | `attempts_outstanding` | Meaning |
+| --- | --- | --- |
+| `"probe"` | integer, including `0` | Every attempt sent under this mode has a durable intent; this many may still be running |
+| `"none"` | `null` | Nothing is tracked; untracked sends may exist (the default) |
+| `"none"` | positive integer | Known minimum: intents remain, and untracked sends may also exist |
+
+An outstanding attempt **may** still be running at the sink. It is not a claim
+that the batch was sent, delivered or unsent. The count is never clamped, so
+after a restart with lower limits it can exceed the configured budget.
+
+`"probe"` names the durable accounting mode. It is **not** a health signal: the
+probe may be unreachable, the sink registry may no longer match, or no consumer
+may be running. If the mode or the count cannot be read, the request fails with
+500 rather than reporting a default.
+
+Each response is a separate snapshot. Counts from different responses (other
+tenants, or the same tenant later) must not be added up while a consumer runs.
+
+**Mixed-version limitation.** A build older than S6c running in legacy mode does
+not clear the durable mode. After such a rollback `"probe"` can be stale and the
+count can miss header-less sends.
+
+The service binary has no option that selects probe accounting, so a deployment
+that has never used it reports `"none"` / `null`.
+
 ## Trust boundary
 
 Tenant, credential and capture-policy version come only from the authority,
@@ -199,6 +229,10 @@ host fault injection, disk fill, real data or untrusted network exposure.
   overflow.
 - `limits.rs` — TEST-051 gzip bomb / oversized / record limit; tenant quota 429
   vs global pressure 503.
+- `status.rs` — `GET /v1/status` authorization, tenant isolation, response shape
+  and pending-attempt fields. `attempt_probe.rs` and `attempt_restart.rs` check
+  those fields under saturation, restart, probe outage, lowered limits and mode
+  switches.
 - `consumer.rs` — I3b sink consumer: drain/dispatch/retire on success; revoked
   credential held and never dispatched; ambiguous drop-reply not retired;
   partial/permanent rejections preserved and fail closed (never retried);
