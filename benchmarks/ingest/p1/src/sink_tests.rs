@@ -1,8 +1,9 @@
 //! In-process tests of the attempt registry's request and control paths.
-//! `LONG` attempts never reach their deadline, so states are observed, not
-//! timed; `SHORT` attempts are forced to it.
+//! `LONG` attempts never reach their deadline and `SHORT` ones are forced to it.
+//! A few tests need an attempt to be seen open within its 1-2 s of work.
 
 use super::*;
+use opentelemetry_proto::tonic::common::v1::{any_value::Value, AnyValue, KeyValue};
 
 const RUN: &str = "run";
 const LONG: Duration = Duration::from_secs(60);
@@ -28,6 +29,17 @@ impl Rig {
     }
 
     async fn limited(name: &str, mode: &str, max_handle: Option<Duration>, limit: usize) -> Rig {
+        Rig::start(name, mode, max_handle, limit, None).await
+    }
+
+    /// `tokens` are the arm A3 tokens of tenants `a` and `b`.
+    async fn start(
+        name: &str,
+        mode: &str,
+        max_handle: Option<Duration>,
+        limit: usize,
+        tokens: Option<[&str; 2]>,
+    ) -> Rig {
         let dir = std::env::temp_dir().join(format!("p1-sink-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let sink = open_sink(SinkArgs {
@@ -36,8 +48,8 @@ impl Rig {
             control: String::new(),
             mode: mode.to_string(),
             run: RUN.to_string(),
-            tenant_a: None,
-            tenant_b: None,
+            tenant_a: tokens.map(|t| t[0].to_string()),
+            tenant_b: tokens.map(|t| t[1].to_string()),
             reject_modulus: 2,
             trust_stamps: false,
             attempt_registry: max_handle,
@@ -157,6 +169,18 @@ fn logs(run: &str, seqs: &[u64]) -> Vec<u8> {
     )
 }
 
+/// One delivery for calling [`commit`] directly.
+fn delivery(seq: u64) -> [Delivery; 1] {
+    [Delivery {
+        tenant: "a".into(),
+        signal: "logs".into(),
+        seq,
+        run: RUN.into(),
+        record_id: None,
+        content: "{}".into(),
+    }]
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn t05_resolve_checks_every_id_before_fencing_any() {
     let rig = Rig::new("t05", "ok", Some(LONG)).await;
@@ -193,16 +217,6 @@ async fn t06_store_checks_the_attempt_in_both_orders() {
             tenant: "a".into(),
             signal: "logs".into(),
             seq: 2,
-        }]
-    };
-    let delivery = |seq| {
-        [Delivery {
-            tenant: "a".into(),
-            signal: "logs".into(),
-            seq,
-            run: RUN.into(),
-            record_id: None,
-            content: "{}".into(),
         }]
     };
     for key in [&first, &second] {
@@ -515,4 +529,171 @@ async fn foreign_sweep_wins_over_live_work() {
     rig.ctl("mode ok\n").await;
     assert_eq!(status(&mut held).await, None);
     assert_eq!(rig.post(&attempt(2), &logs(RUN, &[2])).await, Some(200));
+}
+
+/// Create a registry as another process would, on its own connection.
+fn activate(rig: &Rig) {
+    let mut db = Connection::open(rig.dir.join("sink.db")).unwrap();
+    registry::open(&mut db, false, 1).unwrap();
+}
+
+/// Requests a flag-off sink had already received when a registry appeared.
+#[tokio::test(flavor = "multi_thread")]
+async fn received_untracked_work_is_not_stored_after_activation() {
+    let rig = Rig::new("activate", "partial", None).await;
+    let requests = [
+        (String::new(), logs(RUN, &[1, 2])),
+        (attempt(1), logs(RUN, &[1, 2])),
+    ];
+    for (headers, body) in &requests {
+        assert_eq!(rig.post(headers, body).await, Some(200));
+    }
+    assert_eq!((rig.count("deliveries"), rig.count("rejections")), (2, 2));
+
+    // Handlers wait for this lock after the whole request has arrived.
+    let counts = rig.sink.counts.lock().await;
+    let mut held = Vec::new();
+    for (headers, body) in &requests {
+        held.push(rig.send(headers, body).await);
+    }
+    activate(&rig);
+    drop(counts);
+    for stream in &mut held {
+        assert_eq!(status(stream).await, Some(503));
+    }
+    assert_eq!((rig.count("deliveries"), rig.count("rejections")), (2, 2));
+}
+
+/// The check and the store are one transaction, so a registry whose creation is
+/// still uncommitted when the store begins is seen, not raced.
+#[tokio::test(flavor = "multi_thread")]
+async fn untracked_store_is_ordered_against_registry_creation() {
+    let rig = Rig::new("activate-race", "ok", None).await;
+    assert!(commit(&delivery(1), &[], 1, &rig.sink, None).is_ok());
+    let creator = Connection::open(rig.dir.join("sink.db")).unwrap();
+    creator
+        .execute_batch("BEGIN IMMEDIATE; CREATE TABLE attempt_registry(x);")
+        .unwrap();
+    let sink = rig.sink.clone();
+    let store = std::thread::spawn(move || commit(&delivery(2), &[], 1, &sink, None));
+    // Only helps a wrong implementation to fail; any interleaving is correct.
+    std::thread::sleep(Duration::from_millis(300));
+    creator.execute_batch("COMMIT").unwrap();
+    assert!(store.join().unwrap().is_err());
+    assert_eq!(rig.count("deliveries"), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn untracked_store_fails_closed_when_the_registry_check_fails() {
+    let rig = Rig::new("activate-error", "ok", None).await;
+    let schema = |sql: &str| rig.sink.db.lock().unwrap().execute_batch(sql).unwrap();
+    // An unreadable schema row breaks the check but not the prepared tables.
+    schema(
+        "PRAGMA writable_schema = ON;
+         INSERT INTO sqlite_master VALUES ('table', 'attempts', 'attempts', 0, NULL);",
+    );
+    assert!(commit(&delivery(1), &[], 1, &rig.sink, None).is_err());
+    schema("DELETE FROM sqlite_master WHERE name = 'attempts'; PRAGMA writable_schema = OFF;");
+    assert_eq!(rig.count("deliveries"), 0);
+    assert!(commit(&delivery(1), &[], 1, &rig.sink, None).is_ok());
+}
+
+/// Once a COMMIT has failed, work that was already running must not commit.
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_commit_also_stops_work_in_flight() {
+    let rig = Rig::new("latch", "ok", Some(LONG)).await;
+    assert_eq!(rig.post(&attempt(1), &logs(RUN, &[1])).await, Some(200));
+
+    let counts = rig.sink.counts.lock().await;
+    let mut held = rig.send(&attempt(2), &logs(RUN, &[2])).await;
+    rig.until_open(1).await;
+    let failing = AttemptKey::parse(&id(3)).unwrap();
+    rig.sink
+        .tracked(|db| registry::register(db, &failing, 1))
+        .unwrap();
+    // A deferred foreign key passes every statement and fails only at COMMIT.
+    rig.sql(
+        "CREATE TABLE parent(id INTEGER PRIMARY KEY);
+         CREATE TABLE child(p INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED);
+         CREATE TRIGGER fault AFTER INSERT ON deliveries
+         BEGIN INSERT INTO child VALUES (1); END;",
+    );
+    assert!(commit(&delivery(3), &[], 1, &rig.sink, Some(&failing)).is_err());
+    rig.sql("DROP TRIGGER fault");
+    drop(counts);
+
+    assert_eq!(status(&mut held).await, None);
+    assert_eq!(rig.count("deliveries"), 1);
+    assert_eq!(rig.count("attempts WHERE state = 'open'"), 2);
+}
+
+const TOKENS: [&str; 2] = ["token-a", "token-b"];
+
+/// One record as the A3 Collector stamps it for `tenant`.
+fn stamped(tenant: &str, seq: u64) -> Vec<u8> {
+    let mut log = record::gen_log(1, tenant, seq, RUN);
+    for (key, value) in [
+        (record::TRUSTED_TENANT_KEY, tenant.to_string()),
+        (record::RECORD_ID_KEY, format!("{tenant}-{seq}")),
+    ] {
+        log.attributes.push(KeyValue {
+            key: key.to_string(),
+            value: Some(AnyValue {
+                value: Some(Value::StringValue(value)),
+            }),
+            ..Default::default()
+        });
+    }
+    wire::encode_logs_request(vec![log])
+}
+
+/// Token and tenant failures must not speak for a running or committed attempt.
+/// They do use up an ID nobody has used yet, for good.
+#[tokio::test(flavor = "multi_thread")]
+async fn a3_identity_failures_never_speak_for_another_attempt() {
+    let bearer = |token: &str| format!("Authorization: Bearer {token}\r\n");
+    let [a, b] = TOKENS.map(bearer);
+    let rig = Rig::start("a3", "hang", Some(LONG), MAX_CONNECTIONS, Some(TOKENS)).await;
+    let (open, committed) = (1, 2);
+    let _running = rig.send(&(attempt(open) + &a), &stamped("a", 1)).await;
+    rig.until_open(1).await;
+    rig.ctl("mode ok\n").await;
+    let reply = rig.post(&(attempt(committed) + &a), &stamped("a", 2)).await;
+    assert_eq!(reply, Some(200));
+
+    let bad = [
+        ("missing token", String::new(), "a"),
+        ("wrong token", bearer("token-x"), "a"),
+        ("bare token", "Authorization: token-a\r\n".to_string(), "a"),
+        ("token b, records of a", b.clone(), "a"),
+        ("token a, records of b", a.clone(), "b"),
+    ];
+    for (unknown, (what, auth, tenant)) in (10..).zip(&bad) {
+        for (n, expected) in [(open, None), (committed, None), (unknown, Some(403))] {
+            let reply = rig.post(&(attempt(n) + auth), &stamped(tenant, 9)).await;
+            assert_eq!(reply, expected, "{what}, attempt {n}");
+        }
+        assert_eq!(rig.state(unknown).await, "refused", "{what}");
+        let reply = rig.post(&(attempt(unknown) + &a), &stamped("a", 9)).await;
+        assert_eq!(reply, Some(503), "{what}: the ID is used up");
+    }
+    // A fully valid other tenant learns nothing about the ID either.
+    for n in [open, committed] {
+        let reply = rig.post(&(attempt(n) + &b), &stamped("b", 9)).await;
+        assert_eq!(reply, None, "attempt {n}");
+    }
+    assert_eq!(rig.state(open).await, "open");
+    assert_eq!(rig.state(committed).await, "committed:0");
+    assert_eq!(rig.count("deliveries"), 1);
+
+    assert_eq!(
+        rig.post(&(attempt(20) + &a), &stamped("a", 3)).await,
+        Some(200)
+    );
+    assert_eq!(
+        rig.post(&(attempt(21) + &b), &stamped("b", 3)).await,
+        Some(200)
+    );
+    assert_eq!(rig.count("deliveries WHERE tenant = 'a'"), 2);
+    assert_eq!(rig.count("deliveries WHERE tenant = 'b'"), 1);
 }

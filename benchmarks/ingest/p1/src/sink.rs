@@ -316,7 +316,8 @@ struct Rejection {
 /// Commit accepted deliveries plus recorded rejections in one immediate
 /// transaction, returning the commit-completion timestamp (taken after
 /// `COMMIT`) and the inserted row ids. A tracked attempt becomes `committed` in
-/// the same transaction, or nothing is written because it already ended.
+/// the same transaction, or nothing is written because it already ended. An
+/// untracked request stores nothing once the database has a registry.
 fn commit(
     deliveries: &[Delivery],
     rejections: &[Rejection],
@@ -337,6 +338,10 @@ fn commit(
         if !won {
             return Err("attempt already ended".to_string());
         }
+    } else if registry::exists(&tx).map_err(|e| e.to_string())? {
+        // Another process created a registry after this one started without it.
+        // That registry already reports this work as ended or never seen.
+        return Err("untracked work refused: attempt registry exists".to_string());
     }
     let mut ids = Vec::with_capacity(deliveries.len());
     {

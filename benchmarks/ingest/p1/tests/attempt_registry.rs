@@ -18,6 +18,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 const WAIT: Duration = Duration::from_secs(20);
+/// Longest wait for a first acknowledgement on a busy host.
+const PROGRESS: Duration = Duration::from_secs(60);
 const REGISTRY: &[&str] = &["--attempt-registry", "--max-handle-ms", "60000"];
 
 struct Dir(PathBuf);
@@ -61,7 +63,10 @@ fn free_addr() -> SocketAddr {
 }
 
 fn spawn(db: &Path, mode: &str, flags: &[&str]) -> Sink {
-    let (data, control) = (free_addr(), free_addr());
+    spawn_at(db, mode, flags, free_addr(), free_addr())
+}
+
+fn spawn_at(db: &Path, mode: &str, flags: &[&str], data: SocketAddr, control: SocketAddr) -> Sink {
     let child = Command::new(env!("CARGO_BIN_EXE_p1-bench"))
         .args(["sink", "--run", "run", "--mode", mode, "--db"])
         .arg(db)
@@ -83,8 +88,12 @@ impl Sink {
     /// Start a sink and wait for its own ready line, so another process on a
     /// reused port is never mistaken for it. A lost port race exits; try again.
     fn start(db: &Path, mode: &str) -> Sink {
+        Sink::start_with(db, mode, REGISTRY)
+    }
+
+    fn start_with(db: &Path, mode: &str, flags: &[&str]) -> Sink {
         for _ in 0..5 {
-            let mut sink = spawn(db, mode, REGISTRY);
+            let mut sink = spawn(db, mode, flags);
             let stdout = sink.child.stdout.take().unwrap();
             let (tx, rx) = std::sync::mpsc::channel();
             let reader = std::thread::spawn(move || {
@@ -141,21 +150,29 @@ impl Sink {
 
 /// Send attempt `n` carrying exactly one record with sequence `n`.
 fn send(data: SocketAddr, n: u64) -> std::io::Result<TcpStream> {
-    let body = wire::encode_logs_request(vec![record::gen_log(1, "a", n, "run")]);
+    send_bytes(
+        data,
+        &request(&format!("X-Observer-Attempt: {}\r\n", id(n)), n),
+    )
+}
+
+fn send_bytes(data: SocketAddr, bytes: &[u8]) -> std::io::Result<TcpStream> {
     let mut s = TcpStream::connect(data)?;
     s.set_read_timeout(Some(WAIT))?;
-    s.write_all(
-        format!(
-            "POST /v1/logs HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\
-             Content-Type: application/x-protobuf\r\nContent-Length: {}\r\n\
-             X-Observer-Attempt: {}\r\n\r\n",
-            body.len(),
-            id(n)
-        )
-        .as_bytes(),
-    )?;
-    s.write_all(&body)?;
+    s.write_all(bytes)?;
     Ok(s)
+}
+
+fn request(headers: &str, seq: u64) -> Vec<u8> {
+    let body = wire::encode_logs_request(vec![record::gen_log(1, "a", seq, "run")]);
+    let mut out = format!(
+        "POST /v1/logs HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\
+         Content-Type: application/x-protobuf\r\nContent-Length: {}\r\n{headers}\r\n",
+        body.len()
+    )
+    .into_bytes();
+    out.extend(body);
+    out
 }
 
 fn status(mut s: TcpStream) -> Option<u16> {
@@ -223,7 +240,9 @@ fn t20_sigkill_with_open_attempt_then_restart() {
     );
 }
 
-/// 20 seeded SIGKILLs while four clients send, on one growing database.
+/// 20 seeded SIGKILLs while four clients send, on one growing database. The
+/// seeded pause starts at the round's first acknowledgement, so a slow disk
+/// delays the kill instead of leaving nothing to check.
 #[test]
 fn t21_seeded_sigkills_keep_attempts_and_deliveries_equal() {
     let dir = Dir::new("t21");
@@ -239,27 +258,41 @@ fn t21_seeded_sigkills_keep_attempts_and_deliveries_equal() {
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1442695040888963407);
         let pause = Duration::from_micros(20_000 + (seed >> 33) % 100_000);
-        let replies: Vec<(u64, Option<u16>)> = std::thread::scope(|s| {
+        let (progress, first_ack) = std::sync::mpsc::channel();
+        let (progressed, replies) = std::thread::scope(|s| {
             let clients: Vec<_> = (0..4)
                 .map(|_| {
-                    s.spawn(|| {
+                    let progress = progress.clone();
+                    let (stop, next) = (&stop, &next);
+                    s.spawn(move || {
                         let mut seen = Vec::new();
                         while !stop.load(Ordering::SeqCst) {
                             let n = next.fetch_add(1, Ordering::SeqCst);
-                            seen.push((n, send(data, n).ok().and_then(status)));
+                            let reply = send(data, n).ok().and_then(status);
+                            if reply == Some(200) {
+                                let _ = progress.send(());
+                            }
+                            seen.push((n, reply));
                         }
                         seen
                     })
                 })
                 .collect();
-            std::thread::sleep(pause);
+            // Without progress, still kill, stop and join before failing: the
+            // scope would otherwise wait for its clients forever.
+            let progressed = first_ack.recv_timeout(PROGRESS).is_ok();
+            if progressed {
+                std::thread::sleep(pause);
+            }
             drop(sink);
             stop.store(true, Ordering::SeqCst);
-            clients
+            let replies: Vec<(u64, Option<u16>)> = clients
                 .into_iter()
                 .flat_map(|c| c.join().unwrap())
-                .collect()
+                .collect();
+            (progressed, replies)
         });
+        assert!(progressed, "round {round}: nothing acknowledged");
         for (n, reply) in replies {
             match reply {
                 Some(200) => acknowledged.insert(n),
@@ -393,4 +426,89 @@ fn failed_commit_stops_all_evidence_until_restart() {
         strings(&dir.db(), "SELECT content FROM deliveries").len(),
         1
     );
+}
+
+/// Everything stored, as `(deliveries, rejections)`.
+fn stored(db: &Path) -> (usize, usize) {
+    (
+        strings(db, "SELECT content FROM deliveries").len(),
+        strings(db, "SELECT tenant FROM rejections").len(),
+    )
+}
+
+const FLAG_OFF: &[&str] = &["--reject-modulus", "2"];
+
+/// A header-less and a headered request, each once with a record this sink
+/// accepts (odd sequence) and once with one it rejects (even).
+fn untracked_requests() -> Vec<Vec<u8>> {
+    let headered = format!("X-Observer-Attempt: {}\r\n", id(2));
+    ["", &headered]
+        .into_iter()
+        .flat_map(|headers| [request(headers, 1), request(headers, 2)])
+        .collect()
+}
+
+/// Send each request up to its last byte: it cannot be stored before
+/// [`finish`], however slow the host is.
+fn hold(sink: &Sink) -> Vec<(TcpStream, u8)> {
+    untracked_requests()
+        .iter()
+        .map(|bytes| {
+            let (last, rest) = bytes.split_last().unwrap();
+            (send_bytes(sink.data, rest).unwrap(), *last)
+        })
+        .collect()
+}
+
+fn finish(held: Vec<(TcpStream, u8)>) -> Vec<Option<u16>> {
+    held.into_iter()
+        .map(|(mut s, last)| {
+            s.write_all(&[last]).unwrap();
+            status(s)
+        })
+        .collect()
+}
+
+/// A flag-off sink that is already running must stop storing once a registry
+/// exists, because the registry reports its work as ended or never seen.
+#[test]
+fn registry_activation_stops_a_running_flag_off_sink() {
+    let dir = Dir::new("activation");
+    let old = Sink::start_with(&dir.db(), "partial", FLAG_OFF);
+    assert_eq!(finish(hold(&old)), [Some(200); 4]);
+    assert_eq!(stored(&dir.db()), (2, 2));
+
+    let held = hold(&old);
+    let new = Sink::start(&dir.db(), "ok");
+    assert_eq!(new.ctl("resolve legacy"), "{\"open\":0}\n");
+    let ask = format!("resolve {}", id(2));
+    assert_eq!(new.ctl(&ask), answer(2, "refused"));
+    assert_eq!(finish(held), [Some(503); 4]);
+    assert_eq!(finish(hold(&old)), [Some(503); 4]);
+    assert_eq!(stored(&dir.db()), (2, 2));
+    assert_eq!(new.ctl(&ask), answer(2, "refused"));
+
+    assert_eq!(new.post(3), Some(200));
+    assert_eq!(stored(&dir.db()), (3, 2));
+}
+
+/// The same when the activating process creates the registry and then fails to
+/// bind the ports the old sink still holds.
+#[test]
+fn failed_activation_still_stops_a_running_flag_off_sink() {
+    let dir = Dir::new("activation-bind");
+    let old = Sink::start_with(&dir.db(), "partial", FLAG_OFF);
+    assert_eq!(finish(hold(&old)), [Some(200); 4]);
+
+    let held = hold(&old);
+    let reason = spawn_at(&dir.db(), "ok", REGISTRY, old.data, old.control).refused();
+    assert!(reason.contains("Address already in use"), "{reason}");
+    assert_eq!(finish(held), [Some(503); 4]);
+    assert_eq!(finish(hold(&old)), [Some(503); 4]);
+    assert_eq!(stored(&dir.db()), (2, 2));
+    drop(old);
+
+    let new = Sink::start(&dir.db(), "ok");
+    assert_eq!(new.post(3), Some(200));
+    assert_eq!(stored(&dir.db()), (3, 2));
 }

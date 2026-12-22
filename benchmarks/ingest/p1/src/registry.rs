@@ -111,6 +111,12 @@ fn tables(conn: &Connection) -> rusqlite::Result<Vec<(String, String)>> {
     .collect()
 }
 
+/// Whether any part of a registry exists. An untracked store checks this inside
+/// its own write transaction, which orders it against [`open`] creating one.
+pub fn exists(conn: &Connection) -> rusqlite::Result<bool> {
+    Ok(!tables(conn)?.is_empty())
+}
+
 /// Check the database before anything is written. Returns whether a valid
 /// registry exists. Fails closed on a partial or altered registry, and on a
 /// registry database opened without the registry: that would process fenced

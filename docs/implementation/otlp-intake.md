@@ -106,7 +106,14 @@ default, no run script uses it, and it says nothing about a real store.
 * Work continues after a client disconnects and keeps its connection slot until
   it has stopped. A connection closed without a reply means "ask the registry".
 * One process owns a registry, enforced by a lock file beside the database. A
-  registry database does not start without the flag.
+  registry database does not start without the flag. A sink that was already
+  running without it answers 503 and stores nothing more once the registry
+  exists, even if the process that created the registry then failed to start.
+* The registry speaks only for attempts made after it was created.
+* Any request carrying a valid attempt ID uses that ID up for good, even one
+  refused for a missing or wrong token: the ID stays `refused` and a later valid
+  request with it gets 503. An open or committed ID is unaffected and gets no
+  reply. This suits a loopback-only rig, where every caller is trusted.
 * `resolve legacy` refuses header-less requests (503) for the life of that
   database, for both signals. Use a new sink database to go back.
 * After a failed COMMIT the sink gives no evidence until it is restarted.
