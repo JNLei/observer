@@ -1427,7 +1427,10 @@ struct Sched {
     /// matching hello plus `resolve legacy` reports `open == 0` and the mode is
     /// durably upgraded to `Probe` (S6c legacy fence). The sink-side fence is
     /// **permanent per registry**: a later legacy reopen against a fenced sink
-    /// stalls safely (its header-less requests are refused), and lifting it
+    /// stalls safely **only if the refusal is retryable** (the S6c test double
+    /// answers 503, so the row stays open and is retried; a permanent 4xx would
+    /// be classified Permanent and quarantine the row, so S6e must keep the
+    /// fence refusal retryable), and lifting it
     /// belongs to S6e.
     legacy_fence_pending: bool,
     /// The in-flight probe (control-socket) call, if any; at most one.
