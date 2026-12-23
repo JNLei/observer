@@ -534,3 +534,21 @@ fn r11_routes_need_trusted_stamps_and_take_no_value() {
     );
     assert!(sink.ctl("routes").starts_with("{\"overflow\":0,"));
 }
+
+#[test]
+fn a8_arrivals_need_trusted_stamps_and_take_no_value() {
+    let dir = Dir::new("arrivals-cli");
+    let value = "takes no value";
+    for (flags, expected) in [
+        (&["--arrivals"][..], "--arrivals requires --trust-stamps"),
+        (&["--arrivals", "on", "--trust-stamps"], value),
+        (&["--arrivals=true", "--trust-stamps"], value),
+        (&["--arrivals=", "--trust-stamps"], value),
+    ] {
+        let reason = spawn(&dir.db(), "ok", flags).refused();
+        assert!(reason.contains(expected), "{flags:?}: {reason}");
+        assert!(!dir.db().exists(), "{flags:?}");
+    }
+    let sink = Sink::start_with(&dir.db(), "ok", &["--trust-stamps", "--arrivals"]);
+    assert_eq!(sink.ctl("arrivals"), "{\"failed\":0,\"rows\":0}\n");
+}

@@ -1,6 +1,12 @@
 //! Corpus generator and open-loop OTLP/HTTP sender. Writes an intent line to
 //! the ledger *before* sending, and a result line after the reply, so a
 //! generator crash mid-send still leaves the intent for the reconciler.
+//!
+//! `--first-seq N` starts the sequences at `N`, so a second run for a tenant
+//! need not collide with the first. `--copies N` sends each batch's same bytes as
+//! `N` separate requests, each with its own ledger lines carrying `copy`; they
+//! count towards `--rate`. A reply's `Retry-After` is kept as `retry_after`.
+//! Nothing is ever retried. Without these the ledger lines are as before.
 
 use crate::record::{gen_log, gen_span};
 use crate::wire;
@@ -9,7 +15,7 @@ use bytes::Bytes;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use http_body_util::Full;
-use hyper::header::{CONTENT_ENCODING, CONTENT_TYPE, HOST};
+use hyper::header::{CONTENT_ENCODING, CONTENT_TYPE, HOST, RETRY_AFTER};
 use hyper::{Method, Request};
 use hyper_util::rt::TokioIo;
 use serde::Serialize;
@@ -40,6 +46,8 @@ pub struct GenArgs {
     pub concurrency: usize,
     pub rate: Option<f64>,
     pub gzip: bool,
+    pub first_seq: u64,
+    pub copies: u64,
 }
 
 fn now_ns() -> u128 {
@@ -59,9 +67,14 @@ struct Intent<'a> {
     first_seq: u64,
     last_seq: u64,
     scheduled_ns: u128,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    copy: Option<u64>,
 }
 
+#[derive(Clone)]
 struct Job {
+    /// Which of the `--copies` requests this is, when there is more than one.
+    copy: Option<u64>,
     first_seq: u64,
     last_seq: u64,
     wire: Vec<u8>,
@@ -75,7 +88,7 @@ async fn post(
     body: Vec<u8>,
     gzip: bool,
     token: Option<&str>,
-) -> Result<(u16, Vec<u8>)> {
+) -> Result<(u16, Option<String>, Vec<u8>)> {
     let mut builder = Request::builder()
         .method(Method::POST)
         .uri(format!("{endpoint}{path}"))
@@ -90,11 +103,15 @@ async fn post(
     let request = builder.body(Full::new(Bytes::from(body)))?;
     let reply = conn.send_request(request).await?;
     let code = reply.status().as_u16();
+    let retry_after = reply
+        .headers()
+        .get(RETRY_AFTER)
+        .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned());
     let data = http_body_util::BodyExt::collect(reply.into_body())
         .await?
         .to_bytes()
         .to_vec();
-    Ok((code, data))
+    Ok((code, retry_after, data))
 }
 
 fn outcome_for(status: u16) -> &'static str {
@@ -124,7 +141,7 @@ async fn send_once(
     body: Vec<u8>,
     gzip: bool,
     token: Option<&str>,
-) -> Result<(u16, Vec<u8>)> {
+) -> Result<(u16, Option<String>, Vec<u8>)> {
     let stream = TcpStream::connect(addr).await?;
     let (mut sender, connection) =
         hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
@@ -174,6 +191,7 @@ async fn worker(
             first_seq: job.first_seq,
             last_seq: job.last_seq,
             scheduled_ns,
+            copy: job.copy,
         };
         let line = format!("{}\n", json!(intent));
         // Flush so "intent before send" is durable in the ledger before the
@@ -186,7 +204,7 @@ async fn worker(
 
         let body = job.gzipped.clone().unwrap_or_else(|| job.wire.clone());
         let sent_ns = now_ns();
-        let result = match send_once(
+        let mut result = match send_once(
             addr,
             &args.endpoint,
             path,
@@ -196,7 +214,7 @@ async fn worker(
         )
         .await
         {
-            Ok((status, data)) => {
+            Ok((status, retry_after, data)) => {
                 let reply_ns = now_ns();
                 let rejected = match args.signal.as_str() {
                     "logs" => wire::decode_logs_response(&data)
@@ -206,7 +224,7 @@ async fn worker(
                         .unwrap_or(None)
                         .unwrap_or(0),
                 };
-                json!({
+                let mut line = json!({
                     "kind": "result",
                     "run": args.run,
                     "arm": args.arm,
@@ -220,7 +238,11 @@ async fn worker(
                     "http_status": status,
                     "rejected": rejected,
                     "outcome": outcome_for(status),
-                })
+                });
+                if let Some(value) = retry_after {
+                    line["retry_after"] = json!(value);
+                }
+                line
             }
             Err(e) => {
                 // Transport failure: commit state unconfirmed, status 0.
@@ -242,6 +264,9 @@ async fn worker(
                 })
             }
         };
+        if let Some(copy) = job.copy {
+            result["copy"] = json!(copy);
+        }
         {
             let mut ledger = ledger.lock().await;
             ledger.write_all(format!("{}\n", result).as_bytes()).await?;
@@ -269,11 +294,21 @@ pub async fn run(args: GenArgs) -> Result<()> {
         return Err(anyhow!("generator endpoint must be loopback"));
     }
 
+    if args.first_seq == 0 || args.copies == 0 {
+        return Err(anyhow!("--first-seq and --copies must be positive"));
+    }
+    // `bench.seq` is a signed integer on the wire.
+    let end = args
+        .first_seq
+        .checked_add(args.records)
+        .filter(|end| *end <= i64::MAX as u64)
+        .ok_or_else(|| anyhow!("--first-seq plus --records is too large"))?;
+
     let mut jobs: std::collections::VecDeque<Job> = std::collections::VecDeque::new();
-    let mut seq = 1u64;
-    while seq <= args.records {
+    let mut seq = args.first_seq;
+    while seq < end {
         let first = seq;
-        let last = (seq + args.batch as u64 - 1).min(args.records);
+        let last = (seq + args.batch as u64 - 1).min(end - 1);
         let wire = match args.signal.as_str() {
             "logs" => wire::encode_logs_request(
                 (first..=last)
@@ -293,12 +328,21 @@ pub async fn run(args: GenArgs) -> Result<()> {
         } else {
             None
         };
-        jobs.push_back(Job {
+        let job = Job {
+            copy: None,
             first_seq: first,
             last_seq: last,
             wire,
             gzipped,
-        });
+        };
+        if args.copies == 1 {
+            jobs.push_back(job);
+        } else {
+            jobs.extend((1..=args.copies).map(|copy| Job {
+                copy: Some(copy),
+                ..job.clone()
+            }));
+        }
         seq = last + 1;
     }
 

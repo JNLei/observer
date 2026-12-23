@@ -76,14 +76,14 @@ fn attempt_registry(flags: &HashMap<String, Vec<String>>) -> Result<Option<Durat
     }
 }
 
-/// `--routes` turns sink routes on. It needs `--trust-stamps`, so that a route
-/// never keys on a client's tenant claim.
-fn routes(flags: &HashMap<String, Vec<String>>) -> Result<bool> {
-    match flags.get("routes") {
+/// `--routes` turns sink routes on and `--arrivals` turns arrival rows on. Both
+/// need `--trust-stamps`, so neither ever keys on a client's tenant claim.
+fn stamped_switch(flags: &HashMap<String, Vec<String>>, name: &str) -> Result<bool> {
+    match flags.get(name) {
         None => Ok(false),
-        Some(v) if !v.is_empty() => bail!("--routes takes no value"),
+        Some(v) if !v.is_empty() => bail!("--{name} takes no value"),
         Some(_) if !flags.contains_key("trust-stamps") => {
-            bail!("--routes requires --trust-stamps")
+            bail!("--{name} requires --trust-stamps")
         }
         Some(_) => Ok(true),
     }
@@ -111,6 +111,8 @@ fn main() -> Result<()> {
                 .map(|v| v.parse::<f64>().map_err(|e| anyhow!("invalid --rate: {e}")))
                 .transpose()?,
             gzip: parse(&flags, "gzip", false)?,
+            first_seq: parse(&flags, "first-seq", 1u64)?,
+            copies: parse(&flags, "copies", 1u64)?,
         })),
         "sink" => runtime.block_on(sink::run(sink::SinkArgs {
             db: PathBuf::from(required(&flags, "db")?),
@@ -123,7 +125,8 @@ fn main() -> Result<()> {
             reject_modulus: parse(&flags, "reject-modulus", 0u64)?,
             trust_stamps: flags.contains_key("trust-stamps"),
             attempt_registry: attempt_registry(&flags)?,
-            routes: routes(&flags)?,
+            routes: stamped_switch(&flags, "routes")?,
+            arrivals: stamped_switch(&flags, "arrivals")?,
         })),
         "reconcile" => {
             let seed: u64 = parse(&flags, "seed", 0)?;

@@ -69,6 +69,7 @@ impl Rig {
             trust_stamps: false,
             attempt_registry: max_handle,
             routes: false,
+            arrivals: false,
         }
     }
 
@@ -1400,4 +1401,279 @@ async fn r10_bounds_set_overflow() {
     assert_eq!(routes["routes"][1]["batches"], 0);
     rig.ctl("route clear\n").await;
     assert_eq!(rig.routes().await["overflow"], 3);
+}
+
+// Arrivals (S7b). `A8`, the CLI check, is in `tests/attempt_registry.rs`.
+
+/// `(attempt, tenant, signal, batch, first, last, records, route, mode)`.
+type Arrival = (
+    Option<String>,
+    String,
+    String,
+    String,
+    i64,
+    i64,
+    i64,
+    Option<String>,
+    String,
+);
+
+impl Rig {
+    /// A rig with `--trust-stamps --routes --arrivals`.
+    async fn recording(name: &str, max_handle: Option<Duration>) -> Rig {
+        let args = SinkArgs {
+            trust_stamps: true,
+            routes: true,
+            arrivals: true,
+            ..Rig::args("ok", max_handle, None)
+        };
+        Rig::launch(name, MAX_CONNECTIONS, args).await
+    }
+
+    fn arrivals(&self) -> Vec<Arrival> {
+        let db = Connection::open(self.dir.join("sink.db")).unwrap();
+        let mut rows = db
+            .prepare(
+                "SELECT attempt, tenant, signal, batch, first_seq, last_seq, records, route, mode
+                 FROM arrivals ORDER BY id",
+            )
+            .unwrap();
+        rows.query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+                r.get(8)?,
+            ))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+    }
+
+    async fn arrival_status(&self) -> (i64, i64) {
+        let reply = self.ctl("arrivals\n").await;
+        let json: serde_json::Value = serde_json::from_str(&reply).expect(&reply);
+        (
+            json["rows"].as_i64().unwrap(),
+            json["failed"].as_i64().unwrap(),
+        )
+    }
+}
+
+fn batch_hex(batch: u8) -> String {
+    format!("{batch:02x}").repeat(16)
+}
+
+/// `route` is `(route id, mode)`.
+fn arrival(
+    attempt_id: Option<u64>,
+    signal: &str,
+    batch: u8,
+    seqs: (i64, i64),
+    route: (Option<&str>, &str),
+) -> Arrival {
+    (
+        attempt_id.map(id),
+        "a".to_string(),
+        signal.to_string(),
+        batch_hex(batch),
+        seqs.0,
+        seqs.1,
+        seqs.1 - seqs.0 + 1,
+        route.0.map(String::from),
+        route.1.to_string(),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a1_flag_off_records_nothing() {
+    for rig in [
+        Rig::new("arr1", "ok", None).await,
+        Rig::routed("arr1-routes", Some(LONG)).await,
+    ] {
+        assert_eq!(
+            rig.ctl("arrivals\n").await,
+            "error=unknown command arrivals\n"
+        );
+        assert_eq!(rig.count("sqlite_master WHERE name = 'arrivals'"), 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a2_each_registered_attempt_has_one_row_with_its_route() {
+    let rig = Rig::recording("arr2", Some(LONG)).await;
+    rig.add("busy a logs 20-20 first:1 429").await;
+    rig.add("some a * 30-30 always partial:1").await;
+    for (n, signal) in [(1, "logs"), (2, "traces")] {
+        let body = batch(signal, "a", n as u8, &[n, n + 1]);
+        let reply = rig.exchange(signal, &attempt(n), &body).await.unwrap();
+        assert_eq!(reply.status, 200);
+    }
+    // A routed refusal is recorded, then its batch again as it is replayed.
+    let refused = batch("logs", "a", 3, &[20]);
+    let reply = rig.exchange("logs", &attempt(3), &refused).await.unwrap();
+    assert_eq!(reply.error(), 429);
+    assert_eq!(rig.post(&attempt(4), &refused).await, Some(200));
+    let partial = batch("logs", "a", 4, &[30, 31]);
+    assert_eq!(rig.post(&attempt(5), &partial).await, Some(200));
+    // Header-less work has the sink's own key.
+    assert_eq!(rig.post("", &batch("logs", "a", 5, &[40])).await, Some(200));
+    // None of these is registered: a used ID, a fenced ID, a fenced sender.
+    assert_eq!(rig.post(&attempt(1), &refused).await, None);
+    assert_eq!(rig.state(9).await, "refused");
+    assert_eq!(rig.post(&attempt(9), &refused).await, Some(503));
+    assert_eq!(rig.ctl("resolve legacy\n").await, "{\"open\":0}\n");
+    assert_eq!(rig.post("", &refused).await, Some(503));
+
+    let mut rows = rig.arrivals();
+    let legacy = rows.pop().unwrap();
+    assert!(legacy.0.unwrap().starts_with("legacy:"));
+    assert_eq!((legacy.3, legacy.4), (batch_hex(5), 40));
+    assert_eq!(
+        rows,
+        [
+            arrival(Some(1), "logs", 1, (1, 2), (None, "ok")),
+            arrival(Some(2), "traces", 2, (2, 3), (None, "ok")),
+            arrival(Some(3), "logs", 3, (20, 20), (Some("busy"), "429")),
+            arrival(Some(4), "logs", 3, (20, 20), (None, "ok")),
+            arrival(Some(5), "logs", 4, (30, 31), (Some("some"), "partial:1")),
+        ]
+    );
+    assert_eq!(rig.arrival_status().await, (6, 0));
+    assert_eq!(rig.hits().await, [(1, 1), (1, 1)]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a3_the_row_is_durable_before_the_work() {
+    let rig = Rig::recording("arr3", Some(LONG)).await;
+    rig.add("held a * * always hang").await;
+    let _held = rig.send(&attempt(1), &batch("logs", "a", 1, &[1])).await;
+    rig.until_open(1).await;
+    let deadline = Instant::now() + WAIT;
+    while rig.count("arrivals") != 1 {
+        assert!(Instant::now() < deadline, "no row while open");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(rig.count("deliveries"), 0);
+
+    // Without the registry there is no attempt, only the row.
+    let rig = Rig::recording("arr3-bare", None).await;
+    rig.add("slow a * * always delay:1000").await;
+    let body = batch("logs", "a", 1, &[1]);
+    let mut slow = rig.send(&attempt(1), &body).await;
+    let deadline = Instant::now() + WAIT;
+    while rig.count("arrivals") != 1 {
+        assert!(Instant::now() < deadline, "no row during the delay");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(rig.count("deliveries"), 0);
+    assert_eq!(status(&mut slow).await, Some(200));
+    let row = arrival(None, "logs", 1, (1, 1), (Some("slow"), "delay:1000"));
+    assert_eq!(rig.arrivals(), [row]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a4_identical_copies_and_a_replay_differ_by_batch() {
+    let rig = Rig::recording("arr4", None).await;
+    for n in [1, 2, 2] {
+        let reply = rig.answer("logs", &batch("logs", "a", n, &[7])).await;
+        assert_eq!(reply.status, 200);
+    }
+    let batches: Vec<String> = rig.arrivals().into_iter().map(|a| a.3).collect();
+    assert_eq!(batches, [batch_hex(1), batch_hex(2), batch_hex(2)]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a5_a_request_without_one_identity_is_left_unattributed() {
+    let rig = Rig::recording("arr5", None).await;
+    let records = batch_of_records("a", 1, &[1, 2]);
+    let mixed_batch = encode("logs", &records, |i, a| {
+        if i == 1 {
+            a.retain(|kv| kv.key != record::RECORD_ID_KEY);
+            a.push(string(record::RECORD_ID_KEY, &record_id(2, 1)));
+        }
+    });
+    let bodies = [
+        (200, mixed_batch),
+        (200, batch("logs", "a", 1, &[1, 3])),
+        (200, batch("logs", "a", 1, &[2, 1])),
+        (400, b"\xff".to_vec()),
+    ];
+    for (status, body) in &bodies {
+        assert_eq!(rig.answer("logs", body).await.status, *status);
+    }
+    let rows: Vec<_> = rig
+        .arrivals()
+        .into_iter()
+        .map(|a| (a.1, a.3, a.4, a.5, a.6))
+        .collect();
+    let unattributed = |records| (String::new(), String::new(), 0, 0, records);
+    assert_eq!(
+        rows,
+        [
+            unattributed(2),
+            unattributed(2),
+            unattributed(2),
+            unattributed(0)
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a6_a_failed_row_stops_the_work_and_stays_reported() {
+    let fault = "CREATE TRIGGER fault BEFORE INSERT ON arrivals
+                 BEGIN SELECT RAISE(ABORT, 'injected'); END";
+    for (name, max_handle) in [("arr6", Some(LONG)), ("arr6-bare", None)] {
+        let rig = Rig::recording(name, max_handle).await;
+        // Even a routed refusal is not labelled as the planned fault.
+        rig.add("busy a * 1-1 always 429").await;
+        rig.sql(fault);
+        let body = batch("logs", "a", 1, &[1]);
+        let reply = rig.exchange("logs", &attempt(1), &body).await.unwrap();
+        assert_eq!((reply.status, reply.body.len()), (503, 0), "{name}");
+        assert_eq!(rig.arrival_status().await, (0, 1), "{name}");
+        // The fault is gone, yet the evidence has a hole: nothing more runs.
+        rig.sql("DROP TRIGGER fault");
+        let later = batch("logs", "a", 2, &[2]);
+        let reply = rig.exchange("logs", &attempt(2), &later).await.unwrap();
+        assert_eq!((reply.status, reply.body.len()), (503, 0), "{name}");
+        assert_eq!(rig.arrival_status().await, (0, 2), "{name}");
+        assert_eq!(rig.count("deliveries"), 0, "{name}");
+        assert_eq!(rig.count("rejections"), 0, "{name}");
+        if max_handle.is_some() {
+            // Registered attempts with no row: visible after a restart too.
+            let refused = "attempts WHERE state = 'refused' AND http_status = 503";
+            assert_eq!(rig.count(refused), 2);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a7_a_commit_failure_on_a_routed_request_is_not_synthetic() {
+    for (name, max_handle) in [("arr7", Some(LONG)), ("arr7-bare", None)] {
+        let rig = Rig::recording(name, max_handle).await;
+        rig.add("fine a * * always ok").await;
+        rig.sql(
+            "CREATE TRIGGER fault BEFORE INSERT ON deliveries
+             BEGIN SELECT RAISE(ABORT, 'injected'); END",
+        );
+        let body = batch("logs", "a", 1, &[1]);
+        let reply = rig.exchange("logs", &attempt(1), &body).await.unwrap();
+        assert_eq!((reply.status, reply.body.len()), (503, 0), "{name}");
+        let row = arrival(
+            max_handle.map(|_| 1),
+            "logs",
+            1,
+            (1, 1),
+            (Some("fine"), "ok"),
+        );
+        assert_eq!(rig.arrivals(), [row], "{name}");
+        assert_eq!(rig.arrival_status().await, (1, 0), "{name}");
+    }
 }

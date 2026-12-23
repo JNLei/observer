@@ -189,9 +189,16 @@ impl Routes {
         last
     }
 
-    /// The mode for one request, counting the hit. `None` keeps the global mode;
-    /// a request without a trusted identity (`request` is `None`) always does.
+    /// [`Routes::choose_named`] without the route's ID.
+    #[cfg(test)]
     pub fn choose(&mut self, request: Option<&Identity>) -> Option<Mode> {
+        self.choose_named(request).map(|(mode, _)| mode)
+    }
+
+    /// The mode and route ID for one request, counting the hit. `None` keeps the
+    /// global mode; a request without a trusted identity (`request` is `None`)
+    /// always does.
+    pub fn choose_named(&mut self, request: Option<&Identity>) -> Option<(Mode, String)> {
         let chosen = request.and_then(|r| self.take(r));
         if chosen.is_none() {
             self.unrouted += 1;
@@ -199,7 +206,7 @@ impl Routes {
         chosen
     }
 
-    fn take(&mut self, r: &Identity) -> Option<Mode> {
+    fn take(&mut self, r: &Identity) -> Option<(Mode, String)> {
         let key = (r.tenant.clone(), r.signal, r.batch.clone());
         for route in self.routes.iter_mut().filter(|route| route.matches(r)) {
             let taken = route.batches.get(&key).copied();
@@ -217,7 +224,7 @@ impl Routes {
                 route.batches.insert(key, taken.unwrap_or(0) + 1);
             }
             route.requests += 1;
-            return Some(route.mode);
+            return Some((route.mode, route.id.clone()));
         }
         None
     }
