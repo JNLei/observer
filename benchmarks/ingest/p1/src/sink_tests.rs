@@ -3,7 +3,10 @@
 //! A few tests need an attempt to be seen open within its 1-2 s of work.
 
 use super::*;
-use opentelemetry_proto::tonic::common::v1::{any_value::Value, AnyValue, KeyValue};
+use crate::routes;
+use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceResponse;
+use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceResponse;
+use opentelemetry_proto::tonic::common::v1::{any_value::Value, AnyValue};
 
 const RUN: &str = "run";
 const LONG: Duration = Duration::from_secs(60);
@@ -40,10 +43,22 @@ impl Rig {
         limit: usize,
         tokens: Option<[&str; 2]>,
     ) -> Rig {
-        let dir = std::env::temp_dir().join(format!("p1-sink-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let sink = open_sink(SinkArgs {
-            db: dir.join("sink.db"),
+        Rig::launch(name, limit, Rig::args(mode, max_handle, tokens)).await
+    }
+
+    /// A rig with `--trust-stamps --routes`.
+    async fn routed(name: &str, max_handle: Option<Duration>) -> Rig {
+        let args = SinkArgs {
+            trust_stamps: true,
+            routes: true,
+            ..Rig::args("ok", max_handle, None)
+        };
+        Rig::launch(name, MAX_CONNECTIONS, args).await
+    }
+
+    fn args(mode: &str, max_handle: Option<Duration>, tokens: Option<[&str; 2]>) -> SinkArgs {
+        SinkArgs {
+            db: PathBuf::new(),
             listen: String::new(),
             control: String::new(),
             mode: mode.to_string(),
@@ -53,8 +68,15 @@ impl Rig {
             reject_modulus: 2,
             trust_stamps: false,
             attempt_registry: max_handle,
-        })
-        .unwrap();
+            routes: false,
+        }
+    }
+
+    async fn launch(name: &str, limit: usize, args: SinkArgs) -> Rig {
+        let dir = std::env::temp_dir().join(format!("p1-sink-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = dir.join("sink.db");
+        let sink = open_sink(SinkArgs { db, ..args }).unwrap();
         let data = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let control = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let rig = Rig {
@@ -696,4 +718,686 @@ async fn a3_identity_failures_never_speak_for_another_attempt() {
     );
     assert_eq!(rig.count("deliveries WHERE tenant = 'a'"), 2);
     assert_eq!(rig.count("deliveries WHERE tenant = 'b'"), 1);
+}
+
+// Routes (R1-R10). `R11`, the CLI check, is in `tests/attempt_registry.rs`.
+
+const SIGNALS: [&str; 2] = ["logs", "traces"];
+
+/// One record of a batch as the intake stamps it: `stamp` is trusted, `claim`
+/// is the client's own `bench.tenant`.
+struct Stamped {
+    stamp: &'static str,
+    claim: &'static str,
+    batch: u8,
+    seq: u64,
+}
+
+fn record_id(batch: u8, ordinal: usize) -> String {
+    format!("{}-{ordinal}", format!("{batch:02x}").repeat(16))
+}
+
+fn string(key: &str, value: &str) -> KeyValue {
+    KeyValue {
+        key: key.to_string(),
+        value: Some(AnyValue {
+            value: Some(Value::StringValue(value.to_string())),
+        }),
+        ..Default::default()
+    }
+}
+
+/// Encode `records`, after letting `edit` damage each one's attributes.
+fn encode(signal: &str, records: &[Stamped], edit: impl Fn(usize, &mut Vec<KeyValue>)) -> Vec<u8> {
+    let attributes = |ordinal: usize, r: &Stamped, attrs: &mut Vec<KeyValue>| {
+        attrs.push(string(record::TRUSTED_TENANT_KEY, r.stamp));
+        attrs.push(string(record::RECORD_ID_KEY, &record_id(r.batch, ordinal)));
+        edit(ordinal, attrs);
+    };
+    let records = records.iter().enumerate();
+    if signal == "logs" {
+        let logs = records.map(|(i, r)| {
+            let mut log = record::gen_log(1, r.claim, r.seq, RUN);
+            attributes(i, r, &mut log.attributes);
+            log
+        });
+        wire::encode_logs_request(logs.collect())
+    } else {
+        let spans = records.map(|(i, r)| {
+            let mut span = record::gen_span(1, r.claim, r.seq, RUN);
+            attributes(i, r, &mut span.attributes);
+            span
+        });
+        wire::encode_traces_request(spans.collect())
+    }
+}
+
+fn batch_of_records(tenant: &'static str, batch: u8, seqs: &[u64]) -> Vec<Stamped> {
+    seqs.iter()
+        .map(|&seq| Stamped {
+            stamp: tenant,
+            claim: tenant,
+            batch,
+            seq,
+        })
+        .collect()
+}
+
+fn batch(signal: &str, tenant: &'static str, batch: u8, seqs: &[u64]) -> Vec<u8> {
+    encode(signal, &batch_of_records(tenant, batch, seqs), |_, _| {})
+}
+
+struct Answer {
+    status: u16,
+    head: String,
+    body: Vec<u8>,
+}
+
+impl Answer {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.head
+            .lines()
+            .find_map(|l| l.strip_prefix(name)?.strip_prefix(": "))
+    }
+
+    /// The rejected count of a 200, after checking its partial-success shape.
+    fn rejected(&self, signal: &str) -> usize {
+        assert_eq!(self.status, 200);
+        assert_eq!(self.header("content-type"), Some(PROTO));
+        let partial = if signal == "logs" {
+            ExportLogsServiceResponse::decode(&self.body[..])
+                .unwrap()
+                .partial_success
+                .map(|p| (p.rejected_log_records, p.error_message))
+        } else {
+            ExportTraceServiceResponse::decode(&self.body[..])
+                .unwrap()
+                .partial_success
+                .map(|p| (p.rejected_spans, p.error_message))
+        };
+        partial.map_or(0, |(rejected, message)| {
+            assert!(rejected > 0 && !message.is_empty());
+            rejected as usize
+        })
+    }
+
+    /// A routed error: matching encoding, a `Status`, and `Retry-After` only on
+    /// the retryable codes.
+    fn error(&self) -> u16 {
+        assert_eq!(self.header("content-type"), Some(PROTO));
+        let status = RpcStatus::decode(&self.body[..]).unwrap();
+        let (code, retry_after) = match self.status {
+            400 => (3, None),
+            429 => (8, Some("1")),
+            503 => (14, Some("1")),
+            other => panic!("unexpected status {other}"),
+        };
+        assert_eq!(status.code, code);
+        assert!(!status.message.is_empty());
+        assert_eq!(self.header("retry-after"), retry_after);
+        self.status
+    }
+}
+
+impl Rig {
+    async fn open_request(&self, signal: &str, headers: &str, body: &[u8]) -> TcpStream {
+        let head = String::from_utf8(head(headers, body.len())).unwrap();
+        let head = head.replace("/v1/logs", &format!("/v1/{signal}"));
+        self.raw(head.as_bytes(), body).await
+    }
+
+    /// `None` means the connection closed with no bytes.
+    async fn exchange(&self, signal: &str, headers: &str, body: &[u8]) -> Option<Answer> {
+        use tokio::io::AsyncReadExt;
+        let mut s = self.open_request(signal, headers, body).await;
+        let mut out = Vec::new();
+        let _ = timeout(WAIT, s.read_to_end(&mut out))
+            .await
+            .expect("bounded reply");
+        if out.is_empty() {
+            return None;
+        }
+        let split = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = String::from_utf8(out[..split].to_vec())
+            .unwrap()
+            .to_ascii_lowercase();
+        Some(Answer {
+            status: head[9..12].parse().unwrap(),
+            body: out[split + 4..].to_vec(),
+            head,
+        })
+    }
+
+    async fn answer(&self, signal: &str, body: &[u8]) -> Answer {
+        self.exchange(signal, "", body).await.expect("a reply")
+    }
+
+    async fn add(&self, spec: &str) {
+        let id = spec.split(' ').next().unwrap();
+        assert_eq!(
+            self.ctl(&format!("route add {spec}\n")).await,
+            format!("route=added {id}\n")
+        );
+    }
+
+    async fn routes(&self) -> serde_json::Value {
+        let reply = self.ctl("routes\n").await;
+        serde_json::from_str(&reply).expect(&reply)
+    }
+
+    /// `(requests, batches)` of each route, in order.
+    async fn hits(&self) -> Vec<(u64, u64)> {
+        self.routes().await["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                (
+                    r["requests"].as_u64().unwrap(),
+                    r["batches"].as_u64().unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    fn column(&self, sql: &str) -> Vec<String> {
+        let db = Connection::open(self.dir.join("sink.db")).unwrap();
+        let mut stmt = db.prepare(sql).unwrap();
+        let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+        rows.collect::<Result<_, _>>().unwrap()
+    }
+
+    fn stored(&self) -> Vec<String> {
+        self.column(
+            "SELECT signal || ' ' || tenant || ' ' || seq || ' ' || record_id
+             FROM deliveries ORDER BY id",
+        )
+    }
+
+    fn rejections(&self) -> Vec<String> {
+        self.column("SELECT signal || ' ' || tenant || ' ' || seq FROM rejections ORDER BY rowid")
+    }
+}
+
+fn row(signal: &str, tenant: &str, seq: u64, batch: u8, ordinal: usize) -> String {
+    format!("{signal} {tenant} {seq} {}", record_id(batch, ordinal))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn r01_flag_off_has_no_route_verbs() {
+    for (name, max_handle) in [("r01", None), ("r01-registry", Some(LONG))] {
+        let rig = Rig::new(name, "ok", max_handle).await;
+        assert_eq!(
+            rig.ctl("route add x * * * always 503\nroutes\nroute clear\n")
+                .await,
+            "error=unknown command route\nerror=unknown command routes\n\
+             error=unknown command route\n"
+        );
+        assert_eq!(
+            rig.ctl("mode 429\nmode partial:1\nmode delay:5\nmode\n")
+                .await,
+            "error=unknown mode 429\nerror=unknown mode partial:1\n\
+             error=unknown mode delay:5\nmode=ok\n"
+        );
+        assert_eq!(rig.post("", &batch("logs", "a", 1, &[1])).await, Some(200));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn r02_a_route_faults_only_its_tenant() {
+    for (name, max_handle) in [("r02", None), ("r02-registry", Some(LONG))] {
+        let rig = Rig::routed(name, max_handle).await;
+        rig.add("down a * * always 503").await;
+        for signal in SIGNALS {
+            let refused = rig.answer(signal, &batch(signal, "a", 1, &[1])).await;
+            assert_eq!(refused.error(), 503);
+            let served = rig.answer(signal, &batch(signal, "b", 2, &[1])).await;
+            assert_eq!(served.rejected(signal), 0);
+        }
+        assert_eq!(
+            rig.stored(),
+            [row("logs", "b", 1, 2, 0), row("traces", "b", 1, 2, 0)]
+        );
+        assert_eq!(rig.hits().await, [(2, 2)]);
+        assert_eq!(rig.routes().await["unrouted"], 2);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn r03_signal_and_sequence_bounds_are_inclusive() {
+    let rig = Rig::routed("r03", None).await;
+    rig.add("logs a logs 5-7 always 503").await;
+    rig.add("spans a traces 10-12 always 400").await;
+    let mut expected = Vec::new();
+    for (n, (signal, seqs, status)) in (1u8..).zip([
+        ("logs", &[4u64, 5][..], 200),
+        ("logs", &[5], 503),
+        ("logs", &[7, 8], 503),
+        ("logs", &[8], 200),
+        ("logs", &[10], 200),
+        ("traces", &[5], 200),
+        ("traces", &[9, 10], 200),
+        ("traces", &[10], 400),
+        ("traces", &[12, 13], 400),
+        ("traces", &[13], 200),
+    ]) {
+        let reply = rig.answer(signal, &batch(signal, "a", n, seqs)).await;
+        if status == 200 {
+            assert_eq!(reply.rejected(signal), 0, "{signal} {seqs:?}");
+            let rows = seqs.iter().enumerate();
+            expected.extend(rows.map(|(i, &seq)| row(signal, "a", seq, n, i)));
+        } else {
+            assert_eq!(reply.error(), status, "{signal} {seqs:?}");
+        }
+    }
+    assert_eq!(rig.stored(), expected);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn r04_first_counts_the_retry_of_one_batch() {
+    let rig = Rig::routed("r04", Some(LONG)).await;
+    rig.add("lost a * * first:1 commit_then_drop_reply").await;
+    let mut expected = Vec::new();
+    for (signal, first) in [("logs", 1u8), ("traces", 3)] {
+        for (n, seqs) in [(first, &[1u64, 2][..]), (first + 1, &[3])] {
+            let body = batch(signal, "a", n, seqs);
+            let attempts = u64::from(n) * 2;
+            let lost = rig.exchange(signal, &attempt(attempts), &body).await;
+            assert!(lost.is_none());
+            assert_eq!(rig.state(attempts).await, "committed:0");
+            let retry = rig.exchange(signal, &attempt(attempts + 1), &body).await;
+            assert_eq!(retry.unwrap().rejected(signal), 0);
+            let rows: Vec<String> = seqs
+                .iter()
+                .enumerate()
+                .map(|(i, &seq)| row(signal, "a", seq, n, i))
+                .collect();
+            expected.extend(rows.clone());
+            expected.extend(rows);
+        }
+    }
+    assert_eq!(rig.stored(), expected);
+    assert_eq!(rig.hits().await, [(4, 4)]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn r05_same_sequences_in_another_batch_count_separately() {
+    let rig = Rig::routed("r05", None).await;
+    rig.add("once a * * first:1 503").await;
+    for signal in SIGNALS {
+        let bodies = [1, 2].map(|n| batch(signal, "a", n, &[1, 2]));
+        for body in &bodies {
+            assert_eq!(rig.answer(signal, body).await.error(), 503);
+        }
+        for body in &bodies {
+            assert_eq!(rig.answer(signal, body).await.rejected(signal), 0);
+        }
+    }
+    assert_eq!(rig.count("deliveries"), 8);
+    assert_eq!(rig.hits().await, [(4, 4)]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn r06_partial_rejects_the_first_k_records() {
+    let rig = Rig::routed("r06", Some(LONG)).await;
+    rig.add("some a * 1-99 always partial:3").await;
+    rig.add("all a * 100-199 always partial:9").await;
+    rig.add("exact a * 200-299 always partial:5").await;
+    let (mut stored, mut rejected) = (Vec::new(), Vec::new());
+    let mut n = 0u8;
+    for signal in SIGNALS {
+        // Sequences descend: rejection goes by position, not by value.
+        for (top, k) in [(5u64, 3usize), (105, 5), (205, 5)] {
+            n += 1;
+            let seqs: Vec<u64> = (0..5).map(|i| top - i).collect();
+            let body = batch(signal, "a", n, &seqs);
+            let reply = rig.exchange(signal, &attempt(n.into()), &body).await;
+            assert_eq!(reply.unwrap().rejected(signal), k);
+            assert_eq!(rig.state(n.into()).await, format!("committed:{k}"));
+            for (i, &seq) in seqs.iter().enumerate() {
+                if i < k {
+                    rejected.push(format!("{signal} a {seq}"));
+                } else {
+                    stored.push(row(signal, "a", seq, n, i));
+                }
+            }
+        }
+    }
+    assert_eq!(rig.stored(), stored);
+    assert_eq!(rig.rejections(), rejected);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn r07_429_is_retryable_and_recorded_as_refused() {
+    for (name, max_handle) in [("r07", None), ("r07-registry", Some(LONG))] {
+        let rig = Rig::routed(name, max_handle).await;
+        rig.add("busy a * * first:1 429").await;
+        let mut expected = Vec::new();
+        for (n, signal) in [(1u8, "logs"), (2, "traces")] {
+            let body = batch(signal, "a", n, &[1]);
+            let id = u64::from(n) * 2;
+            let refused = rig.exchange(signal, &attempt(id), &body).await.unwrap();
+            assert_eq!(refused.error(), 429);
+            assert_eq!(rig.stored(), expected);
+            if max_handle.is_some() {
+                assert_eq!(rig.state(id).await, "refused");
+                let ended = format!(
+                    "attempts WHERE id = '{}' AND http_status = 429",
+                    self::id(id)
+                );
+                assert_eq!(rig.count(&ended), 1);
+            }
+            let retry = rig.exchange(signal, &attempt(id + 1), &body).await;
+            assert_eq!(retry.unwrap().rejected(signal), 0);
+            expected.push(row(signal, "a", 1, n, 0));
+            assert_eq!(rig.stored(), expected);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn r08_delayed_work_commits_after_disconnect() {
+    let rig = Rig::routed("r08", Some(LONG)).await;
+    rig.add("slow a * * always delay:1000").await;
+    let mut expected = Vec::new();
+    for (n, signal) in [(1u8, "logs"), (2, "traces")] {
+        let body = batch(signal, "a", n, &[1]);
+        let stream = rig.open_request(signal, &attempt(n.into()), &body).await;
+        rig.until_open(1).await;
+        drop(stream);
+        assert_eq!(rig.state(n.into()).await, "open");
+        assert_eq!(rig.stored(), expected);
+        rig.until(n.into(), "committed:0").await;
+        expected.push(row(signal, "a", 1, n, 0));
+        assert_eq!(rig.stored(), expected);
+    }
+    assert_eq!(rig.hits().await, [(2, 2)]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn r09_only_the_trusted_stamp_selects_a_route() {
+    let rig = Rig::routed("r09", None).await;
+    rig.add("down a * * always 503").await;
+    let claimed = |stamp, claim, batch| {
+        [Stamped {
+            stamp,
+            claim,
+            batch,
+            seq: 1,
+        }]
+    };
+    let mut expected = Vec::new();
+    let mut unrouted = 0;
+    for (n, signal) in [(1u8, "logs"), (2, "traces")] {
+        let routed = encode(signal, &claimed("a", "b", n), |_, _| {});
+        assert_eq!(rig.answer(signal, &routed).await.error(), 503);
+        let other = encode(signal, &claimed("b", "a", n + 10), |_, _| {});
+        assert_eq!(rig.answer(signal, &other).await.rejected(signal), 0);
+        expected.push(row(signal, "b", 1, n + 10, 0));
+
+        let mut mixed = batch_of_records("a", n + 20, &[1]);
+        mixed.extend(batch_of_records("b", n + 20, &[2]));
+        let mixed = encode(signal, &mixed, |_, _| {});
+        assert_eq!(rig.answer(signal, &mixed).await.rejected(signal), 0);
+        expected.push(row(signal, "a", 1, n + 20, 0));
+        expected.push(row(signal, "b", 2, n + 20, 1));
+        unrouted += 2;
+    }
+    assert_eq!(rig.stored(), expected);
+    assert_eq!(rig.hits().await, [(2, 2)]);
+    assert_eq!(rig.routes().await["unrouted"], unrouted);
+
+    // A stamp that disagrees with the bearer token takes no route either.
+    let args = SinkArgs {
+        trust_stamps: true,
+        routes: true,
+        ..Rig::args("ok", None, Some(TOKENS))
+    };
+    let rig = Rig::launch("r09-token", MAX_CONNECTIONS, args).await;
+    rig.add("down * * * always 503").await;
+    let auth = format!("Authorization: Bearer {}\r\n", TOKENS[0]);
+    let forged = batch("logs", "b", 1, &[1]);
+    assert_eq!(rig.post(&auth, &forged).await, Some(403));
+    assert_eq!(rig.hits().await, [(0, 0)]);
+    assert_eq!(
+        rig.post(&auth, &batch("logs", "a", 2, &[1])).await,
+        Some(503)
+    );
+    assert_eq!(rig.hits().await, [(1, 1)]);
+}
+
+/// Requests without a whole, unambiguous identity keep the global mode, so they
+/// cannot use up another request's hit.
+#[tokio::test(flavor = "multi_thread")]
+async fn r10_unidentified_requests_take_no_hit() {
+    let rig = Rig::routed("r10-identity", None).await;
+    rig.add("once * * * first:1 429").await;
+    let without =
+        |key: &'static str| move |_: usize, a: &mut Vec<KeyValue>| a.retain(|kv| kv.key != key);
+    let second = |key: &'static str, value: String| {
+        move |i: usize, a: &mut Vec<KeyValue>| {
+            if i == 1 {
+                a.retain(|kv| kv.key != key);
+                a.push(string(key, &value));
+            }
+        }
+    };
+    let records = batch_of_records("a", 1, &[1, 2]);
+    let other_run = string(record::RUN_KEY, "other");
+    for signal in SIGNALS {
+        let bodies = [
+            (
+                403,
+                encode(signal, &records, without(record::TRUSTED_TENANT_KEY)),
+            ),
+            (
+                403,
+                encode(signal, &records, without(record::RECORD_ID_KEY)),
+            ),
+            (
+                403,
+                encode(
+                    signal,
+                    &records,
+                    second(record::TRUSTED_TENANT_KEY, String::new()),
+                ),
+            ),
+            (
+                403,
+                encode(signal, &records, |_, a| a.push(other_run.clone())),
+            ),
+            (400, encode(signal, &records, without(record::SEQ_KEY))),
+            (
+                200,
+                encode(
+                    signal,
+                    &records,
+                    second(record::RECORD_ID_KEY, record_id(2, 1)),
+                ),
+            ),
+            (
+                200,
+                encode(
+                    signal,
+                    &records,
+                    second(record::RECORD_ID_KEY, "a-1".to_string()),
+                ),
+            ),
+            (
+                200,
+                encode(signal, &records, |_, a| {
+                    a.push(string(record::TRUSTED_TENANT_KEY, "a"))
+                }),
+            ),
+            (
+                200,
+                encode(signal, &records, |_, a| {
+                    a.push(string(record::RECORD_ID_KEY, &record_id(1, 0)))
+                }),
+            ),
+        ];
+        for (i, (status, body)) in bodies.iter().enumerate() {
+            assert_eq!(
+                rig.answer(signal, body).await.status,
+                *status,
+                "{signal} {i}"
+            );
+        }
+    }
+    assert_eq!(rig.answer("logs", b"\xff").await.status, 400);
+    assert_eq!(rig.hits().await, [(0, 0)]);
+    assert_eq!(rig.routes().await["unrouted"], 19);
+    let valid = batch("logs", "a", 1, &[1, 2]);
+    assert_eq!(rig.answer("logs", &valid).await.error(), 429);
+    assert_eq!(rig.hits().await, [(1, 1)]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn r10_bad_route_commands_change_nothing() {
+    let rig = Rig::routed("r10-grammar", None).await;
+    let empty = serde_json::json!({"routes": [], "unrouted": 0, "overflow": 0});
+    let long = "x".repeat(routes::MAX_NAME + 1);
+    let mut bad: Vec<String> = [
+        "route",
+        "route add",
+        "route drop x",
+        "route del x",
+        "route clear now",
+        "routes now",
+        "route add x a logs 1-2 always",
+        "route add x a logs 1-2 always 503 extra",
+        "route add x a metrics * always 503",
+        "route add x a logs 2-1 always 503",
+        "route add x a logs 0-1 always 503",
+        "route add x a logs 1- always 503",
+        "route add x a logs +1-2 always 503",
+        "route add x a logs 1 always 503",
+        "route add x a logs * first 503",
+        "route add x a logs * first:0 503",
+        "route add x a logs * first:1000001 503",
+        "route add x a logs * sometimes 503",
+        "route add x a logs * always 500",
+        "route add x a logs * always hang",
+        "route add x a logs * always delay",
+        "route add x a logs * always delay:0",
+        "route add x a logs * always delay:3600001",
+        "route add x a logs * always partial",
+        "route add x a logs * always partial:0",
+        "route add x a logs * always partial:-1",
+    ]
+    .map(String::from)
+    .to_vec();
+    bad.push(format!("route add {long} a logs * always 503"));
+    bad.push(format!("route add x {long} logs * always 503"));
+    for line in &bad {
+        let reply = rig.ctl(&format!("{line}\n")).await;
+        assert!(reply.starts_with("error="), "{line}: {reply}");
+        assert_eq!(reply.matches('\n').count(), 1, "{line}");
+        assert_eq!(rig.routes().await, empty, "{line}");
+    }
+    assert_eq!(rig.ctl("mode 429\n").await, "error=unknown mode 429\n");
+
+    rig.add("x a logs 3-4 first:2 partial:1").await;
+    let reply = rig.ctl("route add x b * * always ok\n").await;
+    assert_eq!(reply, "error=route x exists\n");
+    assert_eq!(
+        rig.routes().await["routes"],
+        serde_json::json!([
+            {"id": "x", "spec": "a logs 3-4 first:2 partial:1", "requests": 0, "batches": 0}
+        ])
+    );
+    let registry = Rig::routed("r10-hang", Some(LONG)).await;
+    registry.add("h a * * always hang").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn r10_first_match_wins_and_counts_survive_removal() {
+    let rig = Rig::routed("r10-order", None).await;
+    rig.add("one a * * first:1 400").await;
+    rig.add("two a * * first:2 429").await;
+    let body = batch("logs", "a", 1, &[1]);
+    for status in [400, 429, 429] {
+        assert_eq!(rig.answer("logs", &body).await.error(), status);
+    }
+    assert_eq!(rig.answer("logs", &body).await.rejected("logs"), 0);
+    assert_eq!(rig.hits().await, [(1, 1), (2, 1)]);
+    assert_eq!(rig.routes().await["unrouted"], 1);
+
+    let removed: serde_json::Value =
+        serde_json::from_str(&rig.ctl("route del one\n").await).unwrap();
+    assert_eq!(
+        (&removed["id"], &removed["requests"]),
+        (&"one".into(), &1.into())
+    );
+    let last: serde_json::Value = serde_json::from_str(&rig.ctl("route clear\n").await).unwrap();
+    assert_eq!(last["routes"][0]["requests"], 2);
+    assert_eq!(
+        rig.routes().await,
+        serde_json::json!({"routes": [], "unrouted": 1, "overflow": 0})
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn r10_fenced_and_duplicate_requests_take_no_hit() {
+    let rig = Rig::routed("r10-fenced", Some(LONG)).await;
+    rig.add("slow a * 100-100 always delay:1000").await;
+    rig.add("once a * * first:1 503").await;
+    let body = batch("logs", "a", 1, &[1]);
+    assert_eq!(rig.state(1).await, "refused");
+    assert_eq!(rig.post(&attempt(1), &body).await, Some(503));
+
+    let slow = batch("logs", "a", 2, &[100]);
+    let mut original = rig.send(&attempt(2), &slow).await;
+    rig.until_open(1).await;
+    assert_eq!(rig.post(&attempt(2), &slow).await, None);
+    assert_eq!(status(&mut original).await, Some(200));
+    assert_eq!(rig.post(&attempt(2), &slow).await, None);
+
+    assert_eq!(rig.ctl("resolve legacy\n").await, "{\"open\":0}\n");
+    assert_eq!(rig.post("", &body).await, Some(503));
+    assert_eq!(rig.hits().await, [(1, 1), (0, 0)]);
+    assert_eq!(rig.routes().await["unrouted"], 0);
+
+    let first = rig.exchange("logs", &attempt(3), &body).await.unwrap();
+    assert_eq!(first.error(), 503);
+    assert_eq!(rig.hits().await, [(1, 1), (1, 1)]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn r10_bounds_set_overflow() {
+    let rig = Rig::routed("r10-bounds", None).await;
+    rig.add("once a logs * first:1 503").await;
+    rig.add("rest a traces * always 429").await;
+    for n in 2..routes::MAX_ROUTES {
+        rig.add(&format!("r{n} b * * always ok")).await;
+    }
+    let reply = rig.ctl("route add over a * * always ok\n").await;
+    assert_eq!(reply, "error=route table full\n");
+    assert_eq!(rig.routes().await["overflow"], 1);
+
+    let identity = |n: usize| Identity {
+        tenant: "a".into(),
+        signal: "logs",
+        first_seq: n as u64,
+        batch: n.to_string(),
+    };
+    {
+        let mut routes = rig.sink.routes.as_ref().unwrap().lock().unwrap();
+        for n in 0..routes::MAX_BATCHES {
+            assert_eq!(routes.choose(Some(&identity(n))), Some(Mode::Serve503));
+        }
+    }
+    assert_eq!(rig.routes().await["overflow"], 1);
+    // An untracked `first:N` keeps the global mode; `always` still applies.
+    // These sequences are above every synthetic one.
+    let logs = batch("logs", "a", 1, &[20_000]);
+    assert_eq!(rig.answer("logs", &logs).await.rejected("logs"), 0);
+    let traces = batch("traces", "a", 2, &[20_001]);
+    assert_eq!(rig.answer("traces", &traces).await.error(), 429);
+    let routes = rig.routes().await;
+    assert_eq!(routes["overflow"], 3);
+    assert_eq!(routes["routes"][1]["requests"], 1);
+    assert_eq!(routes["routes"][1]["batches"], 0);
+    rig.ctl("route clear\n").await;
+    assert_eq!(rig.routes().await["overflow"], 3);
 }

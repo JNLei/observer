@@ -6,6 +6,7 @@ mod gen;
 mod reconcile;
 mod record;
 mod registry;
+mod routes;
 mod sink;
 mod wire;
 
@@ -75,6 +76,19 @@ fn attempt_registry(flags: &HashMap<String, Vec<String>>) -> Result<Option<Durat
     }
 }
 
+/// `--routes` turns sink routes on. It needs `--trust-stamps`, so that a route
+/// never keys on a client's tenant claim.
+fn routes(flags: &HashMap<String, Vec<String>>) -> Result<bool> {
+    match flags.get("routes") {
+        None => Ok(false),
+        Some(v) if !v.is_empty() => bail!("--routes takes no value"),
+        Some(_) if !flags.contains_key("trust-stamps") => {
+            bail!("--routes requires --trust-stamps")
+        }
+        Some(_) => Ok(true),
+    }
+}
+
 fn main() -> Result<()> {
     let (command, flags) = parse_args()?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -109,6 +123,7 @@ fn main() -> Result<()> {
             reject_modulus: parse(&flags, "reject-modulus", 0u64)?,
             trust_stamps: flags.contains_key("trust-stamps"),
             attempt_registry: attempt_registry(&flags)?,
+            routes: routes(&flags)?,
         })),
         "reconcile" => {
             let seed: u64 = parse(&flags, "seed", 0)?;

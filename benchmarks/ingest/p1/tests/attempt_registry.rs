@@ -512,3 +512,25 @@ fn failed_activation_still_stops_a_running_flag_off_sink() {
     assert_eq!(new.post(3), Some(200));
     assert_eq!(stored(&dir.db()), (3, 2));
 }
+
+#[test]
+fn r11_routes_need_trusted_stamps_and_take_no_value() {
+    let dir = Dir::new("routes-cli");
+    let value = "takes no value";
+    for (flags, expected) in [
+        (&["--routes"][..], "--routes requires --trust-stamps"),
+        (&["--routes", "on", "--trust-stamps"], value),
+        (&["--routes=true", "--trust-stamps"], value),
+        (&["--routes=", "--trust-stamps"], value),
+    ] {
+        let reason = spawn(&dir.db(), "ok", flags).refused();
+        assert!(reason.contains(expected), "{flags:?}: {reason}");
+        assert!(!dir.db().exists(), "{flags:?}");
+    }
+    let sink = Sink::start_with(&dir.db(), "ok", &["--trust-stamps", "--routes"]);
+    assert_eq!(
+        sink.ctl("route add x a logs * always 429"),
+        "route=added x\n"
+    );
+    assert!(sink.ctl("routes").starts_with("{\"overflow\":0,"));
+}
