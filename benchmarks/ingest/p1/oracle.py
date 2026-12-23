@@ -9,25 +9,34 @@ Evidence (the caller loads it; `tenant` is a name, `signal` is logs or traces):
 - `ledger`: the lines of every generator run that sent to these tenants.
 - `arrivals`, `deliveries`, `rejections`, `attempts`: the sink's rows.
   `attempts` is needed unless `expect["registry"]` is false.
-- `arrival_status`: the reply to `arrivals`. `sink_log`: every sink's output.
+- `arrival_status`: the reply to `arrivals`. `sink_log`: every sink process's
+  output, with one `SINK_READY ... arrivals=on` line per process.
 - `routes`: `routes` replies, summed by the caller across removals and restarts.
 - `log`: rows still in the Observer ingest log, as `tenant, signal, batch` (hex),
   `tenant_seq, n, outcome, outcome_ns, auth_hold, auth_hold_ns, delivery_flags,
   rejected_count`. The logs must be new for the trial.
-- `reconcile`: the verdict of the unchanged reconciler.
+- `reconcile`: the verdict of the unchanged reconciler, with all four fidelity
+  lists.
 - `clock`: `[[wall_ns, monotonic_ns] at start, [..] at end]`.
 - Optional: `samples` (status: `tenant, signal, start_ns, end_ns,
   reported_tenant, committed, indexed, completeness, faulted`, checked against
-  `tenant_ids`), `attempt_samples` (`t_ns, attempts`) and `consumer`
-  (`ambiguous`, summed over both signals).
+  `tenant_ids`; when given, every tenant and signal whose order is known needs
+  one), `attempt_samples` (`t_ns, attempts`) and `consumer` (`ambiguous`, summed
+  over both signals).
 
-Expect: `classes` (exact count per class, over acknowledged record copies),
-`route_hits` (`{route id: hits}`), `lost_replies`, `accounting` (legacy or
-probe), `max_copies` (per batch and sequence, default 1), `drained` (default
-true), `registry` (default true), `hold_ns` (when a held batch's credential was
-revoked, default 0) and `requires` (optional evidence keys that must be present
-and not empty). An outage, kill or revocation is a fault of the scenario that
-this function cannot see; the scenario must show that it happened.
+Every delivery must belong to exactly one arrival, by batch and `received_ns`.
+With the registry, a committed attempt's arrival owns one delivery per record
+it did not reject, and any other arrival owns none.
+
+Expect: `classes` (required: exact count per class, over acknowledged record
+copies), `route_hits` (`{route id: hits}`), `lost_replies` (required once a
+reply was to be dropped or hung), `accounting` (legacy or probe), `max_copies`
+(per batch and sequence, default 1), `drained` (default true), `registry`
+(default true), `hold_ns` (when a held batch's credential was revoked, default
+0), `sink_starts` (sink processes, default 1) and `requires` (optional evidence
+keys that must be present and not empty). Any other key or value is rejected.
+An outage, kill or revocation is a fault of the scenario that this function
+cannot see; the scenario must show that it happened.
 
 What this cannot establish, and does not claim:
 
@@ -40,6 +49,11 @@ What this cannot establish, and does not claim:
 - That a 503 from intake committed nothing; only a 429 is read as a refusal.
 - A batch's `tenant_seq` unless its tenant and signal were sent to one request at
   a time with every outcome known.
+- Which of two identical copies an accepted, deleted row was. A sample that
+  could mean either is rejected.
+- Without the registry: how many records an arrival should have stored, or that
+  a routed refusal was answered.
+- That a supplied `sink_log` is complete beyond its `SINK_READY` lines.
 - Anything between two samples, or about an attempt no sample saw.
 - Historical duplicate flags: an accepted row and its flags are deleted.
 """
@@ -58,9 +72,10 @@ VIOLATIONS = (
 
 INVALID = (
     "ambiguous_attribution", "ambiguous_rejection", "arrival_write_failed",
-    "attempt_still_open", "attempt_without_arrival", "clock_step",
-    "evidence_missing",
-    "fault_not_observed", "intake_partial", "lost_reply_disagreement",
+    "attempt_still_open", "attempt_without_arrival", "bad_expectation",
+    "clock_step", "evidence_missing",
+    "fault_not_observed", "incoherent_delivery", "intake_partial",
+    "lost_reply_disagreement",
     "nothing_exercised", "route_overflow", "sink_commit_failed", "sink_fault",
     "timing_ambiguous", "unattributed_arrival", "unattributed_delivery",
     "unclassified_row", "unmapped_row", "unresolved_ledger",
@@ -73,6 +88,15 @@ REQUIRED = (
     "rejections", "log", "reconcile", "clock",
 )
 
+EXPECT_KEYS = (
+    "accounting", "classes", "drained", "hold_ns", "lost_replies", "max_copies",
+    "registry", "requires", "route_hits", "sink_starts",
+)
+
+# Arrival modes that answer an error of their own, or that lose the reply.
+REFUSING = ("503", "400", "429")
+LOSING = ("commit_then_drop_reply", "hang")
+
 # What the sink prints when its own evidence or storage failed.
 SINK_LOG_MARKERS = (
     ("sink arrival write failed", "arrival_write_failed"),
@@ -84,7 +108,9 @@ SINK_LOG_MARKERS = (
 )
 
 FIDELITY = ("corrupt", "foreign_run", "stranded", "a3_transform_mismatch")
-# Ingest log outcomes: 2 partial, 3 rejected, 4 corrupt, 5 retry exhausted.
+# Ingest log outcomes: 1 accepted, 2 partial, 3 rejected, 4 corrupt, 5 retry
+# exhausted.
+ACCEPTED = 1
 PARTIAL = 2
 QUARANTINE = (3, 4, 5)
 POSSIBLY_IN_SINK = 1 << 1
@@ -120,6 +146,37 @@ class _Findings:
 
 def _seqs(first, last):
     return range(first, last + 1)
+
+
+def _check_expect(expect, found):
+    """Reject what is undeclared or unknown. False when a value is unusable."""
+    def count(value, least=0):
+        return type(value) is int and value >= least
+
+    def counts(value):
+        return isinstance(value, dict) and all(map(count, value.values()))
+
+    valid = {
+        "accounting": lambda v: v in ("legacy", "probe"),
+        "classes": lambda v: counts(v) and set(v) <= set(CLASSES),
+        "drained": lambda v: type(v) is bool,
+        "hold_ns": count,
+        "lost_replies": lambda v: v is None or count(v),
+        "max_copies": lambda v: count(v, 1),
+        "registry": lambda v: type(v) is bool,
+        "requires": lambda v: isinstance(v, (list, tuple))
+        and all(isinstance(k, str) for k in v),
+        "route_hits": counts,
+        "sink_starts": lambda v: count(v, 1),
+    }
+    for key in sorted(set(expect) - set(EXPECT_KEYS)):
+        found.void("bad_expectation", "unknown key %s" % key)
+    bad = [k for k in EXPECT_KEYS if k in expect and not valid[k](expect[k])]
+    for key in bad:
+        found.void("bad_expectation", "bad value of %s" % key)
+    if "classes" not in expect:
+        found.void("bad_expectation", "classes not declared")
+    return not bad
 
 
 def _record_id_batch(record_id):
@@ -192,12 +249,16 @@ def _batches(arrivals, found):
 def _retained(log, shapes, ordered, found):
     """Batch ID to its ingest log row. A batch that never arrived takes its
     sequences from `tenant_seq` order, which is added to `shapes`."""
-    rows = {}
+    rows, positions = {}, set()
     for row in log:
         batch, pair = row["batch"], (row["tenant"], row["signal"])
         if batch in rows:
             found.void("ambiguous_attribution", "two log rows for batch %s" % batch)
             continue
+        position = pair + (row["tenant_seq"],)
+        if position in positions:
+            found.void("ambiguous_attribution", "two log rows at %s/%s/%s" % position)
+        positions.add(position)
         mapped = None
         acked = ordered.get(pair)
         if acked is not None:
@@ -221,9 +282,29 @@ def _retained(log, shapes, ordered, found):
     return rows
 
 
-def _delivered(deliveries, shapes, found):
-    """`(batch, seq)` to its physical deliveries."""
+def _owners(arrivals, found):
+    """`(batch, received_ns)` to its arrival's index: the sink writes both into
+    every delivery of a request. Also the indexes that share a key."""
+    owners, shared, ids = {}, set(), set()
+    for index, row in enumerate(arrivals):
+        if row["id"] in ids:
+            found.void("ambiguous_attribution", "two arrivals numbered %s" % row["id"])
+        ids.add(row["id"])
+        if not row["batch"]:
+            continue
+        key = (row["batch"], row["received_ns"])
+        if key in owners:
+            found.void("ambiguous_attribution", "two arrivals of %s at %s" % key)
+            shared |= {owners[key], index}
+        owners[key] = index
+    return owners, shared
+
+
+def _delivered(deliveries, shapes, arrived, found):
+    """`(batch, seq)` to its physical deliveries, and each arrival's index to
+    the deliveries it owns."""
     delivered, owners = defaultdict(list), {}
+    owned = defaultdict(list)
     for row in deliveries:
         record = (row["tenant"], row["signal"], row["seq"])
         batch = _record_id_batch(row["record_id"])
@@ -235,10 +316,58 @@ def _delivered(deliveries, shapes, found):
         if owners.setdefault(row["record_id"], record) != record:
             found.violation("record_id_collision", row["record_id"])
         delivered[batch, row["seq"]].append(row)
+        index = arrived.get((batch, row["received_ns"]))
+        if index is None:
+            found.void("unattributed_delivery",
+                       "no arrival of %s at %s" % (batch, row["received_ns"]))
+        else:
+            owned[index].append(row)
     for (batch, seq), copies in delivered.items():
         if len({c["record_id"] for c in copies}) > 1:
             found.violation("record_id_unstable", "batch %s seq %s" % (batch, seq))
-    return delivered
+    return delivered, owned
+
+
+def _check_owned(arrivals, owned, shared, attempts, rejections, lost, registry,
+                 found):
+    """Hold each arrival's deliveries to what its attempt says it did, and each
+    planned refusal or rejection to having happened."""
+    rejected = {(r["tenant"], r["signal"], r["seq"]) for r in rejections}
+    for index, row in enumerate(arrivals):
+        if (not row["batch"] or index in shared
+                or row["records"] != row["last_seq"] - row["first_seq"] + 1):
+            continue
+        pair = (row["tenant"], row["signal"])
+        got = owned.get(index, [])
+        seqs = {d["seq"] for d in got}
+        where = "arrival %s" % row["id"]
+        if len(seqs) != len(got):
+            found.void("incoherent_delivery", "%s stored a sequence twice" % where)
+        refusing = row["mode"] in REFUSING
+        rejecting = row["route"] is not None and row["mode"].startswith("partial")
+        expected = 0 if refusing else None
+        if registry:
+            attempt = attempts.get(row["attempt"])
+            if attempt is None or attempt["state"] == "open":
+                continue
+            committed = attempt["state"] == "committed"
+            expected = row["records"] - attempt["rejected"] if committed else 0
+            if refusing and not (attempt["state"] == "refused"
+                                 and attempt["http_status"] == int(row["mode"])):
+                found.void("fault_not_observed",
+                           "%s was not refused with %s" % (where, row["mode"]))
+            if rejecting and not (committed and attempt["rejected"]):
+                found.void("fault_not_observed", "%s rejected nothing" % where)
+        elif rejecting and len(seqs) == row["records"]:
+            found.void("fault_not_observed", "%s rejected nothing" % where)
+        if expected is None or len(got) == expected:
+            continue
+        # Fewer deliveries are explained only by records already reported lost.
+        absent = [pair + (seq,) for seq in _seqs(row["first_seq"], row["last_seq"])
+                  if seq not in seqs and pair + (seq,) not in rejected]
+        if len(got) > expected or not absent or any(r not in lost for r in absent):
+            found.void("incoherent_delivery",
+                       "%s owns %s deliveries, not %s" % (where, len(got), expected))
 
 
 def _class_of(batch, seq, shape, delivered, row, rejected, found):
@@ -252,11 +381,10 @@ def _class_of(batch, seq, shape, delivered, row, rejected, found):
             return "sink_rejected"
     if row["outcome"] in QUARANTINE:
         return "quarantined"
-    if row["auth_hold"]:
-        return "held"
     if row["outcome"] is None:
-        return "open"
-    if row["outcome"] == PARTIAL:
+        return "held" if row["auth_hold"] else "open"
+    # A hold does not excuse an outcome that says the record was dealt with.
+    if row["outcome"] == PARTIAL or (row["outcome"] == ACCEPTED and row["auth_hold"]):
         return "missing"
     found.void("unclassified_row", "batch %s outcome %s" % (batch, row["outcome"]))
     return "missing"
@@ -343,6 +471,15 @@ def _check_sink(evidence, expect, shapes, found):
     for marker, name in SINK_LOG_MARKERS:
         if marker in evidence["sink_log"]:
             found.void(name, marker)
+    ready = [line.split() for line in evidence["sink_log"].splitlines()
+             if line.startswith("SINK_READY ")]
+    starts = expect.get("sink_starts", 1)
+    if len(ready) != starts or any("arrivals=on" not in line for line in ready):
+        found.void("evidence_missing",
+                   "sink_log needs %s SINK_READY lines with arrivals=on" % starts)
+    for name in FIDELITY:
+        if not isinstance(evidence["reconcile"].get(name), list):
+            found.void("evidence_missing", "reconcile.%s" % name)
     status = evidence["arrival_status"]
     if status.get("failed") != 0:
         found.void("arrival_write_failed", "failed=%s" % status.get("failed"))
@@ -375,7 +512,7 @@ def _check_sink(evidence, expect, shapes, found):
         attempt = attempts.get(row["attempt"])
         if attempt is None:
             found.void("ambiguous_attribution", "arrival %s has no attempt" % row["id"])
-        elif attempt["state"] == "refused" and row["mode"] not in ("503", "400", "429"):
+        elif attempt["state"] == "refused" and row["mode"] not in REFUSING:
             found.void("sink_commit_failed", "attempt %s was to store" % row["attempt"])
     for key, attempt in attempts.items():
         # A probe's fence of an unseen ID is `refused` with no status.
@@ -388,6 +525,8 @@ def _check_sink(evidence, expect, shapes, found):
 def _check_lost_replies(evidence, expect, delivered, attempts, found):
     planned = expect.get("lost_replies")
     if planned is None:
+        if any(a["mode"] in LOSING for a in evidence["arrivals"]):
+            found.void("bad_expectation", "lost_replies not declared")
         return
     consumer = evidence.get("consumer")
     if consumer is None:
@@ -395,13 +534,12 @@ def _check_lost_replies(evidence, expect, delivered, attempts, found):
         return
     registry = expect.get("registry", True)
     arrivals = evidence["arrivals"]
-    dropped, dropped_at, hung = Counter(), {}, 0
+    dropped, hung = Counter(), 0
     for row in arrivals:
         attempt = attempts.get(row["attempt"])
         if row["mode"] == "commit_then_drop_reply":
             if not registry or (attempt and attempt["state"] == "committed"):
                 dropped[row["batch"]] += 1
-                dropped_at.setdefault(row["batch"], row["received_ns"])
         elif row["mode"] == "hang" and attempt and attempt["state"] == "aborted":
             hung += 1
     unreplied = Counter()
@@ -412,15 +550,11 @@ def _check_lost_replies(evidence, expect, delivered, attempts, found):
             if unreplied[row["batch"], seq] != dropped[row["batch"]]:
                 found.void("lost_reply_disagreement", "batch %s" % row["batch"])
     shown = sum(dropped.values()) + hung
-    faulted = sum(a["mode"] in ("commit_then_drop_reply", "hang") for a in arrivals)
+    faulted = sum(a["mode"] in LOSING for a in arrivals)
     if not planned == shown == faulted == consumer["ambiguous"]:
         found.void("lost_reply_disagreement",
                    "planned %s, arrivals %s, shown %s, consumer %s"
                    % (planned, faulted, shown, consumer["ambiguous"]))
-    if expect.get("accounting") == "probe":
-        for row in arrivals:
-            if row["received_ns"] > dropped_at.get(row["batch"], float("inf")):
-                found.violation("resent_after_commit", "batch %s" % row["batch"])
 
 
 def _commit_time_known(copy, batch_attempts, by_time, found):
@@ -452,11 +586,26 @@ def _check_samples(evidence, sends, ordered, shapes, delivered, rows, attempts,
     for row in evidence["arrivals"]:
         if row["attempt"] in attempts:
             batch_attempts[row["batch"]].append(attempts[row["attempt"]])
+    for batch, row in rows.items():
+        if ((row["outcome"] is not None and row["outcome_ns"] is None)
+                or (row["auth_hold"] and row["auth_hold_ns"] is None)):
+            found.void("timing_ambiguous", "batch %s settled at no time" % batch)
+    sampled = {(s["tenant"], s["signal"]) for s in samples}
+    for pair, acked in ordered.items():
+        if samples and acked and pair not in sampled:
+            found.void("evidence_missing", "samples of %s/%s" % pair)
+
+    def delivered_by(batch, seq, end):
+        return any(_commit_time_known(c, batch_attempts[batch], end, found)
+                   for c in delivered.get((batch, seq), ()))
+
     highest = {}
     for sample in sorted(samples, key=lambda s: s["end_ns"]):
         pair, end = (sample["tenant"], sample["signal"]), sample["end_ns"]
         where = "%s/%s at %s" % (pair + (end,))
-        if sample["reported_tenant"] != ids.get(sample["tenant"]):
+        if ids.get(sample["tenant"]) is None:
+            found.void("evidence_missing", "tenant_ids of %s" % sample["tenant"])
+        elif sample["reported_tenant"] != ids[sample["tenant"]]:
             found.violation("tenant_mismatch", where)
         positions = (sample["committed"], sample["indexed"])
         before = highest.get(pair, (0, 0))
@@ -472,6 +621,8 @@ def _check_samples(evidence, sends, ordered, shapes, delivered, rows, attempts,
             found.violation("committed_out_of_bounds", where)
 
         indexed = sample["indexed"]
+        if indexed > sample["committed"]:
+            found.violation("index_overclaim", where)
         if sample["completeness"] == "complete":
             gap = sample["faulted"]
             for row in rows.values():
@@ -495,28 +646,50 @@ def _check_samples(evidence, sends, ordered, shapes, delivered, rows, attempts,
             continue
         required = Counter(seq for send in acked[:indexed]
                            for seq in _seqs(send["first_seq"], send["last_seq"]))
-        for seq, count in required.items():
-            # A record that is never accounted for is already reported lost.
-            if pair + (seq,) in lost:
+        # A position with a retained row names its batch: no copy of the same
+        # sequences stands in for it.
+        named = Counter()
+        for batch, row in rows.items():
+            if (row["tenant"], row["signal"]) != pair or row["tenant_seq"] > indexed:
                 continue
-            shown = 0
-            for batch, shape in shapes.items():
-                if shape[:2] != pair or not shape[2] <= seq <= shape[3]:
-                    continue
-                row = rows.get(batch)
-                settled = row is not None and (
-                    (row["outcome"] is not None and (row["outcome_ns"] or 0) <= end)
-                    or (row["auth_hold"] and (row["auth_hold_ns"] or 0) <= end))
-                shown += settled or any(
-                    _commit_time_known(c, batch_attempts[batch], end, found)
-                    for c in delivered.get((batch, seq), ()))
-            if shown < count:
+            settled = (
+                (row["outcome"] is not None and (row["outcome_ns"] or 0) <= end)
+                or (row["auth_hold"] and (row["auth_hold_ns"] or 0) <= end))
+            for seq in _seqs(shapes[batch][2], shapes[batch][3]):
+                named[seq] += 1
+                # A record that is never accounted for is already reported lost.
+                if not (settled or pair + (seq,) in lost
+                        or delivered_by(batch, seq, end)):
+                    found.violation("index_overclaim", where)
+        # The other positions' rows were deleted as accepted, so each needs a
+        # delivery of its own batch.
+        for seq, count in required.items():
+            need = count - named[seq]
+            if need <= 0 or pair + (seq,) in lost:
+                continue
+            others = [b for b, shape in shapes.items() if b not in rows
+                      and shape[:2] == pair and shape[2] <= seq <= shape[3]]
+            shown = sum(delivered_by(b, seq, end) for b in others)
+            if shown < need:
                 found.violation("index_overclaim", where)
-                break
+            elif shown < len(others) and count < sum(
+                    s["sent_ns"] <= end and s["first_seq"] <= seq <= s["last_seq"]
+                    for s in own):
+                # A later copy may be the one stored.
+                found.void("ambiguous_attribution",
+                           "which copy of %s/%s/%s is indexed" % (pair + (seq,)))
 
 
 def _check_attempt_samples(evidence, expect, attempts, found):
     if expect.get("accounting") == "probe":
+        # A probe learns of a commit, so it never sends that batch again.
+        committed = set()
+        for row in sorted(evidence["arrivals"], key=lambda a: a["received_ns"]):
+            if row["batch"] in committed:
+                found.violation("resent_after_commit", "batch %s" % row["batch"])
+            attempt = attempts.get(row["attempt"])
+            if attempt and row["batch"] and attempt["state"] == "committed":
+                committed.add(row["batch"])
         spans = defaultdict(list)
         for row in evidence["arrivals"]:
             attempt = attempts.get(row["attempt"])
@@ -547,8 +720,25 @@ def _check_attempt_samples(evidence, expect, attempts, found):
                         % len(samples[-1]["attempts"]))
 
 
+def _explained(diff, violations):
+    """Whether losses, open rows and held batches that reached the sink, each
+    already reported, account for the whole difference in class counts."""
+    if sum(diff.values()):
+        return False
+    into = set()
+    if "acked_missing" in violations or "genuine_copy_lost" in violations:
+        into.add("missing")
+    if "not_drained" in violations:
+        into.add("open")
+    if "held_delivered" in violations and diff["stored"] <= -diff["held"]:
+        into.add("stored")
+    return {name for name, change in diff.items() if change > 0} <= into
+
+
 def judge(evidence, expect):
     found = _Findings()
+    if not _check_expect(expect, found):
+        return found.result()
     required = list(REQUIRED) + list(expect.get("requires", ()))
     if expect.get("registry", True):
         required.append("attempts")
@@ -570,9 +760,12 @@ def judge(evidence, expect):
     shapes = _batches(evidence["arrivals"], found)
     attempts = _check_sink(evidence, expect, shapes, found)
     rows = _retained(evidence["log"], shapes, ordered, found)
-    delivered = _delivered(evidence["deliveries"], shapes, found)
+    arrived, shared = _owners(evidence["arrivals"], found)
+    delivered, owned = _delivered(evidence["deliveries"], shapes, arrived, found)
     classes, lost = _check_copies(sends, shapes, delivered, rows,
                                   evidence["rejections"], expect, found)
+    _check_owned(evidence["arrivals"], owned, shared, attempts,
+                 evidence["rejections"], lost, expect.get("registry", True), found)
     _check_rows(evidence["arrivals"], delivered, rows, expect, found)
     _check_lost_replies(evidence, expect, delivered, attempts, found)
     _check_samples(evidence, sends, ordered, shapes, delivered, rows, attempts,
@@ -582,10 +775,12 @@ def judge(evidence, expect):
         if evidence["reconcile"].get(name):
             found.violation(name, str(evidence["reconcile"][name][:5]))
 
-    # Counts are judged last: any finding above already explains a difference.
+    # Counts are judged last, against the findings that move records between
+    # classes.
     wanted = expect.get("classes")
-    if wanted is not None and not found.violations:
-        if {name: wanted.get(name, 0) for name in CLASSES} != classes:
+    if wanted is not None:
+        diff = {name: classes[name] - wanted.get(name, 0) for name in CLASSES}
+        if any(diff.values()) and not _explained(diff, found.violations):
             found.violation("class_count_mismatch", str(classes))
     copies = Counter()
     for (batch, _), physical in delivered.items():

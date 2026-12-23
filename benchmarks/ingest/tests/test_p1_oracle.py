@@ -12,7 +12,7 @@ spec = importlib.util.spec_from_file_location("p1_oracle", ORACLE_PATH)
 oracle = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(oracle)
 
-TENANTS = {"a": 1, "b": 2}
+TENANTS = {"a": 1, "b": 2, "d": 4}
 
 
 def batch_id(n):
@@ -39,7 +39,7 @@ class Trace:
                                 http_status=status, rejected=0))
 
     def arrive(self, batch, tenant, first, last, at, mode="ok", route=None,
-               state="committed", ended=None, status=None):
+               state="committed", ended=None, status=None, rejected=0):
         attempt = "attempt-%d" % (len(self.arrivals) + 1)
         self.arrivals.append({
             "id": len(self.arrivals) + 1, "attempt": attempt, "tenant": tenant,
@@ -49,15 +49,19 @@ class Trace:
         self.attempts.append({
             "id": attempt, "state": state, "started_ns": at,
             "terminal_ns": at + 20 if ended is None else ended,
-            "http_status": status, "rejected": 0 if state == "committed" else None})
+            "http_status": status,
+            "rejected": rejected if state == "committed" else None})
         return attempt
 
     def store(self, batch, tenant, seqs, at, replied=True, first=None):
+        # As the sink does, stamp the request's arrival time on each delivery.
+        received = max((a["received_ns"] for a in self.arrivals
+                        if a["batch"] == batch and a["received_ns"] <= at), default=at)
         for seq in seqs:
             ordinal = seq - (seqs[0] if first is None else first)
             self.deliveries.append({
                 "tenant": tenant, "signal": "logs", "seq": seq,
-                "record_id": "%s-%d" % (batch, ordinal), "received_ns": at - 5,
+                "record_id": "%s-%d" % (batch, ordinal), "received_ns": received,
                 "committed_ns": at, "replied_ns": at + 1 if replied else None})
 
     def row(self, batch, tenant, tenant_seq, n, outcome=None, at=None, held=None,
@@ -76,9 +80,10 @@ class Trace:
         evidence = {
             "ledger": self.ledger, "arrivals": self.arrivals,
             "arrival_status": {"rows": len(self.arrivals), "failed": 0},
-            "sink_log": "SINK_READY sqlite=3 mode=ok\n",
+            "sink_log": "SINK_READY sqlite=3 mode=ok arrivals=on\n",
             "deliveries": self.deliveries, "rejections": self.rejections,
-            "attempts": self.attempts, "log": self.log, "reconcile": {},
+            "attempts": self.attempts, "log": self.log,
+            "reconcile": {name: [] for name in oracle.FIDELITY},
             "clock": [[1000, 0], [2000, 1000]],
             "routes": {"overflow": 0, "routes": [
                 {"id": k, "requests": v} for k, v in hits.items()]},
@@ -109,7 +114,7 @@ def legacy():
     t.store(A2, "a", [3, 4], 1000, replied=False)
     t.arrive(A2, "a", 3, 4, 1980)
     t.store(A2, "a", [3, 4], 2000)
-    t.arrive(A3, "a", 5, 6, 1100, mode="partial:1", route="part")
+    t.arrive(A3, "a", 5, 6, 1100, mode="partial:1", route="part", rejected=1)
     t.rejections.append({"tenant": "a", "signal": "logs", "seq": 5})
     t.store(A3, "a", [6], 1120, first=5)
     t.row(A3, "a", 3, 2, outcome=2, at=1130, rejected=1)
@@ -207,7 +212,11 @@ def genuine_copy_lost(e, x):
 
 
 def replay_excess(e, x):
-    e["deliveries"] += [dict(one(e["deliveries"], seq=1, tenant="a"))] * 2
+    t = Trace()
+    for at in (2500, 2600):
+        t.arrive(A1, "a", 1, 2, at)
+        t.store(A1, "a", [1, 2], at + 10)
+    extend(e, t)
 
 
 def refused_present(e, x):
@@ -256,6 +265,8 @@ def not_drained(e, x):
     t.send("d", 1, 1, 10)
     t.row(NEW, "d", 1, 1)
     extend(e, t)
+    e["samples"].append(sample("d", 5000, 1, 0, "complete"))
+    x["classes"]["open"] = 1
 
 
 def class_count_mismatch(e, x):
@@ -282,7 +293,7 @@ def resent_after_commit(e, x):
 
 def fidelity(name):
     def edit(e, x):
-        e["reconcile"] = {name: ["a/logs/1"]}
+        e["reconcile"][name] = ["a/logs/1"]
     return edit
 
 
@@ -324,7 +335,6 @@ def ambiguous_rejection(e, x):
         e["log"].append(dict(one(e["log"], batch=A3), tenant="b", batch=batch,
                              tenant_seq=n, n=1))
     e["rejections"].append({"tenant": "b", "signal": "logs", "seq": 1})
-    x.pop("classes")
 
 
 def arrival_write_failed(e, x):
@@ -379,8 +389,9 @@ def sink_fault(e, x):
 
 
 def timing_ambiguous(e, x):
+    # No commit time, and no registry to take one from.
     one(e["deliveries"], seq=1, tenant="a")["committed_ns"] = 0
-    one(e["attempts"], id="attempt-1")["state"] = "aborted"
+    x["registry"] = False
 
 
 def unattributed_arrival(e, x):
@@ -395,7 +406,15 @@ def unattributed_delivery(e, x):
 
 def unclassified_row(e, x):
     one(e["log"], batch=A5).update(outcome=6, outcome_ns=950, auth_hold=0)
-    x.pop("classes")
+
+
+def bad_expectation(e, x):
+    x["acounting"] = "probe"
+
+
+def incoherent_delivery(e, x):
+    # The replay's copy stays, so no record is lost.
+    e["deliveries"].remove(one(e["deliveries"], seq=3, committed_ns=2000))
 
 
 def unmapped_row(e, x):
@@ -411,8 +430,8 @@ def unresolved_ledger(e, x):
 
 INVALID = {f.__name__: f for f in (
     ambiguous_attribution, ambiguous_rejection, arrival_write_failed,
-    attempt_still_open, attempt_without_arrival, clock_step, evidence_missing, fault_not_observed,
-    intake_partial, lost_reply_disagreement, nothing_exercised, route_overflow,
+    attempt_still_open, attempt_without_arrival, bad_expectation, clock_step,
+    evidence_missing, fault_not_observed, incoherent_delivery, intake_partial, lost_reply_disagreement, nothing_exercised, route_overflow,
     sink_commit_failed, sink_fault, timing_ambiguous, unattributed_arrival,
     unattributed_delivery, unclassified_row, unmapped_row, unresolved_ledger)}
 
@@ -572,6 +591,375 @@ class P1Oracle(unittest.TestCase):
             one(e["attempts"], id="attempt-1")["terminal_ns"] = 800
 
         self.verdict(judged(legacy, late), "fail", violations=["index_overclaim"])
+
+
+def edits(base, rows):
+    """`(name, status, violations, invalid, edit)` rows, each on a fresh trace."""
+    for name, status, violations, invalid, edit in rows:
+        yield name, judged(base, edit), status, violations, invalid
+
+
+def held_row(batch, tenant_seq, n, **fields):
+    t = Trace()
+    t.row(batch, "a", tenant_seq, n, **fields)
+    return t.log
+
+
+class P1OracleReview(unittest.TestCase):
+    """One regression per finding of the S7b review."""
+
+    def table(self, rows, base=legacy):
+        for name, result, status, violations, invalid in edits(base, rows):
+            with self.subTest(name):
+                self.assertEqual(
+                    (result["status"], result["violations"], result["invalid"]),
+                    (status, sorted(violations), sorted(invalid)), result["detail"])
+
+    def test_f1_each_delivery_belongs_to_exactly_one_arrival(self):
+        def drop_replay_arrival(e, x):
+            # A sink restarted without `--arrivals` stores the replay silently.
+            gone = one(e["arrivals"], batch=A2, received_ns=1980)
+            e["arrivals"].remove(gone)
+            e["arrival_status"]["rows"] -= 1
+            for row in e["arrivals"]:
+                row["attempt"] = None
+            e["attempts"] = None
+            x["registry"] = False
+
+        def duplicated(e, x):
+            e["arrivals"].append(dict(one(e["arrivals"], batch=A1)))
+            e["arrival_status"]["rows"] += 1
+            x["registry"] = False
+
+        def other_time(e, x):
+            one(e["deliveries"], seq=1, tenant="a")["received_ns"] = 99
+
+        def stored_twice(e, x):
+            e["deliveries"].append(dict(one(e["deliveries"], seq=1, tenant="a")))
+
+        def aborted_yet_stored(e, x):
+            attempt = one(e["arrivals"], batch=A2, received_ns=1980)["attempt"]
+            one(e["attempts"], id=attempt).update(state="aborted", rejected=None)
+
+        self.table([
+            ("replay without arrival, no registry", "invalid", [],
+             ["unattributed_delivery"], drop_replay_arrival),
+            ("duplicate arrival row, no registry", "invalid", [],
+             ["ambiguous_attribution"], duplicated),
+            ("delivery of no arrival", "invalid", [],
+             ["incoherent_delivery", "unattributed_delivery"], other_time),
+            ("one request stored a sequence twice", "invalid", [],
+             ["incoherent_delivery"], stored_twice),
+            ("aborted attempt with deliveries", "invalid", [],
+             ["incoherent_delivery"], aborted_yet_stored),
+        ])
+
+    def test_f2_an_identical_copy_does_not_stand_for_a_retained_one(self):
+        def unsettled_first_copy(e, x):
+            # Copy B1 holds position 1 and settles late; copy B2 is stored.
+            e["deliveries"].remove(one(e["deliveries"], seq=1, tenant="b",
+                                       committed_ns=620))
+            e["log"].append({
+                "tenant": "b", "signal": "logs", "batch": B1, "tenant_seq": 1,
+                "n": 1, "outcome": 3, "outcome_ns": 5000, "auth_hold": 0,
+                "auth_hold_ns": None, "delivery_flags": 0, "rejected_count": None})
+            attempt = one(e["arrivals"], batch=B1)["attempt"]
+            one(e["attempts"], id=attempt).update(
+                state="refused", http_status=503, rejected=None)
+            one(e["arrivals"], batch=B1).update(mode="503", route="late")
+            x["route_hits"]["late"] = 1
+            e["routes"]["routes"].append({"id": "late", "requests": 1})
+            x["classes"].update(stored=8, quarantined=3)
+            e["samples"][1]["indexed"] = 1
+
+        def late_copy_without_rows(e, x):
+            # Both rows were deleted, and only one copy is stored by the sample.
+            one(e["deliveries"], seq=1, tenant="b",
+                committed_ns=620)["committed_ns"] = 1500
+            e["samples"][1]["indexed"] = 1
+
+        self.table([
+            ("retained first copy unsettled", "fail", ["index_overclaim"], [],
+             unsettled_first_copy),
+            ("which copy is position 1", "invalid", [],
+             ["ambiguous_attribution"], late_copy_without_rows),
+        ])
+
+    def test_f3_a_planned_refusal_is_shown_by_its_attempt(self):
+        def ended(state, status):
+            def edit(e, x):
+                attempt = one(e["arrivals"], route="bad", batch=A4)["attempt"]
+                one(e["attempts"], id=attempt).update(
+                    state=state, http_status=status,
+                    rejected=0 if state == "committed" else None)
+            return edit
+
+        def nothing_rejected(e, x):
+            attempt = one(e["arrivals"], route="part")["attempt"]
+            one(e["attempts"], id=attempt)["rejected"] = 0
+
+        self.table([
+            (name, "invalid", [], invalid, edit) for name, invalid, edit in (
+                ("aborted, nothing answered", ["fault_not_observed"],
+                 ended("aborted", None)),
+                ("another status", ["fault_not_observed"], ended("refused", 503)),
+                ("committed", ["fault_not_observed", "incoherent_delivery"],
+                 ended("committed", None)),
+                ("partial rejected nothing",
+                 ["fault_not_observed", "incoherent_delivery"], nothing_rejected))])
+
+    def test_f4_what_was_not_declared_or_captured_is_not_clean(self):
+        def expecting(**values):
+            return lambda e, x: x.update(values)
+
+        def undeclared(key, **consumer):
+            def edit(e, x):
+                del x[key]
+                e["consumer"].update(consumer)
+            return edit
+
+        def evidence(key, value):
+            return lambda e, x: e.update({key: value})
+
+        line = "SINK_READY sqlite=3 mode=ok arrivals=on\n"
+        missing, bad = ["evidence_missing"], ["bad_expectation"]
+        self.table([
+            (name, "invalid", [], invalid, edit) for name, invalid, edit in (
+                ("lost_replies", bad, undeclared("lost_replies", ambiguous=0)),
+                ("classes", bad, undeclared("classes")),
+                ("unknown key", bad, expecting(acounting="probe")),
+                ("unknown accounting", bad, expecting(accounting="Probe")),
+                ("unknown class", bad, expecting(classes={"lost": 1})),
+                ("bad count", bad, expecting(max_copies="2")),
+                ("no verdict", missing, evidence("reconcile", {})),
+                ("failed reconcile", missing,
+                 evidence("reconcile", {"error": "exit 1"})),
+                ("empty sink log", missing, evidence("sink_log", "")),
+                ("unarmed process", missing,
+                 evidence("sink_log", line.replace(" arrivals=on", ""))),
+                ("undeclared restart", missing, evidence("sink_log", line * 2)),
+                ("first log withheld", missing, expecting(sink_starts=2)),
+                ("a pair without samples", missing, lambda e, x: e.update(
+                    samples=[s for s in e["samples"] if s["tenant"] == "a"])),
+                ("tenant without an ID", missing, lambda e, x: (
+                    e.update(tenant_ids={"a": 1}),
+                    [s.update(reported_tenant=None) for s in e["samples"]
+                     if s["tenant"] == "b"])))])
+
+        def restarted(e, x):
+            e["sink_log"] = line * 2
+            x["sink_starts"] = 2
+
+        self.table([("declared restart", "pass", [], [], restarted)])
+
+    def test_f5_a_hold_does_not_hide_a_lost_record(self):
+        def accepted_and_held(e, x):
+            t = Trace()
+            t.send("a", 13, 13, 800)
+            t.row(NEW, "a", 7, 1, outcome=1, at=850, held=820)
+            extend(e, t)
+            x["classes"]["held"] += 1
+            x["hold_ns"] = 900
+            e["samples"][2]["committed"] = 7
+
+        def partial_and_held(e, x):
+            one(e["log"], batch=A3).update(auth_hold=1, auth_hold_ns=1140)
+            x["hold_ns"] = 1140
+            e["rejections"].clear()
+            x["classes"].update(sink_rejected=0, held=3)
+
+        # Declared as held, each is exactly a loss.
+        self.table([
+            ("accepted and held, never stored", "fail", ["acked_missing"], [],
+             accepted_and_held),
+            ("partial and held, one unaccounted", "fail", ["acked_missing"], [],
+             partial_and_held),
+        ])
+
+    def test_f6_an_unrelated_count_mismatch_is_reported_too(self):
+        def tenant_and_counts(e, x):
+            tenant_mismatch(e, x)
+            x["classes"]["quarantined"] += 1
+
+        def loss_and_counts(e, x):
+            # A loss cannot explain more quarantined records than declared.
+            acked_missing(e, x)
+            x["classes"].update(quarantined=1, stored=10)
+
+        self.table([
+            (name, "fail", [other, "class_count_mismatch"], [], edit)
+            for name, other, edit in (
+                ("tenant", "tenant_mismatch", tenant_and_counts),
+                ("loss", "acked_missing", loss_and_counts))])
+
+    def test_f7_incoherent_positions_and_times(self):
+        def untimed(e, x):
+            one(e["log"], batch=A6)["outcome_ns"] = None
+
+        def beyond_committed(e, x):
+            e["samples"][1].update(committed=1, indexed=2)
+
+        def beyond_acknowledged(e, x):
+            e["samples"][3].update(committed=3, indexed=3)
+
+        def shared_position(e, x):
+            one(e["log"], batch=A4)["tenant_seq"] = 3
+
+        self.table([
+            ("settled at no time", "invalid", [], ["timing_ambiguous"], untimed),
+            ("indexed past committed", "fail",
+             ["committed_out_of_bounds", "index_overclaim"], [], beyond_committed),
+            ("indexed past the acknowledged", "fail",
+             ["committed_out_of_bounds", "index_overclaim"], [],
+             beyond_acknowledged),
+        ])
+        result = judged(legacy, shared_position)
+        self.assertEqual(result["status"], "invalid")
+        self.assertIn("two log rows at a/logs/3",
+                      result["detail"]["ambiguous_attribution"])
+
+        def resent_after_a_reply(e, x):
+            t = Trace()
+            t.arrive(H, "a", 1, 1, 800, mode="503", state="refused", status=503)
+            extend(e, t)
+
+        self.table([("refused resend after a replied commit", "fail",
+                     ["resent_after_commit"], [], resent_after_a_reply)], probe)
+
+    def test_each_finding_is_raised_where_it_is_found(self):
+        """One edit per finding, matched on the text only that check writes."""
+        def no_registry(e, x):
+            x["registry"] = False
+
+        def same_attempt(e, x):
+            one(e["arrivals"], batch=B2)["attempt"] = one(
+                e["arrivals"], batch=B1)["attempt"]
+
+        def second_row(e, x):
+            e["log"].append(dict(one(e["log"], batch=A3), tenant_seq=9))
+
+        def set_row(batch, **values):
+            return lambda e, x: one(e["log"], batch=batch).update(values)
+
+        def same_number(e, x):
+            e["arrivals"][1]["id"] = e["arrivals"][0]["id"]
+
+        def same_moment(e, x):
+            e["arrivals"].append(dict(one(e["arrivals"], batch=A1), id=99))
+            no_registry(e, x)
+
+        def one_seq_twice(e, x):
+            one(e["deliveries"], seq=2, tenant="a").update(
+                seq=1, record_id=A1 + "-0")
+
+        def partial_stored_all(e, x):
+            e["deliveries"].append(dict(one(e["deliveries"], seq=6), seq=5,
+                                        record_id=A3 + "-0"))
+            e["rejections"].clear()
+            no_registry(e, x)
+
+        def stray_rejection(e, x):
+            e["rejections"].append({"tenant": "b", "signal": "logs", "seq": 9})
+
+        def under_a_new_batch(e, x):
+            t = Trace()
+            t.arrive(NEW, "a", 1, 2, 2500)
+            t.store(NEW, "a", [1, 2], 2510)
+            extend(e, t)
+
+        def either_copy(e, x):
+            t = Trace()
+            t.send("d", 1, 1, 10)
+            t.send("d", 1, 1, 50, status=0)
+            t.arrive(NEW, "d", 1, 1, 20)
+            t.store(NEW, "d", [1], 30)
+            t.arrive(batch_id(12), "d", 1, 1, 60, mode="400", state="refused",
+                     status=400)
+            t.row(batch_id(12), "d", 2, 1, outcome=3, at=70)
+            extend(e, t)
+
+        def unrouted(e, x):
+            one(e["arrivals"], batch=A4)["route"] = None
+
+        def counted_twice(e, x):
+            e["routes"]["routes"][0]["requests"] += 1
+
+        def no_attempt(e, x):
+            one(e["arrivals"], batch=B1)["attempt"] = "gone"
+
+        def without(key):
+            def edit(e, x):
+                del e[key]
+                x["requires"].remove(key)
+            return edit
+
+        def replied(e, x):
+            one(e["deliveries"], seq=3, replied_ns=None)["replied_ns"] = 1001
+
+        def between_two_commits(e, x):
+            for row in find(e["deliveries"], seq=3):
+                row["committed_ns"] = 0
+            e["samples"].append(sample("a", 1500, 6, 2, "complete"))
+
+        def unordered(e, x):
+            t = Trace()
+            t.send("b", 2, 2, 300, status=0)
+            extend(e, t)
+
+        for name, reason, text, edit in (
+            ("line kind", "unresolved_ledger", "unknown line kind",
+             lambda e, x: e["ledger"].append(
+                 dict(e["ledger"][0], kind="other"))),
+            ("attempt twice", "ambiguous_attribution",
+             "two arrivals for one attempt", same_attempt),
+            ("batch twice", "ambiguous_attribution", "two log rows for batch",
+             second_row),
+            ("tenant_seq range", "ambiguous_attribution",
+             "tenant_seq of batch " + A4, set_row(A4, tenant_seq=99)),
+            ("tenant_seq shape", "ambiguous_attribution",
+             "tenant_seq of batch " + A4, set_row(A4, tenant_seq=2)),
+            ("row size", "ambiguous_attribution", "log row of batch",
+             set_row(A3, n=3)),
+            ("arrival id", "ambiguous_attribution", "two arrivals numbered",
+             same_number),
+            ("arrival time", "ambiguous_attribution", "two arrivals of " + A1,
+             same_moment),
+            ("sequence twice", "incoherent_delivery", "stored a sequence twice",
+             one_seq_twice),
+            ("partial", "fault_not_observed", "rejected nothing",
+             partial_stored_all),
+            ("rejection", "unattributed_delivery", "rejection b/logs/9",
+             stray_rejection),
+            ("which copy", "ambiguous_attribution", "which copy of d/logs/1",
+             either_copy),
+            ("route hits", "fault_not_observed", "arrival route hits", unrouted),
+            ("route counts", "fault_not_observed", "route counts", counted_twice),
+            ("attempt", "ambiguous_attribution", "has no attempt", no_attempt),
+            ("consumer", "evidence_missing", "consumer", without("consumer")),
+            ("tenant_ids", "evidence_missing", "tenant_ids",
+             without("tenant_ids")),
+            ("reply", "lost_reply_disagreement", "batch " + A2, replied),
+            ("commit time", "timing_ambiguous", "may follow the sample",
+             between_two_commits),
+            ("order", "unmapped_row", "no tenant_seq order for b/logs", unordered),
+        ):
+            with self.subTest(name):
+                result = judged(legacy, edit)
+                self.assertEqual(result["status"], "invalid", result["detail"])
+                self.assertTrue(
+                    any(text in d for d in result["detail"].get(reason, ())),
+                    result["detail"])
+
+        with self.subTest("record under a new batch"):
+            result = judged(legacy, under_a_new_batch)
+            self.assertEqual(
+                (result["status"], result["violations"]),
+                ("fail", ["record_id_unstable"]), result["detail"])
+
+        with self.subTest("attempt samples"):
+            result = judged(probe, no_registry)
+            self.assertIn("attempt samples need the registry",
+                          result["detail"]["evidence_missing"])
 
 
 if __name__ == "__main__":

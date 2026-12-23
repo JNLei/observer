@@ -250,6 +250,21 @@ fn flags(seq: u64) -> u32 {
     1 | (((seq as u32) << 8) & 0xffff_ff00)
 }
 
+/// Whether every timestamp `gen_log` or `gen_span` derives for sequences up to
+/// `last_seq` fits the wire's `u64`.
+pub fn timestamps_fit(seed: u64, signal: &str, last_seq: u64) -> bool {
+    // The largest step and offset from the start time used below.
+    let (step, offset) = match signal {
+        "logs" => (1_000, 11),
+        _ => (10_000, 500 + 99),
+    };
+    seed.checked_mul(1_000_000)
+        .zip(last_seq.checked_mul(step))
+        .and_then(|(base, at)| base.checked_add(at))
+        .and_then(|start| start.checked_add(offset))
+        .is_some()
+}
+
 // ---------------------------------------------------------------------------
 // Log generation.
 // ---------------------------------------------------------------------------

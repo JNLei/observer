@@ -8,7 +8,7 @@
 //! count towards `--rate`. A reply's `Retry-After` is kept as `retry_after`.
 //! Nothing is ever retried. Without these the ledger lines are as before.
 
-use crate::record::{gen_log, gen_span};
+use crate::record::{gen_log, gen_span, timestamps_fit};
 use crate::wire;
 use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
@@ -303,6 +303,9 @@ pub async fn run(args: GenArgs) -> Result<()> {
         .checked_add(args.records)
         .filter(|end| *end <= i64::MAX as u64)
         .ok_or_else(|| anyhow!("--first-seq plus --records is too large"))?;
+    if !timestamps_fit(args.seed, &args.signal, end - 1) {
+        return Err(anyhow!("--first-seq plus --records overflows a timestamp"));
+    }
 
     let mut jobs: std::collections::VecDeque<Job> = std::collections::VecDeque::new();
     let mut seq = args.first_seq;

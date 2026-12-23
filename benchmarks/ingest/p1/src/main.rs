@@ -60,6 +60,15 @@ fn parse<T: std::str::FromStr>(
     }
 }
 
+/// A positive-count switch of `gen`. Naming it without a value is an error:
+/// falling back to 1 would send other sequences than the scenario asked for.
+fn count_switch(flags: &HashMap<String, Vec<String>>, key: &str) -> Result<u64> {
+    if flags.get(key).is_some_and(Vec::is_empty) {
+        bail!("--{key} needs a value");
+    }
+    parse(flags, key, 1u64)
+}
+
 /// `--attempt-registry --max-handle-ms N` turns the sink's attempt registry on.
 /// Either flag alone is an error: a silently ignored one would weaken evidence.
 fn attempt_registry(flags: &HashMap<String, Vec<String>>) -> Result<Option<Duration>> {
@@ -111,8 +120,8 @@ fn main() -> Result<()> {
                 .map(|v| v.parse::<f64>().map_err(|e| anyhow!("invalid --rate: {e}")))
                 .transpose()?,
             gzip: parse(&flags, "gzip", false)?,
-            first_seq: parse(&flags, "first-seq", 1u64)?,
-            copies: parse(&flags, "copies", 1u64)?,
+            first_seq: count_switch(&flags, "first-seq")?,
+            copies: count_switch(&flags, "copies")?,
         })),
         "sink" => runtime.block_on(sink::run(sink::SinkArgs {
             db: PathBuf::from(required(&flags, "db")?),

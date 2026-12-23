@@ -153,6 +153,13 @@ fn invalid_switches_send_nothing() {
         &["--first-seq", "9223372036854775807"],
         &["--first-seq", "18446744073709551615"],
         &["--copies", "two"],
+        // A switch named without a value must not fall back to 1.
+        &["--first-seq"],
+        &["--copies"],
+        &["--first-seq", "--copies", "2"],
+        // In range as a sequence, but its log timestamp overflows.
+        &["--first-seq", "18446744073709553"],
+        &["--first-seq", "9223372036854775803"],
     ]
     .into_iter()
     .enumerate()
@@ -160,5 +167,26 @@ fn invalid_switches_send_nothing() {
         let (ok, lines, bodies) = gen(&format!("bad-{i}"), OK, flags);
         assert!(!ok, "{flags:?}");
         assert!(lines.is_empty() && bodies.is_empty(), "{flags:?}");
+    }
+}
+
+#[test]
+fn the_last_sequence_whose_timestamps_fit_is_the_limit() {
+    // Seed 0: a log record's observed time is `seq * 1_000 + 11`, a span ends
+    // at most `seq * 10_000 + 599`. Four records end at `first + 3`.
+    for (signal, limit) in [
+        ("logs", (u64::MAX - 11) / 1_000),
+        ("traces", (u64::MAX - 599) / 10_000),
+    ] {
+        let fits = (limit - 3).to_string();
+        let flags = ["--signal", signal, "--first-seq", &fits];
+        let (ok, lines, bodies) = gen(&format!("fits-{signal}"), OK, &flags);
+        assert!(ok && bodies.len() == 2, "{signal}");
+        assert_eq!(ranges(&lines).last().unwrap().1, limit, "{signal}");
+
+        let over = (limit - 2).to_string();
+        let flags = ["--signal", signal, "--first-seq", &over];
+        let (ok, lines, bodies) = gen(&format!("over-{signal}"), OK, &flags);
+        assert!(!ok && lines.is_empty() && bodies.is_empty(), "{signal}");
     }
 }

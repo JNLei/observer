@@ -1465,8 +1465,13 @@ pub async fn run(args: SinkArgs) -> Result<()> {
     tokio::spawn(serve_control(ctl_listener, sink.clone()));
 
     let listener = TcpListener::bind(listen).await?;
+    // The oracle asks every process of a trial to show that it recorded arrivals.
+    let recording = match sink.arrivals {
+        Some(_) => " arrivals=on",
+        None => "",
+    };
     println!(
-        "SINK_READY sqlite={} mode={}",
+        "SINK_READY sqlite={} mode={}{recording}",
         sink.sqlite_version,
         mode.name()
     );
