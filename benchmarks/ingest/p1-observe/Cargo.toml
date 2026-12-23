@@ -1,0 +1,26 @@
+[package]
+name = "p1-observe"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Benchmark-only P1 S7c driver: runs the Observer library under a declared loopback configuration and records attempt evidence."
+
+[[bin]]
+name = "p1-observe"
+path = "src/main.rs"
+
+[dependencies]
+observer-ingest-log = { path = "../../../backend/ingest-log" }
+observer-observe = { path = "../../../backend/observe" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync"] }
+
+[features]
+default = []
+# Fault builds only. The library refuses to compile either one in release.
+failpoints = ["observer-observe/failpoints", "observer-ingest-log/failpoints"]
+test-mutants = ["observer-observe/test-mutants"]
+
+[dev-dependencies]
+hyper = "1"
