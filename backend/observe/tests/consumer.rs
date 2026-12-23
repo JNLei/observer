@@ -2800,6 +2800,8 @@ const D1_BACKLOG: u64 = 1000;
 const D1_LIVE: u64 = 100;
 /// Failure deadline for the backlog ingest, and again for the measurement.
 const D1_DEADLINE: Duration = Duration::from_secs(60);
+/// Sleep between wake-ups of the D1 diagnostic heartbeat task.
+const D1_HEARTBEAT: Duration = Duration::from_millis(10);
 
 /// Await one D1 step, failing once `deadline` passes.
 async fn d1_step<F: std::future::Future>(deadline: Instant, what: &str, step: F) -> F::Output {
@@ -2861,6 +2863,21 @@ async fn measure_d1(load: D1Load) {
         rx,
     ));
 
+    // Diagnostic only: the longest time between two real wake-ups, so lateness
+    // from a paused process or a starved runtime is visible.
+    let heartbeat_max_us = Arc::new(AtomicU64::new(0));
+    let max_us = heartbeat_max_us.clone();
+    let heartbeat = tokio::spawn(async move {
+        let mut last = Instant::now();
+        loop {
+            tokio::time::sleep(D1_HEARTBEAT).await;
+            let now = Instant::now();
+            let gap = now.duration_since(last).as_micros() as u64;
+            max_us.fetch_max(gap, Ordering::Relaxed);
+            last = now;
+        }
+    });
+
     // Let the old lane establish a steady drain (and capture the floor) before
     // appending live rows.
     d1_step(deadline, "the old lane to start draining", async {
@@ -2909,6 +2926,7 @@ async fn measure_d1(load: D1Load) {
     let t_start = Instant::now();
     let mut ingest_times: Vec<(u64, Instant)> = Vec::new();
     let mut append_time = Duration::ZERO;
+    let mut append_max = Duration::ZERO;
     for seq in D1_BACKLOG + 1..=D1_BACKLOG + D1_LIVE {
         if let D1Load::Bounded(max_open) = load {
             d1_step(deadline, "room in the live queue", async {
@@ -2922,7 +2940,9 @@ async fn measure_d1(load: D1Load) {
         let t = Instant::now();
         let append = tokio::task::spawn_blocking(move || ingest_one(port, &token, seq));
         d1_step(deadline, "a live append", append).await.unwrap();
-        append_time += t.elapsed();
+        let took = t.elapsed();
+        append_time += took;
+        append_max = append_max.max(took);
         acked.store(seq, Ordering::SeqCst);
         ingest_times.push((seq, t));
         if let D1Load::OpenLoop(pace) = load {
@@ -2939,10 +2959,39 @@ async fn measure_d1(load: D1Load) {
     })
     .await;
     let drain_time = run_start.elapsed();
+    let heartbeat_gap = Duration::from_micros(heartbeat_max_us.load(Ordering::Relaxed));
+    heartbeat.abort();
     let _ = tx.send(true);
     let stats = d1_step(deadline, "the consumer to stop", handle)
         .await
         .unwrap();
+
+    // Diagnostics, printed before any assertion on the result. A delivery is
+    // the sink's first 200 for a row; the gap's offset is where it began.
+    let mut delivered: Vec<Instant> = Vec::new();
+    for seq in 1..=D1_BACKLOG + D1_LIVE {
+        delivered.extend(sink.delivered_time(seq).await);
+    }
+    delivered.sort_unstable();
+    let delivery_gap = delivered
+        .windows(2)
+        .map(|w| (w[1].duration_since(w[0]), w[0]))
+        .max_by_key(|(gap, _)| *gap)
+        .map_or_else(
+            || "n/a".to_string(),
+            |(gap, from)| {
+                let at = from.duration_since(run_start);
+                format!("{} ms at +{} ms", gap.as_millis(), at.as_millis())
+            },
+        );
+    eprintln!(
+        "D1 diagnostics: heartbeat max gap={} ms, live append mean={:.1} ms max={} ms, \
+         longest delivery gap={delivery_gap}, log_errors={}",
+        heartbeat_gap.as_millis(),
+        append_time.as_secs_f64() * 1000.0 / D1_LIVE as f64,
+        append_max.as_millis(),
+        stats.log_errors,
+    );
     assert_eq!(stats.retired, D1_BACKLOG + D1_LIVE, "every row settled");
     let (settled, peak_open) = d1_step(deadline, "the settle poller", poller)
         .await
