@@ -3780,6 +3780,7 @@ async fn s1_outage_recovers_via_other_lane_refloors_on_witness() {
     let sink = spawn_routing_sink().await;
     sink.set_batch_mode(1, SinkMode::Serve503NoRetry).await;
     sink.hold_reply(2).await;
+    sink.hold_reply(3).await;
     ingest_one(port, &p.token, 1);
 
     let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
@@ -3789,10 +3790,12 @@ async fn s1_outage_recovers_via_other_lane_refloors_on_witness() {
         app.logs().clone(),
         app.authority().clone(),
         url,
-        s4c_cfg(4),
+        s1_restart_cfg(),
         rx,
     ));
-    wait_attempted(&sink, 1, 10).await;
+    // The outage must be open before any live row is, or seq 1's failure is
+    // tenant-scoped and there is nothing to re-floor.
+    wait_single_lane_outage(&sink, 10).await;
     for seq in 2..=11u64 {
         ingest_one(port, &p.token, seq);
     }
@@ -3800,11 +3803,16 @@ async fn s1_outage_recovers_via_other_lane_refloors_on_witness() {
     wait_attempted(&sink, 2, 10).await;
     sink.release(2).await;
     wait_delivered(&sink, 2, 10).await;
+    // The sink records seq 2 before the consumer handles its reply. A tenant has
+    // one send in flight, so seq 3's attempt proves that reply was handled and
+    // the boundary captured. Holding seq 3 keeps the other outage rows queued.
+    wait_attempted(&sink, 3, 10).await;
 
     // Marker M1 ingested after the first success, before the witness succeeds.
     ingest_one(port, &p.token, 12);
     // The witness (seq 1) now recovers -> E4 applies the captured floor (=11).
     sink.clear_batch_mode(1).await;
+    sink.release(3).await;
     wait_delivered(&sink, 1, 10).await;
     // Marker M2 ingested after the witness's success.
     ingest_one(port, &p.token, 13);
@@ -4052,7 +4060,7 @@ async fn s1_deferral_survives_repeated_probes() {
     }
 }
 
-/// Restart config (T9): a reply deadline long enough that a slow test host
+/// Restart config (T9, also T4): a reply deadline long enough that a slow test host
 /// cannot turn a delivered reply into a timeout, which may legally duplicate.
 fn s1_restart_cfg() -> ConsumerConfig {
     ConsumerConfig {
