@@ -2899,14 +2899,19 @@ async fn measure_d1(load: D1Load) {
 
     // Durable-settle poller (N2): a row whose append was acknowledged before a
     // read, and which that read no longer finds open, has settled. The time
-    // after the read is an upper bound on its durable settle time.
+    // after the read is an upper bound on its durable settle time. The start of
+    // the last read that still showed a row open is a lower bound on it. A
+    // failed read shows nothing, so it moves neither bound and is only counted.
     let acked = Arc::new(AtomicU64::new(D1_BACKLOG));
     let (poller_open_live, poller_acked) = (open_live.clone(), acked.clone());
     let poller = tokio::spawn(async move {
         let mut settled: HashMap<u64, Instant> = HashMap::new();
         let mut peak_open = 0usize;
+        let mut last_open: HashMap<u64, Instant> = HashMap::new();
+        let mut failed_reads = 0usize;
         while settled.len() < D1_LIVE as usize {
             let acked = poller_acked.load(Ordering::SeqCst);
+            let read_start = Instant::now();
             if let Ok(open) = poller_open_live() {
                 let now = Instant::now();
                 peak_open = peak_open.max(open.len());
@@ -2914,10 +2919,13 @@ async fn measure_d1(load: D1Load) {
                 for seq in (D1_BACKLOG + 1..=acked).filter(|s| !open.contains(s)) {
                     settled.entry(seq).or_insert(now);
                 }
+                last_open.extend(open.into_iter().map(|seq| (seq, read_start)));
+            } else {
+                failed_reads += 1;
             }
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
-        (settled, peak_open)
+        (settled, peak_open, last_open, failed_reads)
     });
 
     // Live appends while the old backlog is still draining. Both loads append
@@ -2993,9 +3001,10 @@ async fn measure_d1(load: D1Load) {
         stats.log_errors,
     );
     assert_eq!(stats.retired, D1_BACKLOG + D1_LIVE, "every row settled");
-    let (settled, peak_open) = d1_step(deadline, "the settle poller", poller)
-        .await
-        .unwrap();
+    let (settled, peak_open, last_open, failed_reads) =
+        d1_step(deadline, "the settle poller", poller)
+            .await
+            .unwrap();
 
     // Durable settle latency (N2) of every live row, from just before its
     // ingest to the poller-observed upper bound on its settle.
@@ -3005,6 +3014,23 @@ async fn measure_d1(load: D1Load) {
         .collect();
     latencies.sort_unstable();
     let p95 = latencies[latencies.len() * 95 / 100];
+
+    // Diagnostic only: the lower bound over the same rows, truncated to whole
+    // milliseconds. A row no read showed open counts as zero.
+    let never_seen_open = ingest_times
+        .iter()
+        .filter(|(seq, _)| !last_open.contains_key(seq))
+        .count();
+    let mut lower_bounds: Vec<u128> = ingest_times
+        .iter()
+        .map(|(seq, t)| {
+            last_open
+                .get(seq)
+                .map_or(0, |read| read.saturating_duration_since(*t).as_millis())
+        })
+        .collect();
+    lower_bounds.sort_unstable();
+    let p95_lower = lower_bounds[lower_bounds.len() * 95 / 100];
 
     // 3/4 share during contention: old-lane rows (seq <= 1000) vs live-lane
     // rows (seq > 1000) delivered within the append window.
@@ -3035,6 +3061,11 @@ async fn measure_d1(load: D1Load) {
         latencies.len(),
         latencies[latencies.len() / 2],
         latencies[latencies.len() - 1],
+    );
+    eprintln!(
+        "D1 live durable settle p95 lower bound = {p95_lower} ms (n={}, \
+         never seen open={never_seen_open}), failed settle poll reads={failed_reads}",
+        lower_bounds.len(),
     );
     eprintln!("D1 share: old={old} live={live} old_share={old_share:.3} (contention window)");
     eprintln!(
