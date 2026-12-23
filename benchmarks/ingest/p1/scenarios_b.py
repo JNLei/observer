@@ -54,15 +54,17 @@ def plan(name, profile, accounting, claims, **changes):
         "route_hits": {}, "lost_replies": None, "max_copies": 1, "drained": True,
         "hold_ns": 0, "sink_starts": 1, "observer_segments": ("clean",),
         "failpoint": None, "sentinel": None, "claims": claims,
-        "selfchecks": ("drop_delivery", "misreport_tenant"),
     }
     built.update(changes)
+    if "selfchecks" not in built:
+        extra = ["misreport_tenant"]
+        if profile != "shipped" and evidence.release_claim(built):
+            extra.append("leak_attempt")
+        built["selfchecks"] = tuple(evidence.required_selfchecks(built) + extra)
     return built
 
 
 def _probe(name, **changes):
-    changes.setdefault("selfchecks",
-                       ("drop_delivery", "misreport_tenant", "leak_attempt"))
     return plan(name, "bench", "probe",
                 {"stored_once": set(), "slots_released": {"attempt_sampler"}},
                 **changes)
@@ -166,6 +168,35 @@ def misreport_tenant(rows):
     return True
 
 
+def swap_tenants(rows):
+    """Two known tenants' status samples answer for each other."""
+    known = set(rows.get("tenant_ids", {}).values())
+    samples = rows.get("samples") or []
+    for first in samples:
+        for other in samples:
+            one, two = first["reported_tenant"], other["reported_tenant"]
+            if first["tenant"] != other["tenant"] and one != two and {one, two} <= known:
+                first["reported_tenant"], other["reported_tenant"] = two, one
+                return True
+    return False
+
+
+def release_early(rows):
+    """One sampled release now comes before its attempt's end."""
+    samples = sorted(rows.get("attempt_samples") or (), key=lambda s: s["t_ns"])
+    arrivals = sorted(rows["arrivals"], key=lambda a: a["received_ns"])
+    batch_of = {a["attempt"]: a["batch"] for a in arrivals}
+    # Only the last attempt of a batch: a later one would then overlap it too.
+    last = {a["batch"]: a["attempt"] for a in arrivals}
+    attempts = {a["id"]: a for a in rows["attempts"]}
+    for before, after in zip(samples, samples[1:]):
+        for ident in sorted(set(before["attempts"]) - set(after["attempts"])):
+            if ident in attempts and last.get(batch_of.get(ident)) == ident:
+                attempts[ident]["terminal_ns"] = after["t_ns"] + 1
+                return True
+    return False
+
+
 def leak_attempt(rows):
     """An attempt is still outstanding in the last sample."""
     samples = rows.get("attempt_samples")
@@ -179,7 +210,9 @@ def leak_attempt(rows):
 MUTATIONS = {
     "drop_delivery": (drop_delivery, ["acked_missing"]),
     "misreport_tenant": (misreport_tenant, ["tenant_mismatch"]),
+    "swap_tenants": (swap_tenants, ["tenant_mismatch"]),
     "leak_attempt": (leak_attempt, ["capacity_not_returned"]),
+    "release_early": (release_early, ["released_before_evidence"]),
 }
 assert tuple(MUTATIONS) == evidence.SELFCHECKS
 

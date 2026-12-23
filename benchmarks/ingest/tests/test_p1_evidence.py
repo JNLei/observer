@@ -11,6 +11,7 @@ from pathlib import Path
 import sqlite3
 import sys
 import tempfile
+import types
 import unittest
 from unittest import mock
 
@@ -25,7 +26,6 @@ import test_p1_oracle as traces  # noqa: E402
 
 REG = "ab" * 16
 READY = "SINK_READY sqlite=3 mode=ok arrivals=on\n"
-L, T = "%032x" % 1, "%032x" % 2
 
 
 def stats(**changes):
@@ -41,28 +41,32 @@ def of(events, name, signal=None):
             and (signal is None or e.get("signal") == signal)]
 
 
-def clean(accounting="probe", lost=False, profile="bench"):
-    """`(plan, facts)` of one batch per signal for tenant a. With `lost`, the
-    logs batch loses its first reply; legacy then sends it again."""
+def clean(accounting="probe", lost=False, profile="bench", tenants=("a",)):
+    """`(plan, facts)` of one batch per tenant and signal. With `lost`, the
+    first logs batch loses its first reply; legacy then sends it again."""
     plan = scenarios_b.plan(
         "unit", profile, accounting,
         {"stored_once": set()} if profile == "shipped" else
         {"stored_once": set(), "slots_released": {"attempt_sampler"}},
-        tenants=("a",), classes={"stored": 2})
+        tenants=tenants, classes={"stored": 2 * len(tenants)})
     trace = traces.Trace()
-    for signal, batch, at in (("logs", L, 100), ("traces", T, 110)):
-        trace.send("a", 1, 1, at - 50)
+    pairs = [(t, s) for t in tenants for s in evidence.SIGNALS]
+    for n, (tenant, signal) in enumerate(pairs):
+        batch, at = "%032x" % (n + 1), 100 + 10 * n
+        trace.send(tenant, 1, 1, at - 50)
         for line in trace.ledger[-2:]:
             line["signal"] = signal
-        drop = lost and signal == "logs"
-        trace.arrive(batch, "a", 1, 1, at, route="drop" if drop else None,
+        drop = lost and n == 0
+        trace.arrive(batch, tenant, 1, 1, at, route="drop" if drop else None,
                      mode="commit_then_drop_reply" if drop else "ok")
-        trace.store(batch, "a", [1], at + 5, replied=not drop)
+        trace.store(batch, tenant, [1], at + 5, replied=not drop)
         trace.arrivals[-1]["signal"] = signal
         trace.deliveries[-1]["signal"] = signal
         if drop and accounting == "legacy":
-            trace.arrive(batch, "a", 1, 1, 300)
-            trace.store(batch, "a", [1], 305)
+            trace.arrive(batch, tenant, 1, 1, 300)
+            trace.store(batch, tenant, [1], 305)
+            trace.arrivals[-1]["signal"] = signal
+            trace.deliveries[-1]["signal"] = signal
     if lost:
         plan.update(lost_replies=1, route_hits={"drop": 1},
                     max_copies=2 if accounting == "legacy" else 1)
@@ -84,13 +88,11 @@ def clean(accounting="probe", lost=False, profile="bench"):
         "observe consumer %s: ConsumerStats { %s }\n"
         % (wire, ", ".join("%s: 0" % k for k in evidence.STAT_KEYS))
         for wire in ("logs", "spans"))
-    samples = []
-    for signal in evidence.SIGNALS:
-        samples.append(dict(traces.sample("a", 700, 1, 1, "complete"), signal=signal,
-                            faulted=False))
+    samples = [dict(traces.sample(tenant, 700, 1, 1, "complete"), signal=signal,
+                    faulted=False) for tenant, signal in pairs]
     reconcile = dict({name: [] for name in oracle.FIDELITY}, seed=42, run="r",
                      arm="b-stamped", delivered_count=len(trace.deliveries),
-                     intent_record_count=2, sink_rejection_count=0)
+                     intent_record_count=len(pairs), sink_rejection_count=0)
     rows = {
         "ledger": trace.ledger, "arrivals": trace.arrivals,
         "arrival_status": {"rows": len(trace.arrivals), "failed": 0},
@@ -99,7 +101,8 @@ def clean(accounting="probe", lost=False, profile="bench"):
         "clock": [[1000, 0], [2000, 1000]],
         "routes": {"overflow": 0, "routes":
                    [{"id": "drop", "requests": 1}] if lost else []},
-        "samples": samples, "tenant_ids": {"a": 1},
+        "samples": samples,
+        "tenant_ids": {t: traces.TENANTS[t] for t in tenants},
     }
     if profile != "shipped":
         rows["attempt_samples"] = [
@@ -127,6 +130,16 @@ def clean(accounting="probe", lost=False, profile="bench"):
                       "output_existed": False},
     }
     return copy.deepcopy((plan, facts))
+
+
+def weakened(old, new):
+    """A copy of the oracle with one predicate weakened."""
+    source = Path(oracle.__file__).read_text()
+    assert source.count(old) == 1, old
+    module = types.ModuleType("weakened_oracle")
+    exec(compile(source.replace(old, new), "weakened_oracle", "exec"),
+         module.__dict__)
+    return module
 
 
 def events_of(facts):
@@ -306,7 +319,9 @@ class Contract(unittest.TestCase):
 
         self.table([
             ("changed signal between samples", ["sample_signal"], moved_later),
-            ("one signal absent", ["sample_signal"], one_signal),
+            # The only non-empty sample is unreadable, so none was seen.
+            ("one signal absent", ["attempt_unsampled", "sample_signal"],
+             one_signal),
             ("swapped", ["sample_signal"], swapped),
             ("no arrival and no fence", ["sample_signal"], unknown),
             ("gap", ["sampler_gap"], lambda p, f: of(events_of(f), "stop")[0]
@@ -314,16 +329,128 @@ class Contract(unittest.TestCase):
         ])
 
         def never_sampled(p, f):
-            gone = first(f)["by_signal"]["logs"].pop()
+            gone = first(f)["by_signal"]["logs"].pop(0)
             first(f)["attempts"].remove(gone)
 
+        # Tenant b's logs attempt is still sampled, so only the lost one is not.
         self.table([("lost attempt unsampled", ["attempt_unsampled"],
-                     never_sampled)], lost=True)
+                     never_sampled)], lost=True, tenants=("a", "b"))
         plan, facts = clean()
         unknown(plan, facts)
         facts["oracle"]["attempts"].append(
             {"id": "gone", "state": "refused", "http_status": None})
         self.assertEqual(evidence.check(plan, facts)[0], [], "a fenced ID")
+
+    def test_m1_a_release_claim_needs_a_sampled_attempt_of_each_signal(self):
+        def keep(*signals):
+            def edit(plan, facts):
+                sample = of(events_of(facts), "attempts")[0]
+                for signal in evidence.SIGNALS:
+                    if signal not in signals:
+                        sample["by_signal"][signal] = []
+                sample["attempts"] = (sample["by_signal"]["logs"]
+                                      + sample["by_signal"]["traces"])
+                facts["oracle"]["attempt_samples"][0]["attempts"] = sample["attempts"]
+            return edit
+
+        for name, edit in (("empty", keep()), ("no traces", keep("logs")),
+                           ("no logs", keep("traces"))):
+            with self.subTest(name):
+                plan, facts = clean(tenants=("a", "b"))
+                edit(plan, facts)
+                # The oracle alone has nothing to object to.
+                verdict = oracle.judge(facts["oracle"],
+                                       scenarios_b.expect_for(plan))
+                self.assertEqual(verdict["status"], "pass", verdict["detail"])
+                judged = scenarios_b.assess(plan, facts)
+                self.assertEqual(
+                    (judged["status"], judged["contract"]["invalid"],
+                     judged["selfcheck"]),
+                    ("invalid", ["attempt_unsampled"], []))
+                self.assertEqual(
+                    {c["status"] for c in judged["claims"]}, {"invalid"})
+                # Without a release claim the same samples are enough.
+                plan["claims"] = {"stored_once": set()}
+                self.assertEqual(evidence.check(plan, facts)[0], [])
+
+        with self.subTest("traces sampled only as a fence"):
+            plan, facts = clean()
+            keep("logs")(plan, facts)
+            sample = of(events_of(facts), "attempts")[0]
+            sample["by_signal"]["traces"] = ["gone"]
+            sample["attempts"] = sample["attempts"] + ["gone"]
+            facts["oracle"]["attempts"].append(
+                {"id": "gone", "state": "refused", "http_status": None})
+            self.assertEqual(evidence.check(plan, facts)[0],
+                             ["attempt_unsampled"])
+
+    def test_weakened_oracle_predicates_fail_the_selfcheck(self):
+        """Each weakened oracle passes this valid evidence, so only the
+        self-check can tell that it is weak."""
+        for name, old, new, caught in (
+            ("release not checked",
+             'if end is None or end > after["t_ns"]:', "if False:",
+             "release_early"),
+            ("any known tenant accepted",
+             'elif sample["reported_tenant"] != ids[sample["tenant"]]:',
+             'elif sample["reported_tenant"] not in ids.values():',
+             "swap_tenants"),
+        ):
+            with self.subTest(name):
+                plan, facts = clean(tenants=("a", "b"))
+                weak = weakened(old, new)
+                self.assertEqual(weak.judge(
+                    facts["oracle"], scenarios_b.expect_for(plan))["status"], "pass")
+                with mock.patch.object(scenarios_b, "oracle", weak):
+                    judged = scenarios_b.assess(plan, facts)
+                self.assertEqual(
+                    (judged["status"], judged["contract"]),
+                    ("invalid", {"invalid": ["selfcheck"],
+                                 "detail": {"selfcheck": [caught]}}))
+
+    def test_the_unchanged_oracle_sees_what_the_controls_plant(self):
+        for edit, violation in (
+            (scenarios_b.swap_tenants, "tenant_mismatch"),
+            (scenarios_b.release_early, "released_before_evidence"),
+        ):
+            with self.subTest(violation):
+                plan, facts = clean(tenants=("a", "b"))
+                self.assertTrue(edit(facts["oracle"]))
+                judged = scenarios_b.assess(plan, facts)
+                self.assertEqual(
+                    (judged["status"], judged["oracle"]["violations"]),
+                    ("fail", [violation]))
+
+    def test_release_early_leaves_an_earlier_attempt_of_a_batch_alone(self):
+        rows = {
+            "arrivals": [{"attempt": a, "batch": "b", "received_ns": n}
+                         for n, a in enumerate(("first", "again"))],
+            "attempts": [{"id": a, "terminal_ns": 5} for a in ("first", "again")],
+            "attempt_samples": [{"t_ns": 10, "attempts": ["first"]},
+                                {"t_ns": 20, "attempts": ["again"]},
+                                {"t_ns": 30, "attempts": []}],
+        }
+        self.assertTrue(scenarios_b.release_early(rows))
+        self.assertEqual([a["terminal_ns"] for a in rows["attempts"]], [5, 31])
+
+    def test_a_plan_must_name_each_control_that_applies(self):
+        base = scenarios_b.SCENARIOS["runner-baseline"][0]
+        for name, lacking in (("swap_tenants", "selfchecks lacks swap_tenants"),
+                              ("release_early", "selfchecks lacks release_early"),
+                              ("drop_delivery", "selfchecks lacks drop_delivery")):
+            with self.subTest(name):
+                plan = dict(base, selfchecks=tuple(
+                    c for c in base["selfchecks"] if c != name))
+                self.assertEqual(evidence.check_plan(plan), [lacking])
+        self.assertEqual(
+            evidence.check_plan(dict(base, claims={"slots_released": set()})),
+            ["slots_released needs the attempt sampler"])
+        shipped = scenarios_b.plan("p", "shipped", "legacy",
+                                   {"slots_released": {"attempt_sampler"}})
+        self.assertEqual(evidence.check_plan(shipped), [])
+        self.assertNotIn("release_early", shipped["selfchecks"])
+        single, _ = clean()
+        self.assertNotIn("swap_tenants", single["selfchecks"])
 
     def test_c8_missing_stop_stats(self):
         def stop(**values):
@@ -460,13 +587,21 @@ class Contract(unittest.TestCase):
                                 len(rows["samples"]))
 
     def test_c12_each_selfcheck_gives_its_exact_set(self):
-        plan, facts = clean()
+        plan, facts = clean(tenants=("a", "b"))
         plan["selfchecks"] = evidence.SELFCHECKS
         got = scenarios_b.assess(plan, facts)["selfcheck"]
         self.assertEqual([(c["mutation"], c["got"], c["ok"]) for c in got], [
             ("drop_delivery", ["acked_missing"], True),
             ("misreport_tenant", ["tenant_mismatch"], True),
-            ("leak_attempt", ["capacity_not_returned"], True)])
+            ("swap_tenants", ["tenant_mismatch"], True),
+            ("leak_attempt", ["capacity_not_returned"], True),
+            ("release_early", ["released_before_evidence"], True)])
+
+        # One tenant: there is no second one to swap with.
+        plan, facts = clean()
+        plan["selfchecks"] += ("swap_tenants",)
+        self.assertEqual(scenarios_b.assess(plan, facts)["contract"]["invalid"],
+                         ["selfcheck"])
 
         # No attempt samples to edit: the mutation cannot apply.
         plan, facts = clean("legacy", profile="shipped")

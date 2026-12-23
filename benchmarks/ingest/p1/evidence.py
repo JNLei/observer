@@ -71,7 +71,10 @@ PLAN_KEYS = (
 PROFILES = ("shipped", "bench", "fault")
 SIGNALS = ("logs", "traces")
 CAPABILITIES = ("attempt_sampler", "consumer_stats")
-SELFCHECKS = ("drop_delivery", "misreport_tenant", "leak_attempt")
+SELFCHECKS = (
+    "drop_delivery", "misreport_tenant", "swap_tenants", "leak_attempt",
+    "release_early",
+)
 
 # `ConsumerStats`, every counter. Any other set is not this library's.
 STAT_KEYS = (
@@ -106,6 +109,23 @@ def _names(value, allowed=None):
             and len(set(value)) == len(value)
             and all(isinstance(v, str) and (allowed is None or v in allowed)
                     for v in value))
+
+
+def release_claim(plan):
+    """Whether any claim rests on the attempt sampler."""
+    return any("attempt_sampler" in needs for needs in plan["claims"].values())
+
+
+def required_selfchecks(plan):
+    """The controls a plan must name: each one of these that applies to it."""
+    names = ["drop_delivery"]
+    if len(plan["tenants"]) > 1:
+        names.append("swap_tenants")
+    # The shipped binary has no samples to edit: its release claims are
+    # `unsupported`.
+    if plan["profile"] != "shipped" and release_claim(plan):
+        names.append("release_early")
+    return names
 
 
 def check_plan(plan):
@@ -150,12 +170,18 @@ def check_plan(plan):
         "failpoint": lambda v: shaped(v, {"signal", "name", "trigger", "marker"}),
         "sentinel": lambda v: shaped(v, {"tenant", "signal", "first_seq"}),
         "claims": claims,
-        # `drop_delivery` applies to every passing trial, so none may omit it.
-        "selfchecks": lambda v: _names(v, SELFCHECKS) and "drop_delivery" in v,
+        "selfchecks": lambda v: _names(v, SELFCHECKS),
     }
     problems = ["bad value of %s" % k for k in PLAN_KEYS if not valid[k](plan[k])]
-    if not problems and plan["profile"] == "shipped" and plan["accounting"] != "legacy":
+    if problems:
+        return problems
+    if plan["profile"] == "shipped" and plan["accounting"] != "legacy":
         problems.append("the shipped binary only does legacy accounting")
+    if "attempt_sampler" not in plan["claims"].get("slots_released",
+                                                   {"attempt_sampler"}):
+        problems.append("slots_released needs the attempt sampler")
+    problems += ["selfchecks lacks %s" % name for name in required_selfchecks(plan)
+                 if name not in plan["selfchecks"]]
     return problems
 
 
@@ -703,8 +729,13 @@ def _sampling(plan, facts, bad):
     for ident, signal in seen.items():
         if (arrived[ident] != signal) if ident in arrived else (ident not in fenced):
             bad["sample_signal"].append("%s has no arrival of %s" % (ident, signal))
-    if not any("attempt_sampler" in needs for needs in plan["claims"].values()):
+    if not release_claim(plan):
         return
+    # With no attempt of a signal ever sampled, no release of it was checked. A
+    # fence does not count: the sink never received it.
+    for signal in plan["signals"]:
+        if not any(seen[i] == signal for i in seen if i in arrived):
+            bad["attempt_unsampled"].append("no %s attempt was sampled" % signal)
     for arrival in evidence["arrivals"]:
         if (arrival["mode"] in ("hang", "commit_then_drop_reply")
                 and seen.get(arrival["attempt"]) != arrival["signal"]):

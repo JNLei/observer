@@ -140,8 +140,27 @@ supports no TEST claim.
   destroys its `ConsumerStats`, so a killed lost-reply trial cannot be judged.
 * A lost reply is matched per arrival at the sink but only per signal at the
   consumer.
+* After a pass the oracle is rerun on edited evidence, and each edit must give
+  its one violation: a removed delivery, a swap of two tenants' status samples
+  and, for a claim that slots were released, a release before its attempt's
+  end. Such a claim also needs a sampled attempt of every signal.
 * Results stay private in the git-ignored results directory. `state/` and the
   captured authority database are kept only for a trial that did not pass.
+
+Left for later slices:
+
+* Each remaining control of the S7 plan §5.5 joins `SELFCHECKS` with the
+  scenario that can exercise it: a replayed record ID (needs a replay), an index
+  past a backlog and false completeness over a quarantine (need an outage or a
+  refused row), and a position lowered after a restart.
+* The runner installs no sink routes and takes no outage action.
+* An outage trial would be `invalid: lost_reply_signal`: a refused connection
+  counts as `ambiguous` too, though no lost reply is planned.
+* The trial deadline is not checked again once reconciliation has started.
+* `removed` lists what was to be deleted, even if a deletion failed.
+* An interrupted run leaves an earlier `result.json` in a reused `--out`.
+* No unit test covers the calls to `scrub`, `require_counted` and
+  `_environment`, the deletion of `state/`, or two conditions of `drained`.
 
 ## Trust boundary
 
