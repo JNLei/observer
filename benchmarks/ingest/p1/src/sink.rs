@@ -13,9 +13,13 @@
 //! in a detached, supervised task. A reply other than 200 is evidence that the
 //! attempt can never commit, so it is sent only after that is durable; in any
 //! other doubtful case the connection is closed without a reply.
+//!
+//! With `--routes` (see [`crate::routes`]) a request's trusted stamps may pick
+//! a mode other than the global one.
 
 use crate::record;
 use crate::registry::{self, AttemptKey, DbError, End, Registration, State};
+use crate::routes::{Identity, Routes};
 use crate::wire;
 use anyhow::{anyhow, Result};
 use bytes::Bytes;
@@ -27,6 +31,8 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response};
 use hyper_util::rt::TokioIo;
+use opentelemetry_proto::tonic::common::v1::KeyValue;
+use prost::Message;
 use rusqlite::{params, Connection};
 use serde_json::json;
 use std::fs::File;
@@ -69,6 +75,11 @@ pub enum Mode {
     CommitThenDropReply,
     /// Registry only: never commit or reply; the attempt deadline ends it.
     Hang,
+    /// The last three are selected by routes only, never by `mode`.
+    Serve429,
+    /// Reject the request's first `k` records.
+    PartialFirst(u64),
+    DelayMs(u32),
 }
 
 impl FromStr for Mode {
@@ -106,6 +117,26 @@ impl Mode {
             Mode::Partial => "partial",
             Mode::CommitThenDropReply => "commit_then_drop_reply",
             Mode::Hang => "hang",
+            Mode::Serve429 => "429",
+            Mode::PartialFirst(_) => "partial",
+            Mode::DelayMs(_) => "delay",
+        }
+    }
+
+    /// How long a delaying mode waits before storing.
+    fn pause(self) -> Duration {
+        match self {
+            Mode::DelayMs(ms) => Duration::from_millis(ms.into()),
+            _ => DELAY,
+        }
+    }
+
+    /// Whether this mode rejects the record at position `index` of its request.
+    fn rejects(self, modulus: u64, seq: u64, index: usize) -> bool {
+        match self {
+            Mode::Partial => modulus > 0 && seq.is_multiple_of(modulus),
+            Mode::PartialFirst(k) => (index as u64) < k,
+            _ => false,
         }
     }
 }
@@ -138,6 +169,8 @@ pub struct SinkArgs {
     pub trust_stamps: bool,
     /// Opt-in attempt registry: the longest one attempt may run.
     pub attempt_registry: Option<Duration>,
+    /// Opt-in routes; requires `trust_stamps`.
+    pub routes: bool,
 }
 
 struct Registry {
@@ -161,9 +194,31 @@ struct Sink {
     sqlite_version: String,
     pragmas: Mutex<std::collections::BTreeMap<String, String>>,
     registry: Option<Registry>,
+    /// Locked only in synchronous code, never across an await.
+    routes: Option<StdMutex<Routes>>,
 }
 
 impl Sink {
+    /// The route's mode for one complete request, or `None` to keep the global
+    /// one. Choosing counts a hit, so with the registry call it only once the
+    /// attempt is registered.
+    fn routed_mode(
+        &self,
+        signal: &'static str,
+        body: &[u8],
+        expected_tenant: Option<&String>,
+    ) -> Option<Mode> {
+        let routes = self.routes.as_ref()?;
+        let request = route_identity(signal, body, &self.run, expected_tenant);
+        let mut routes = routes.lock().unwrap();
+        let overflow = routes.overflow();
+        let mode = routes.choose(request.as_ref());
+        if overflow == 0 && routes.overflow() > 0 {
+            eprintln!("sink route tracking overflowed; this trial is invalid");
+        }
+        mode
+    }
+
     /// Run one registry operation, failing closed once evidence is unreliable.
     fn tracked<T>(
         &self,
@@ -239,6 +294,31 @@ fn failure(code: u16) -> Reply {
     response(code, PROTO, Bytes::new())
 }
 
+/// `google.rpc.Status`, the body of an OTLP/HTTP error response.
+#[derive(Clone, PartialEq, Message)]
+struct RpcStatus {
+    #[prost(int32, tag = "1")]
+    code: i32,
+    #[prost(string, tag = "2")]
+    message: String,
+}
+
+/// Give a routed request's error reply its `Status` body; 200 is left alone.
+fn routed_reply(reply: Reply) -> Reply {
+    let status = reply.status().as_u16();
+    let (code, message) = match status {
+        200 => return reply,
+        400 => (3, "synthetic route: invalid data"),
+        429 => (8, "synthetic route: resource exhausted"),
+        _ => (14, "synthetic route: unavailable"),
+    };
+    let body = RpcStatus {
+        code,
+        message: message.to_string(),
+    };
+    response(status, PROTO, body.encode_to_vec())
+}
+
 /// Per-record identity fields extracted from attributes.
 struct RecordId {
     claimed_tenant: String,
@@ -248,7 +328,7 @@ struct RecordId {
     record_id: Option<String>,
 }
 
-fn identity(attrs: &[opentelemetry_proto::tonic::common::v1::KeyValue]) -> Option<RecordId> {
+fn identity(attrs: &[KeyValue]) -> Option<RecordId> {
     use opentelemetry_proto::tonic::common::v1::any_value::Value as V;
     let mut claimed_tenant = None;
     let mut seq = None;
@@ -296,6 +376,70 @@ fn identity(attrs: &[opentelemetry_proto::tonic::common::v1::KeyValue]) -> Optio
         observer_tenant,
         record_id,
     })
+}
+
+/// The batch part of a `bench.record_id` of the form `<32 hex>-<ordinal>`.
+fn batch_of(record_id: &str) -> Option<&str> {
+    let (batch, ordinal) = record_id.split_once('-')?;
+    let hex = batch.len() == 32
+        && batch
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    let number = !ordinal.is_empty() && ordinal.bytes().all(|b| b.is_ascii_digit());
+    (hex && number).then_some(batch)
+}
+
+/// What routes may key on. Every record must carry this run, exactly one
+/// `observer.tenant` stamp and `bench.record_id`, the same tenant and the same
+/// batch; otherwise the request has no identity and cannot take a route. The
+/// record's own `bench.tenant` claim is never read.
+fn route_identity(
+    signal: &'static str,
+    body: &[u8],
+    run: &str,
+    expected_tenant: Option<&String>,
+) -> Option<Identity> {
+    let records: Vec<Vec<KeyValue>> = if signal == "logs" {
+        let batch = wire::decode_logs_request(body).ok()?;
+        batch
+            .entries
+            .into_iter()
+            .map(|e| e.record.attributes)
+            .collect()
+    } else {
+        let batch = wire::decode_traces_request(body).ok()?;
+        batch
+            .entries
+            .into_iter()
+            .map(|e| e.span.attributes)
+            .collect()
+    };
+    let mut request: Option<Identity> = None;
+    for attrs in &records {
+        let id = identity(attrs)?;
+        let once = |key: &str| attrs.iter().filter(|a| a.key == key).count() == 1;
+        if id.run != run || !once(record::TRUSTED_TENANT_KEY) || !once(record::RECORD_ID_KEY) {
+            return None;
+        }
+        let tenant = id.observer_tenant.filter(|t| !t.is_empty())?;
+        if expected_tenant.is_some_and(|expected| *expected != tenant) {
+            return None;
+        }
+        let batch = batch_of(id.record_id.as_deref()?)?;
+        match &request {
+            Some(r) if r.tenant != tenant || r.batch != batch => return None,
+            Some(_) => {}
+            None => {
+                request = Some(Identity {
+                    tenant,
+                    signal,
+                    first_seq: id.seq,
+                    batch: batch.to_string(),
+                });
+            }
+        }
+    }
+    request
 }
 
 struct Delivery {
@@ -553,13 +697,15 @@ async fn ingest(
             .await
             .map_err(|_| anyhow!("attempt closed without a reply"));
     }
-    match mode {
+    let route = sink.routed_mode(signal, &body, expected_tenant.as_ref());
+    let mode = route.unwrap_or(mode);
+    let reply = match mode {
         Mode::Block => {
             tokio::time::sleep(BLOCK_HOLD).await;
             Ok(response(200, PROTO, Bytes::new()))
         }
-        Mode::Delay => {
-            tokio::time::sleep(DELAY).await;
+        Mode::Delay | Mode::DelayMs(_) => {
+            tokio::time::sleep(mode.pause()).await;
             ingest_store(
                 signal,
                 &body,
@@ -573,7 +719,8 @@ async fn ingest(
         }
         Mode::Serve503 => Ok(failure(503)),
         Mode::Serve400 => Ok(failure(400)),
-        Mode::Ok | Mode::Partial | Mode::CommitThenDropReply => {
+        Mode::Serve429 => Ok(failure(429)),
+        Mode::Ok | Mode::Partial | Mode::PartialFirst(_) | Mode::CommitThenDropReply => {
             ingest_store(
                 signal,
                 &body,
@@ -586,7 +733,11 @@ async fn ingest(
             .await
         }
         Mode::Hang => Err(anyhow!("hang requires the attempt registry")),
+    };
+    if route.is_some() {
+        return reply.map(routed_reply);
     }
+    reply
 }
 
 enum BadIdentity {
@@ -624,8 +775,9 @@ async fn run_attempt(work: Work, sink: Arc<Sink>, key: AttemptKey) -> Result<Rep
         Mode::Hang | Mode::Block => return std::future::pending().await,
         Mode::Serve503 => return Ok(failure(503)),
         Mode::Serve400 => return Ok(failure(400)),
-        Mode::Delay => tokio::time::sleep(DELAY).await,
-        Mode::Ok | Mode::Partial | Mode::CommitThenDropReply => {}
+        Mode::Serve429 => return Ok(failure(429)),
+        Mode::Delay | Mode::DelayMs(_) => tokio::time::sleep(work.mode.pause()).await,
+        Mode::Ok | Mode::Partial | Mode::PartialFirst(_) | Mode::CommitThenDropReply => {}
     }
     ingest_store(
         work.signal,
@@ -644,7 +796,7 @@ async fn run_attempt(work: Work, sink: Arc<Sink>, key: AttemptKey) -> Result<Rep
 /// is held until the work has really stopped, even if the client is gone.
 async fn supervise(
     sink: Arc<Sink>,
-    work: Work,
+    mut work: Work,
     attempt: Option<AttemptKey>,
     max_handle: Duration,
     reply: oneshot::Sender<Reply>,
@@ -675,6 +827,10 @@ async fn supervise(
         },
     };
 
+    // After registration: a fenced or duplicate request takes no route hit.
+    let route = sink.routed_mode(work.signal, &work.body, work.expected_tenant.as_ref());
+    work.mode = route.unwrap_or(work.mode);
+
     let mut worker = tokio::spawn(run_attempt(work, sink.clone(), key.clone()));
     let mut finished = tokio::select! {
         result = &mut worker => Some(result),
@@ -689,7 +845,10 @@ async fn supervise(
         finished = Some(worker.await);
     }
 
-    if let Some(Ok(Ok(response))) = finished {
+    if let Some(Ok(Ok(mut response))) = finished {
+        if route.is_some() {
+            response = routed_reply(response);
+        }
         let status = response.status().as_u16();
         let truthful = if status == 200 {
             sink.committed(&key)
@@ -753,7 +912,7 @@ async fn ingest_store(
                 Ok(t) => t,
                 Err(()) => return Ok(failure(403)),
             };
-            if mode == Mode::Partial && modulus > 0 && id.seq.is_multiple_of(modulus) {
+            if mode.rejects(modulus, id.seq, total - 1) {
                 rejected += 1;
                 rejections.push(Rejection {
                     tenant,
@@ -798,7 +957,7 @@ async fn ingest_store(
                 Ok(t) => t,
                 Err(()) => return Ok(failure(403)),
             };
-            if mode == Mode::Partial && modulus > 0 && id.seq.is_multiple_of(modulus) {
+            if mode.rejects(modulus, id.seq, total - 1) {
                 rejected += 1;
                 rejections.push(Rejection {
                     tenant,
@@ -921,6 +1080,36 @@ fn resolve(sink: &Sink, ids: &str) -> Result<serde_json::Value, String> {
         .into())
 }
 
+/// Answer `route add|del|clear` or `routes`, one line each.
+fn route_control(
+    routes: &StdMutex<Routes>,
+    command: &str,
+    args: Option<&str>,
+    registry: bool,
+) -> String {
+    let mut routes = routes.lock().unwrap();
+    let args = args.map(str::trim);
+    let answer = match (command, args) {
+        ("routes", None) => Ok(routes.json().to_string()),
+        ("route", Some(args)) => {
+            let (verb, rest) = args.split_once(' ').unwrap_or((args, ""));
+            match (verb, rest.trim()) {
+                ("add", spec) => routes
+                    .add(spec, registry)
+                    .map(|id| format!("route=added {id}")),
+                ("del", id) => routes.del(id).map(|last| last.to_string()),
+                ("clear", "") => Ok(routes.clear().to_string()),
+                _ => Err("invalid route".to_string()),
+            }
+        }
+        _ => Err(format!("invalid {command}")),
+    };
+    match answer {
+        Ok(line) => format!("{line}\n"),
+        Err(e) => format!("error={e}\n"),
+    }
+}
+
 async fn control_client(stream: TcpStream, sink: Arc<Sink>) -> Result<()> {
     let (reader, mut writer) = stream.into_split();
     let mut lines = BufReader::new(reader).lines();
@@ -935,6 +1124,10 @@ async fn control_client(stream: TcpStream, sink: Arc<Sink>) -> Result<()> {
             "hello" | "resolve" if sink.registry.is_some() => {
                 let registry = sink.registry.as_ref().expect("checked");
                 probe(&sink, registry, command, parts.next())
+            }
+            "route" | "routes" if sink.routes.is_some() => {
+                let routes = sink.routes.as_ref().expect("checked");
+                route_control(routes, command, parts.next(), sink.registry.is_some())
             }
             "mode" => {
                 if let Some(name) = parts.next() {
@@ -1064,6 +1257,9 @@ fn open_registry(conn: &mut Connection, path: &Path, max_handle: Duration) -> Re
 }
 
 fn open_sink(args: SinkArgs) -> Result<Arc<Sink>> {
+    if args.routes && !args.trust_stamps {
+        return Err(anyhow!("--routes requires --trust-stamps"));
+    }
     let (mut conn, sqlite_version, pragmas) = open_db(&args.db, args.attempt_registry.is_some())?;
     let registry = args
         .attempt_registry
@@ -1089,6 +1285,7 @@ fn open_sink(args: SinkArgs) -> Result<Arc<Sink>> {
         sqlite_version,
         pragmas: Mutex::new(pragmas),
         registry,
+        routes: args.routes.then(StdMutex::default),
     }))
 }
 
