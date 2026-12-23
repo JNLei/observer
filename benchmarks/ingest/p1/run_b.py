@@ -488,15 +488,50 @@ def run(args):
     return int(failed)
 
 
+def run_scenarios(parser, args):
+    """The opt-in path. Bad arguments exit 2 before anything is created."""
+    # Imported here, so the default run does not load them.
+    import types
+    import scenarios_b
+    if args.records is not None or args.batch is not None:
+        parser.error("a scenario fixes its own --records and --batch")
+    unknown = [n for n in args.scenario if n != "all" and n not in scenarios_b.SCENARIOS]
+    if unknown:
+        parser.error("unknown scenario: " + ", ".join(unknown))
+    if args.driver is None:
+        parser.error("--scenario needs --driver")
+    for f in (args.observe, args.bin, args.driver):
+        if not f.is_file():
+            parser.error(f"missing binary: {f}")
+    rig = types.SimpleNamespace(
+        ArmB=ArmB, Child=Child, control=control, http_json=http_json,
+        wait_for=wait_for, free_ports=free_ports, digest=digest)
+    try:
+        return scenarios_b.run(args, rig)
+    finally:
+        reap_all()
+        if args.out.is_dir():
+            (args.out / "owned.pids").write_text(" ".join(map(str, sorted(STARTED_PIDS))))
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--observe", type=Path, required=True)
     p.add_argument("--bin", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--seed", type=int, default=42)
-    p.add_argument("--records", type=int, default=100)
-    p.add_argument("--batch", type=int, default=20)
+    p.add_argument("--records", type=int, help="default 100")
+    p.add_argument("--batch", type=int, help="default 20")
+    p.add_argument("--scenario", action="append",
+                   help="opt-in scenario runner (repeatable, or `all`)")
+    p.add_argument("--driver", type=Path, help="p1-observe, with --scenario")
     args = p.parse_args()
+    if args.scenario:
+        return run_scenarios(p, args)
+    if args.driver:
+        p.error("--driver needs --scenario")
+    args.records = 100 if args.records is None else args.records
+    args.batch = 20 if args.batch is None else args.batch
     for f in (args.observe, args.bin):
         if not f.exists():
             raise SystemExit(f"missing binary: {f}")

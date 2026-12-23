@@ -120,6 +120,29 @@ default, no run script uses it, and it says nothing about a real store.
 * Restoring an older copy of the database keeps its registry ID and cannot be
   detected. Do not restore one during a trial.
 
+## Scenario runner (benchmark only, P1 S7d1)
+
+`scripts/bench-b-scenarios.sh` runs `run_b.py --scenario`, an opt-in path beside
+the default arm-B run, which is unchanged. It exercises the runner itself and
+supports no TEST claim.
+
+* `runner-baseline` runs once through `p1-observe` with probe accounting and
+  once through `observer-observe` with legacy accounting. `planted-invalid` and
+  `planted-unsupported` are negative controls of the checker: the script
+  requires each one's exit code, status and exact reason.
+* `p1/evidence.py` checks the evidence before the unchanged `p1/oracle.py`
+  judges it. It can only add `invalid` or `unsupported`.
+* Exit 0: every claim passed. Exit 1: a `fail`, `invalid` or `error`, or no
+  trial. Exit 2: bad arguments. Exit 3: nothing failed, but a claim is
+  `unsupported`.
+* SIGKILL, sink-restart and failpoint trials are not implemented (S7d2), so a
+  plan that needs one is `unsupported` and starts nothing. Killing Observer
+  destroys its `ConsumerStats`, so a killed lost-reply trial cannot be judged.
+* A lost reply is matched per arrival at the sink but only per signal at the
+  consumer.
+* Results stay private in the git-ignored results directory. `state/` and the
+  captured authority database are kept only for a trial that did not pass.
+
 ## Trust boundary
 
 Tenant, credential and capture-policy version come only from the authority,
