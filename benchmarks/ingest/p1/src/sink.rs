@@ -16,6 +16,18 @@
 //!
 //! With `--routes` (see [`crate::routes`]) a request's trusted stamps may pick
 //! a mode other than the global one.
+//!
+//! With `--arrivals` (which requires `--trust-stamps`) each request commits one
+//! `arrivals` row before its work starts: after the complete body and, with the
+//! registry, after registration; after route choice either way. A route's
+//! refusal is such a request. No row, no work: a failed write answers 503,
+//! refuses all later work until a restart, and is reported by `arrivals` on the
+//! control port. There is no row for a request refused earlier (path, media
+//! type, authorization, body, a malformed or repeated attempt header, or a
+//! fenced, duplicate or legacy-fenced attempt). A row says the sink received the
+//! whole request, not that it stored anything or that a reply reached anyone.
+//! Without one whole identity and consecutive sequences, `tenant` and `batch`
+//! are empty and the sequences zero.
 
 use crate::record;
 use crate::registry::{self, AttemptKey, DbError, End, Registration, State};
@@ -41,7 +53,7 @@ use std::io::Read;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -60,6 +72,19 @@ const MAX_CONNECTIONS: usize = 512;
 const ATTEMPT_HEADER: &str = "x-observer-attempt";
 /// Pause between tries to record how a finished attempt ended.
 const SETTLE_RETRY: Duration = Duration::from_millis(100);
+const ARRIVALS_SQL: &str = "CREATE TABLE IF NOT EXISTS arrivals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    attempt TEXT,
+    tenant TEXT NOT NULL,
+    signal TEXT NOT NULL,
+    batch TEXT NOT NULL,
+    first_seq INTEGER NOT NULL,
+    last_seq INTEGER NOT NULL,
+    records INTEGER NOT NULL,
+    route TEXT,
+    mode TEXT NOT NULL,
+    received_ns INTEGER NOT NULL
+)";
 
 type Reply = Response<Full<Bytes>>;
 type AnyError = anyhow::Error;
@@ -131,6 +156,20 @@ impl Mode {
         }
     }
 
+    /// The mode with its argument, as a route spells it.
+    fn spec(self) -> String {
+        match self {
+            Mode::PartialFirst(k) => format!("partial:{k}"),
+            Mode::DelayMs(ms) => format!("delay:{ms}"),
+            _ => self.name().to_string(),
+        }
+    }
+
+    /// Whether this mode answers with an error of its own and stores nothing.
+    fn refuses(self) -> bool {
+        matches!(self, Mode::Serve503 | Mode::Serve400 | Mode::Serve429)
+    }
+
     /// Whether this mode rejects the record at position `index` of its request.
     fn rejects(self, modulus: u64, seq: u64, index: usize) -> bool {
         match self {
@@ -171,6 +210,8 @@ pub struct SinkArgs {
     pub attempt_registry: Option<Duration>,
     /// Opt-in routes; requires `trust_stamps`.
     pub routes: bool,
+    /// Opt-in arrival rows; requires `trust_stamps`.
+    pub arrivals: bool,
 }
 
 struct Registry {
@@ -196,27 +237,92 @@ struct Sink {
     registry: Option<Registry>,
     /// Locked only in synchronous code, never across an await.
     routes: Option<StdMutex<Routes>>,
+    /// With `--arrivals`, the requests refused because their row was not
+    /// written. Above zero, every later request is refused too.
+    arrivals: Option<AtomicU64>,
 }
 
 impl Sink {
-    /// The route's mode for one complete request, or `None` to keep the global
-    /// one. Choosing counts a hit, so with the registry call it only once the
-    /// attempt is registered.
-    fn routed_mode(
+    /// Choose the route for one complete request and, with `--arrivals`, commit
+    /// its row, before any work. `Ok` is the route's mode, or `None` to keep
+    /// `global`; `Err` means no work may be done. Choosing counts a hit, so with
+    /// the registry call this only once the attempt is registered.
+    fn admit(
         &self,
         signal: &'static str,
         body: &[u8],
         expected_tenant: Option<&String>,
-    ) -> Option<Mode> {
-        let routes = self.routes.as_ref()?;
-        let request = route_identity(signal, body, &self.run, expected_tenant);
-        let mut routes = routes.lock().unwrap();
-        let overflow = routes.overflow();
-        let mode = routes.choose(request.as_ref());
-        if overflow == 0 && routes.overflow() > 0 {
-            eprintln!("sink route tracking overflowed; this trial is invalid");
+        global: Mode,
+        attempt: Option<&AttemptKey>,
+        received_ns: u128,
+    ) -> Result<Option<Mode>, ()> {
+        if self.routes.is_none() && self.arrivals.is_none() {
+            return Ok(None);
         }
-        mode
+        let records = request_attributes(signal, body);
+        let request = records
+            .as_deref()
+            .and_then(|r| route_identity(signal, r, &self.run, expected_tenant));
+        let chosen = self.routes.as_ref().and_then(|routes| {
+            let mut routes = routes.lock().unwrap();
+            let overflow = routes.overflow();
+            let chosen = routes.choose_named(request.as_ref().map(|(identity, _)| identity));
+            if overflow == 0 && routes.overflow() > 0 {
+                eprintln!("sink route tracking overflowed; this trial is invalid");
+            }
+            chosen
+        });
+        let mode = chosen.as_ref().map(|(mode, _)| *mode);
+        let Some(failed) = &self.arrivals else {
+            return Ok(mode);
+        };
+
+        // A row describes a sequence range, so anything else is not attributed.
+        let whole = request.as_ref().filter(|(identity, seqs)| {
+            let range = identity.first_seq..identity.first_seq + seqs.len() as u64;
+            seqs.iter().copied().eq(range)
+        });
+        let (tenant, batch, first, last) = match whole {
+            Some((identity, seqs)) => (
+                identity.tenant.as_str(),
+                identity.batch.as_str(),
+                identity.first_seq,
+                identity.first_seq + seqs.len() as u64 - 1,
+            ),
+            None => ("", "", 0, 0),
+        };
+        let written = if failed.load(Ordering::SeqCst) > 0 {
+            Err("an earlier write failed".to_string())
+        } else {
+            self.db.lock().map_err(|e| e.to_string()).and_then(|db| {
+                db.execute(
+                    "INSERT INTO arrivals(attempt, tenant, signal, batch, first_seq, last_seq,
+                                          records, route, mode, received_ns)
+                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                    params![
+                        attempt.map(AttemptKey::as_str),
+                        tenant,
+                        signal,
+                        batch,
+                        first as i64,
+                        last as i64,
+                        records.as_ref().map_or(0, Vec::len) as i64,
+                        chosen.as_ref().map(|(_, id)| id.as_str()),
+                        mode.unwrap_or(global).spec(),
+                        received_ns as i64,
+                    ],
+                )
+                .map_err(|e| e.to_string())
+            })
+        };
+        match written {
+            Ok(_) => Ok(mode),
+            Err(e) => {
+                failed.fetch_add(1, Ordering::SeqCst);
+                eprintln!("sink arrival write failed: {e}");
+                Err(())
+            }
+        }
     }
 
     /// Run one registry operation, failing closed once evidence is unreliable.
@@ -389,17 +495,10 @@ fn batch_of(record_id: &str) -> Option<&str> {
     (hex && number).then_some(batch)
 }
 
-/// What routes may key on. Every record must carry this run, exactly one
-/// `observer.tenant` stamp and `bench.record_id`, the same tenant and the same
-/// batch; otherwise the request has no identity and cannot take a route. The
-/// record's own `bench.tenant` claim is never read.
-fn route_identity(
-    signal: &'static str,
-    body: &[u8],
-    run: &str,
-    expected_tenant: Option<&String>,
-) -> Option<Identity> {
-    let records: Vec<Vec<KeyValue>> = if signal == "logs" {
+/// Each record's attributes in request order, or `None` if the body does not
+/// decode.
+fn request_attributes(signal: &str, body: &[u8]) -> Option<Vec<Vec<KeyValue>>> {
+    Some(if signal == "logs" {
         let batch = wire::decode_logs_request(body).ok()?;
         batch
             .entries
@@ -413,9 +512,22 @@ fn route_identity(
             .into_iter()
             .map(|e| e.span.attributes)
             .collect()
-    };
+    })
+}
+
+/// What routes may key on, with every record's sequence. Every record must carry
+/// this run, exactly one `observer.tenant` stamp and `bench.record_id`, the same
+/// tenant and the same batch; otherwise the request has no identity and cannot
+/// take a route. The record's own `bench.tenant` claim is never read.
+fn route_identity(
+    signal: &'static str,
+    records: &[Vec<KeyValue>],
+    run: &str,
+    expected_tenant: Option<&String>,
+) -> Option<(Identity, Vec<u64>)> {
     let mut request: Option<Identity> = None;
-    for attrs in &records {
+    let mut seqs = Vec::with_capacity(records.len());
+    for attrs in records {
         let id = identity(attrs)?;
         let once = |key: &str| attrs.iter().filter(|a| a.key == key).count() == 1;
         if id.run != run || !once(record::TRUSTED_TENANT_KEY) || !once(record::RECORD_ID_KEY) {
@@ -426,6 +538,7 @@ fn route_identity(
             return None;
         }
         let batch = batch_of(id.record_id.as_deref()?)?;
+        seqs.push(id.seq);
         match &request {
             Some(r) if r.tenant != tenant || r.batch != batch => return None,
             Some(_) => {}
@@ -439,7 +552,7 @@ fn route_identity(
             }
         }
     }
-    request
+    request.map(|identity| (identity, seqs))
 }
 
 struct Delivery {
@@ -697,7 +810,10 @@ async fn ingest(
             .await
             .map_err(|_| anyhow!("attempt closed without a reply"));
     }
-    let route = sink.routed_mode(signal, &body, expected_tenant.as_ref());
+    let expected = expected_tenant.as_ref();
+    let Ok(route) = sink.admit(signal, &body, expected, mode, None, received_ns) else {
+        return Ok(failure(503));
+    };
     let mode = route.unwrap_or(mode);
     let reply = match mode {
         Mode::Block => {
@@ -734,7 +850,8 @@ async fn ingest(
         }
         Mode::Hang => Err(anyhow!("hang requires the attempt registry")),
     };
-    if route.is_some() {
+    // Only the route's own refusal is synthetic; a commit failure is not.
+    if route.is_some_and(Mode::refuses) {
         return reply.map(routed_reply);
     }
     reply
@@ -827,11 +944,25 @@ async fn supervise(
         },
     };
 
-    // After registration: a fenced or duplicate request takes no route hit.
-    let route = sink.routed_mode(work.signal, &work.body, work.expected_tenant.as_ref());
-    work.mode = route.unwrap_or(work.mode);
-
-    let mut worker = tokio::spawn(run_attempt(work, sink.clone(), key.clone()));
+    // After registration: a fenced or duplicate request takes no route hit and
+    // leaves no arrival row.
+    let admitted = sink.admit(
+        work.signal,
+        &work.body,
+        work.expected_tenant.as_ref(),
+        work.mode,
+        Some(&key),
+        work.received_ns,
+    );
+    let (route, mut worker) = match admitted {
+        Ok(route) => {
+            work.mode = route.unwrap_or(work.mode);
+            let worker = tokio::spawn(run_attempt(work, sink.clone(), key.clone()));
+            (route, worker)
+        }
+        // No row, so no work: refuse as durably as any other refusal.
+        Err(()) => (None, tokio::spawn(async { Ok(failure(503)) })),
+    };
     let mut finished = tokio::select! {
         result = &mut worker => Some(result),
         () = tokio::time::sleep_until(deadline) => None,
@@ -846,7 +977,7 @@ async fn supervise(
     }
 
     if let Some(Ok(Ok(mut response))) = finished {
-        if route.is_some() {
+        if route.is_some_and(Mode::refuses) {
             response = routed_reply(response);
         }
         let status = response.status().as_u16();
@@ -1080,6 +1211,25 @@ fn resolve(sink: &Sink, ids: &str) -> Result<serde_json::Value, String> {
         .into())
 }
 
+/// Answer `arrivals`: rows stored, and requests refused for want of one.
+fn arrival_status(sink: &Sink, failed: &AtomicU64, args: Option<&str>) -> String {
+    let rows = if args.is_some() {
+        Err("invalid arrivals".to_string())
+    } else {
+        sink.db.lock().map_err(|e| e.to_string()).and_then(|db| {
+            db.query_row("SELECT COUNT(*) FROM arrivals", [], |r| r.get::<_, i64>(0))
+                .map_err(|e| e.to_string())
+        })
+    };
+    match rows {
+        Ok(rows) => format!(
+            "{}\n",
+            json!({"rows": rows, "failed": failed.load(Ordering::SeqCst)})
+        ),
+        Err(e) => format!("error={}\n", e.replace('\n', " ")),
+    }
+}
+
 /// Answer `route add|del|clear` or `routes`, one line each.
 fn route_control(
     routes: &StdMutex<Routes>,
@@ -1128,6 +1278,10 @@ async fn control_client(stream: TcpStream, sink: Arc<Sink>) -> Result<()> {
             "route" | "routes" if sink.routes.is_some() => {
                 let routes = sink.routes.as_ref().expect("checked");
                 route_control(routes, command, parts.next(), sink.registry.is_some())
+            }
+            "arrivals" if sink.arrivals.is_some() => {
+                let failed = sink.arrivals.as_ref().expect("checked");
+                arrival_status(&sink, failed, parts.next())
             }
             "mode" => {
                 if let Some(name) = parts.next() {
@@ -1260,11 +1414,17 @@ fn open_sink(args: SinkArgs) -> Result<Arc<Sink>> {
     if args.routes && !args.trust_stamps {
         return Err(anyhow!("--routes requires --trust-stamps"));
     }
+    if args.arrivals && !args.trust_stamps {
+        return Err(anyhow!("--arrivals requires --trust-stamps"));
+    }
     let (mut conn, sqlite_version, pragmas) = open_db(&args.db, args.attempt_registry.is_some())?;
     let registry = args
         .attempt_registry
         .map(|max_handle| open_registry(&mut conn, &args.db, max_handle))
         .transpose()?;
+    if args.arrivals {
+        conn.execute_batch(ARRIVALS_SQL)?;
+    }
     // Tokens are compared against the full `Authorization: Bearer <token>`
     // header the Collector forwards, so keep the scheme prefix.
     let tenants = match (args.tenant_a, args.tenant_b) {
@@ -1286,6 +1446,7 @@ fn open_sink(args: SinkArgs) -> Result<Arc<Sink>> {
         pragmas: Mutex::new(pragmas),
         registry,
         routes: args.routes.then(StdMutex::default),
+        arrivals: args.arrivals.then(AtomicU64::default),
     }))
 }
 
@@ -1304,8 +1465,13 @@ pub async fn run(args: SinkArgs) -> Result<()> {
     tokio::spawn(serve_control(ctl_listener, sink.clone()));
 
     let listener = TcpListener::bind(listen).await?;
+    // The oracle asks every process of a trial to show that it recorded arrivals.
+    let recording = match sink.arrivals {
+        Some(_) => " arrivals=on",
+        None => "",
+    };
     println!(
-        "SINK_READY sqlite={} mode={}",
+        "SINK_READY sqlite={} mode={}{recording}",
         sink.sqlite_version,
         mode.name()
     );

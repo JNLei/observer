@@ -48,6 +48,8 @@ struct Sink {
     child: Child,
     data: SocketAddr,
     control: SocketAddr,
+    /// Its `SINK_READY` line, once `start_with` has read it.
+    ready: String,
 }
 
 impl Drop for Sink {
@@ -81,6 +83,7 @@ fn spawn_at(db: &Path, mode: &str, flags: &[&str], data: SocketAddr, control: So
         child,
         data,
         control,
+        ready: String::new(),
     }
 }
 
@@ -104,6 +107,7 @@ impl Sink {
             let line = rx.recv_timeout(WAIT).expect("sink never ready");
             reader.join().unwrap();
             if line.starts_with("SINK_READY") {
+                sink.ready = line;
                 return sink;
             }
             let reason = sink.refused();
@@ -533,4 +537,30 @@ fn r11_routes_need_trusted_stamps_and_take_no_value() {
         "route=added x\n"
     );
     assert!(sink.ctl("routes").starts_with("{\"overflow\":0,"));
+}
+
+#[test]
+fn a8_arrivals_need_trusted_stamps_and_take_no_value() {
+    let dir = Dir::new("arrivals-cli");
+    let value = "takes no value";
+    for (flags, expected) in [
+        (&["--arrivals"][..], "--arrivals requires --trust-stamps"),
+        (&["--arrivals", "on", "--trust-stamps"], value),
+        (&["--arrivals=true", "--trust-stamps"], value),
+        (&["--arrivals=", "--trust-stamps"], value),
+    ] {
+        let reason = spawn(&dir.db(), "ok", flags).refused();
+        assert!(reason.contains(expected), "{flags:?}: {reason}");
+        assert!(!dir.db().exists(), "{flags:?}");
+    }
+    let sink = Sink::start_with(&dir.db(), "ok", &["--trust-stamps", "--arrivals"]);
+    assert_eq!(sink.ctl("arrivals"), "{\"failed\":0,\"rows\":0}\n");
+    assert!(
+        sink.ready.trim_end().ends_with(" mode=ok arrivals=on"),
+        "{}",
+        sink.ready
+    );
+    drop(sink);
+    let unarmed = Sink::start_with(&dir.db(), "ok", &["--trust-stamps"]);
+    assert!(unarmed.ready.ends_with(" mode=ok\n"), "{}", unarmed.ready);
 }
