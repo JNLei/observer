@@ -4315,6 +4315,7 @@ async fn f1_stale_held_witness_replaced_by_new_episode() {
 
     // Episode 1: seq 1 (witness, credential 1) fails single-lane.
     sink.set_batch_mode(1, SinkMode::Serve503NoRetry).await;
+    sink.hold_reply(3).await;
     ingest_one(port, &p.token, 1);
     let url = format!("http://127.0.0.1:{}/v1/logs", sink.port);
     let (tx, rx) = watch::channel(false);
@@ -4323,18 +4324,23 @@ async fn f1_stale_held_witness_replaced_by_new_episode() {
         app.logs().clone(),
         app.authority().clone(),
         url,
-        s4c_cfg(4),
+        s1_restart_cfg(),
         rx,
     ));
-    wait_attempted(&sink, 1, 10).await;
+    wait_single_lane_outage(&sink, 10).await;
     // Live rows recover episode 1 through the opposite lane -> deferral on seq 1.
     ingest_one(port, &other.token, 2);
     ingest_one(port, &other.token, 3);
     wait_delivered(&sink, 2, 10).await;
+    // Seq 3's attempt proves seq 2's reply was handled, so the deferral exists.
+    // While seq 3 is held, seq 1 cannot be picked mid-revoke, which would run E5
+    // and discard the deferral this test needs.
+    wait_attempted(&sink, 3, 10).await;
     // Hold the deferred witness through the real revoke-and-hold path: seq 1
     // leaves the open set, so E5 never runs against it and the deferral stays.
     app.revoke_and_hold(&owner, &p.tenant, &p.credential_id)
         .unwrap();
+    sink.release(3).await;
     wait_delivered(&sink, 3, 10).await;
 
     // seq 3's sink delivery can precede its local settle (the 200 lands in the
@@ -4372,18 +4378,34 @@ async fn f1_stale_held_witness_replaced_by_new_episode() {
     // Episode 2: a new single-lane witness (seq 4), outage rows 5..10.
     sink.set_batch_mode(4, SinkMode::Serve503NoRetry).await;
     sink.hold_reply(5).await;
+    sink.hold_reply(6).await;
     ingest_one(port, &other.token, 4);
-    wait_attempted(&sink, 4, 10).await;
+    // A second attempt while seq 4 is the only open row proves its first 503
+    // opened the outage.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while record_ids(&sink, 4).await.len() < 2 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        record_ids(&sink, 4).await.len() >= 2,
+        "seq 4 was not re-probed"
+    );
     for s in 5..=10u64 {
         ingest_one(port, &other.token, s);
     }
     wait_attempted(&sink, 5, 10).await;
     sink.release(5).await;
     wait_delivered(&sink, 5, 10).await; // first success of episode 2 -> deferral
-                                        // Marker M1, after the first success (would be live once re-floored).
+
+    // The sink records seq 5 before the consumer handles its reply. Seq 6's
+    // attempt proves it was handled and the boundary captured. Holding seq 6
+    // keeps seq 7..10 queued.
+    wait_attempted(&sink, 6, 10).await;
+    // Marker M1, after the first success (would be live once re-floored).
     ingest_one(port, &other.token, 11);
     // The witness (seq 4) succeeds -> E4 applies the captured boundary.
     sink.clear_batch_mode(4).await;
+    sink.release(6).await;
     wait_delivered(&sink, 4, 10).await;
 
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
