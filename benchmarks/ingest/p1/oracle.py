@@ -30,11 +30,12 @@ it did not reject, and any other arrival owns none.
 
 Expect: `classes` (required: exact count per class, over acknowledged record
 copies), `route_hits` (`{route id: hits}`), `lost_replies` (required once a
-reply was to be dropped or hung), `accounting` (legacy or probe), `max_copies`
-(per batch and sequence, default 1), `drained` (default true), `registry`
-(default true), `hold_ns` (when a held batch's credential was revoked, default
-0), `sink_starts` (sink processes, default 1) and `requires` (optional evidence
-keys that must be present and not empty). Any other key or value is rejected.
+reply was to be dropped or hung), `accounting` (legacy or probe; probe needs
+the registry), `max_copies` (per batch and sequence, default 1), `drained`
+(default true), `registry` (default true), `hold_ns` (when a held batch's
+credential was revoked, default 0), `sink_starts` (sink processes, default 1)
+and `requires` (optional evidence keys that must be present and not empty). Any
+other key or value is rejected.
 An outage, kill or revocation is a fault of the scenario that this function
 cannot see; the scenario must show that it happened.
 
@@ -176,6 +177,9 @@ def _check_expect(expect, found):
         found.void("bad_expectation", "bad value of %s" % key)
     if "classes" not in expect:
         found.void("bad_expectation", "classes not declared")
+    # The probe checks read attempt rows, so without them none could fire.
+    if expect.get("accounting") == "probe" and expect.get("registry") is False:
+        found.void("bad_expectation", "probe accounting needs the registry")
     return not bad
 
 

@@ -826,6 +826,64 @@ class P1OracleReview(unittest.TestCase):
         self.table([("refused resend after a replied commit", "fail",
                      ["resent_after_commit"], [], resent_after_a_reply)], probe)
 
+    def test_g1_probe_accounting_needs_the_registry(self):
+        def resent(lost):
+            """A committed batch sent again and refused, its first reply lost or
+            not. Only a probe is forbidden to send it."""
+            def trace():
+                t = Trace()
+                t.send("a", 1, 1, 10)
+                t.arrive(C, "a", 1, 1, 20, route="lost" if lost else None,
+                         mode="commit_then_drop_reply" if lost else "ok")
+                t.store(C, "a", [1], 30, replied=not lost)
+                t.arrive(C, "a", 1, 1, 100, mode="503", route="late",
+                         state="refused", status=503)
+                expect = {"classes": {"stored": 1}, "route_hits": {"late": 1},
+                          "accounting": "probe", "requires": ["consumer"]}
+                if lost:
+                    expect["route_hits"]["lost"] = 1
+                    expect["lost_replies"] = 1
+                return t.evidence(consumer={"ambiguous": int(lost)}), expect
+            return trace
+
+        def overlapping():
+            t = Trace()
+            t.send("a", 1, 1, 10)
+            t.arrive(C, "a", 1, 1, 20, mode="503", route="late", state="refused",
+                     status=503, ended=200)
+            t.arrive(C, "a", 1, 1, 50)
+            t.store(C, "a", [1], 60)
+            return t.evidence(), {"classes": {"stored": 1},
+                                  "route_hits": {"late": 1}, "accounting": "probe"}
+
+        def as_declared(e, x):
+            pass
+
+        def no_registry(e, x):
+            x["registry"] = False
+
+        def legacy_no_registry(e, x):
+            x.update(accounting="legacy", registry=False)
+
+        def legacy_registry(e, x):
+            x["accounting"] = "legacy"
+
+        for name, base, violation in (
+            ("resent after a reply", resent(False), "resent_after_commit"),
+            ("resent after a lost reply", resent(True), "resent_after_commit"),
+            ("overlapping attempts", overlapping, "concurrent_attempt"),
+        ):
+            with self.subTest(name):
+                self.table([
+                    ("probe", "fail", [violation], [], as_declared),
+                    ("probe without registry", "invalid", [],
+                     ["bad_expectation"], no_registry),
+                    ("legacy without registry", "pass", [], [],
+                     legacy_no_registry),
+                    ("legacy with registry", "pass", [], [], legacy_registry),
+                ], base)
+        self.table([("clean probe", "pass", [], [], as_declared)], probe)
+
     def test_each_finding_is_raised_where_it_is_found(self):
         """One edit per finding, matched on the text only that check writes."""
         def no_registry(e, x):
