@@ -3012,7 +3012,7 @@ fn d1_overlaps(a: Instant, b: Instant, g: Instant, h: Instant) -> bool {
 fn d1_covered(appends: &[D1Append], g: Instant, h: Instant) -> Duration {
     let mut ivs: Vec<(Instant, Instant)> = appends
         .iter()
-        .filter(|&&(a, b)| a < h && b > g)
+        .filter(|&&(a, b)| d1_overlaps(a, b, g, h))
         .map(|&(a, b)| (a.max(g), b.min(h)))
         .collect();
     ivs.sort_unstable_by_key(|&(a, _)| a);
@@ -3117,6 +3117,9 @@ fn d1_append_overlap_aggregates() {
     assert_eq!(o.gaps_overlapped, 2);
     assert_eq!(o.covered, Duration::from_millis(80));
     assert_eq!(o.overlap_total, Duration::from_millis(200));
+    assert_eq!(o.overlap_longest, Duration::from_millis(200));
+    assert_eq!(o.rest_total, Duration::ZERO);
+    assert_eq!(o.rest_longest, Duration::ZERO);
 
     // Overlapping appends are not double counted in covered time: the single
     // gap [0,150) is fully covered by the union of [0,100) and [50,150).
@@ -3124,6 +3127,32 @@ fn d1_append_overlap_aggregates() {
     assert_eq!(o.overlapping, 2);
     assert_eq!(o.gaps_overlapped, 1);
     assert_eq!(o.covered, Duration::from_millis(150));
+
+    // An append that starts exactly where a gap ends does not overlap it.
+    let o = d1_append_overlap(&[iv(100, 150)], &[gap(50, 100)]);
+    assert_eq!((o.overlapping, o.remaining, o.gaps_overlapped), (0, 1, 0));
+    assert_eq!(o.covered, Duration::ZERO);
+
+    // Two separate appends inside one gap: covered time includes both.
+    let o = d1_append_overlap(&[iv(10, 30), iv(60, 90)], &[gap(0, 100)]);
+    assert_eq!(o.overlapping, 2);
+    assert_eq!(o.gaps_overlapped, 1);
+    assert_eq!(o.covered, Duration::from_millis(50));
+    assert_eq!(o.overlap_total, Duration::from_millis(50));
+    assert_eq!(o.overlap_longest, Duration::from_millis(30));
+    assert_eq!(o.rest_total, Duration::ZERO);
+    assert_eq!(o.rest_longest, Duration::ZERO);
+
+    // Mixed appends pin the remaining-append and longest totals: only
+    // [50,60) overlaps [50,100); [0,10) and [120,200) do not.
+    let o = d1_append_overlap(&[iv(0, 10), iv(50, 60), iv(120, 200)], &[gap(50, 100)]);
+    assert_eq!(o.overlapping, 1);
+    assert_eq!(o.remaining, 2);
+    assert_eq!(o.gaps_overlapped, 1);
+    assert_eq!(o.covered, Duration::from_millis(10));
+    assert_eq!(o.overlap_longest, Duration::from_millis(10));
+    assert_eq!(o.rest_total, Duration::from_millis(90));
+    assert_eq!(o.rest_longest, Duration::from_millis(80));
 
     // Partial coverage: an append covering only the tail of a gap.
     let o = d1_append_overlap(&[iv(80, 120)], &[gap(0, 100)]);
@@ -3335,7 +3364,7 @@ async fn measure_d1(load: D1Load) {
             .await
             .unwrap();
 
-    // Three diagnostic lines, before the first assertion. None of them states
+    // Four diagnostic lines, before the first assertion. None of them states
     // a verdict or a cause; the consumer has stopped, so the failure counters
     // are whole-run counts.
     let gaps: Vec<(Instant, Duration)> = by_time
