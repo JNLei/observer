@@ -1738,6 +1738,15 @@ impl RoutingSink {
     async fn delivered_time(&self, seq: u64) -> Option<Instant> {
         self.delivered.lock().await.get(&seq).copied()
     }
+    /// Every delivered row's first-200 time with its sequence number, unsorted.
+    async fn delivered_times(&self) -> Vec<(u64, Instant)> {
+        self.delivered
+            .lock()
+            .await
+            .iter()
+            .map(|(k, v)| (*k, *v))
+            .collect()
+    }
     #[allow(dead_code)]
     async fn delivered_count(&self, seq: u64) -> usize {
         self.delivered_count
@@ -2802,12 +2811,189 @@ const D1_LIVE: u64 = 100;
 const D1_DEADLINE: Duration = Duration::from_secs(60);
 /// Sleep between wake-ups of the D1 diagnostic heartbeat task.
 const D1_HEARTBEAT: Duration = Duration::from_millis(10);
+/// A delivery gap is "slow" when it is strictly longer than this.
+const D1_SLOW_GAP: Duration = Duration::from_millis(50);
+/// A WAL file is "high" when strictly larger than the writer's default
+/// checkpoint trigger (`OpenOptions::default().wal_checkpoint_bytes`), which
+/// `App` does not override.
+const D1_WAL_HIGH: u64 = 8 * 1024 * 1024;
 
 /// Await one D1 step, failing once `deadline` passes.
 async fn d1_step<F: std::future::Future>(deadline: Instant, what: &str, step: F) -> F::Output {
     tokio::time::timeout_at(deadline.into(), step)
         .await
         .unwrap_or_else(|_| panic!("D1 deadline passed waiting for {what}"))
+}
+
+/// Whole-millisecond offset of `at` from `from`, saturating so a reordered
+/// instant cannot panic the report.
+fn d1_offset_ms(from: Instant, at: Instant) -> u128 {
+    at.saturating_duration_since(from).as_millis()
+}
+
+/// Split a delivery gap `[from, next]` into `[settle at least, next at least,
+/// unresolved]`. `last_open` is the start of the last read that still showed
+/// the row open (a lower bound on its durable settle); `settled` is the end of
+/// the first acknowledged read that no longer showed it (an upper bound). The
+/// three parts always sum to `next - from`: a bound outside the gap clamps to
+/// the gap, and everything the poller could not place becomes `unresolved`.
+fn d1_split(
+    from: Instant,
+    next: Instant,
+    last_open: Option<Instant>,
+    settled: Option<Instant>,
+) -> [Duration; 3] {
+    let lo = last_open.map_or(from, |t| t.clamp(from, next));
+    let hi = settled.map_or(next, |t| t.clamp(from, next)).max(lo);
+    [lo - from, next - hi, hi - lo]
+}
+
+/// One WAL file-size sample per settle-poll, merged into agreeing intervals. A
+/// sample is `Some(high)` only when the stat succeeded and the size is strictly
+/// above `D1_WAL_HIGH`; a missing file and any other stat error are both
+/// unknown (`None`), never "low" or zero bytes.
+#[derive(Default)]
+struct D1Wal {
+    /// Time of the first sample attempt.
+    first: Option<Instant>,
+    /// Time and state of the most recent sample attempt.
+    last: Option<(Instant, Option<bool>)>,
+    /// Merged sample intervals: `Some(high)` when both ends agree, else `None`.
+    runs: Vec<(Option<bool>, Instant, Instant)>,
+    samples: usize,
+    succeeded: usize,
+    missing: usize,
+    failed: usize,
+    peak: u64,
+    max_interval: Duration,
+}
+
+impl D1Wal {
+    fn sample(&mut self, at: Instant, len: std::io::Result<u64>) {
+        if self.first.is_none() {
+            self.first = Some(at);
+        }
+        self.samples += 1;
+        let state = match len {
+            Ok(n) => {
+                self.succeeded += 1;
+                self.peak = self.peak.max(n);
+                Some(n > D1_WAL_HIGH)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.missing += 1;
+                None
+            }
+            Err(_) => {
+                self.failed += 1;
+                None
+            }
+        };
+        if let Some((from, prev)) = self.last.replace((at, state)) {
+            self.max_interval = self.max_interval.max(at.saturating_duration_since(from));
+            let kind = if prev == state { state } else { None };
+            match self.runs.last_mut() {
+                Some((k, _, end)) if *k == kind => *end = at,
+                _ => self.runs.push((kind, from, at)),
+            }
+        }
+    }
+
+    /// Time in `[from, to]` bracketed by two samples that both read `high`
+    /// (or both read low, when `high` is false). A dip or rise between two
+    /// agreeing samples is not excluded, only time between them.
+    fn bracketed(&self, high: bool, from: Instant, to: Instant) -> Duration {
+        self.runs
+            .iter()
+            .filter(|r| r.0 == Some(high))
+            .map(|&(_, a, b)| b.min(to).saturating_duration_since(a.max(from)))
+            .sum()
+    }
+}
+
+#[test]
+fn d1_split_accounts_for_every_gap() {
+    let t = Instant::now() + Duration::from_millis(1000);
+    let at = |n: i64| {
+        if n < 0 {
+            t - Duration::from_millis(-n as u64)
+        } else {
+            t + Duration::from_millis(n as u64)
+        }
+    };
+    let parts = |lo: Option<i64>, hi: Option<i64>| {
+        d1_split(t, at(100), lo.map(at), hi.map(at)).map(|d| d.as_millis())
+    };
+    // Slow settle, slow next, stalled poller, never seen open, never seen
+    // settled, both missing, bounds outside the gap, and a reordered read.
+    assert_eq!(parts(Some(90), Some(95)), [90, 5, 5]);
+    assert_eq!(parts(Some(2), Some(7)), [2, 93, 5]);
+    assert_eq!(parts(Some(2), Some(5000)), [2, 0, 98]);
+    assert_eq!(parts(None, Some(7)), [0, 93, 7]);
+    assert_eq!(parts(Some(2), None), [2, 0, 98]);
+    assert_eq!(parts(None, None), [0, 0, 100]);
+    assert_eq!(parts(Some(-5), Some(4)), [0, 96, 4]);
+    assert_eq!(parts(Some(120), Some(125)), [100, 0, 0]);
+    // The three parts always add up to the gap, in every case above.
+    for (lo, hi) in [
+        (Some(90), Some(95)),
+        (Some(2), Some(7)),
+        (Some(2), Some(5000)),
+        (None, Some(7)),
+        (Some(2), None),
+        (None, None),
+        (Some(-5), Some(4)),
+        (Some(120), Some(125)),
+    ] {
+        let p = d1_split(t, at(100), lo.map(at), hi.map(at));
+        assert_eq!(p[0] + p[1] + p[2], Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn d1_wal_brackets_only_agreeing_samples() {
+    let t = Instant::now();
+    let at = |n: u64| t + Duration::from_millis(n);
+    let mut w = D1Wal::default();
+    // No samples yet: nothing is bracketed.
+    assert_eq!(w.bracketed(true, t, at(99)), Duration::ZERO);
+    for (n, len) in [
+        (0, Ok(D1_WAL_HIGH)),
+        (10, Ok(D1_WAL_HIGH)),
+        (20, Ok(D1_WAL_HIGH + 1)),
+        (30, Ok(D1_WAL_HIGH + 1)),
+        (40, Ok(D1_WAL_HIGH + 9)),
+        (50, Err(std::io::Error::from(std::io::ErrorKind::NotFound))),
+        (
+            60,
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+        ),
+        (70, Ok(0)),
+        (80, Ok(0)),
+    ] {
+        w.sample(at(n), len);
+    }
+    // Exactly 8 MiB is not high; only 20..40 is bracketed high, and only
+    // 0..10 and 70..80 are bracketed low.
+    assert_eq!(w.bracketed(true, t, at(80)), Duration::from_millis(20));
+    assert_eq!(w.bracketed(false, t, at(80)), Duration::from_millis(20));
+    // Overlap is clipped to the requested gap.
+    assert_eq!(
+        w.bracketed(true, at(25), at(500)),
+        Duration::from_millis(15)
+    );
+    assert_eq!(
+        (
+            w.samples,
+            w.succeeded,
+            w.missing,
+            w.failed,
+            w.peak,
+            w.max_interval
+        ),
+        (9, 7, 1, 1, D1_WAL_HIGH + 9, Duration::from_millis(10))
+    );
+    assert_eq!(w.runs.len(), 5);
 }
 
 /// D1: 1000-row backlog plus 100 live appends. The live lane keeps delivering
@@ -2903,12 +3089,14 @@ async fn measure_d1(load: D1Load) {
     // the last read that still showed a row open is a lower bound on it. A
     // failed read shows nothing, so it moves neither bound and is only counted.
     let acked = Arc::new(AtomicU64::new(D1_BACKLOG));
+    let wal_path = dir.0.join("logs.sqlite-wal");
     let (poller_open_live, poller_acked) = (open_live.clone(), acked.clone());
     let poller = tokio::spawn(async move {
         let mut settled: HashMap<u64, Instant> = HashMap::new();
         let mut peak_open = 0usize;
         let mut last_open: HashMap<u64, Instant> = HashMap::new();
         let mut failed_reads = 0usize;
+        let mut wal = D1Wal::default();
         while settled.len() < D1_LIVE as usize {
             let acked = poller_acked.load(Ordering::SeqCst);
             let read_start = Instant::now();
@@ -2923,9 +3111,15 @@ async fn measure_d1(load: D1Load) {
             } else {
                 failed_reads += 1;
             }
+            // After the read result is handled and outside any reader's hold on
+            // the WAL, sample its size once per poll.
+            wal.sample(
+                Instant::now(),
+                std::fs::metadata(&wal_path).map(|m| m.len()),
+            );
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
-        (settled, peak_open, last_open, failed_reads)
+        (settled, peak_open, last_open, failed_reads, wal)
     });
 
     // Live appends while the old backlog is still draining. Both loads append
@@ -2976,14 +3170,12 @@ async fn measure_d1(load: D1Load) {
 
     // Diagnostics, printed before any assertion on the result. A delivery is
     // the sink's first 200 for a row; the gap's offset is where it began.
-    let mut delivered: Vec<Instant> = Vec::new();
-    for seq in 1..=D1_BACKLOG + D1_LIVE {
-        delivered.extend(sink.delivered_time(seq).await);
-    }
-    delivered.sort_unstable();
-    let delivery_gap = delivered
+    let delivered: Vec<(u64, Instant)> = sink.delivered_times().await;
+    let mut by_time = delivered;
+    by_time.sort_unstable_by_key(|&(_, t)| t);
+    let delivery_gap = by_time
         .windows(2)
-        .map(|w| (w[1].duration_since(w[0]), w[0]))
+        .map(|w| (w[1].1.duration_since(w[0].1), w[0].1))
         .max_by_key(|(gap, _)| *gap)
         .map_or_else(
             || "n/a".to_string(),
@@ -3000,11 +3192,171 @@ async fn measure_d1(load: D1Load) {
         append_max.as_millis(),
         stats.log_errors,
     );
-    assert_eq!(stats.retired, D1_BACKLOG + D1_LIVE, "every row settled");
-    let (settled, peak_open, last_open, failed_reads) =
+    let (settled, peak_open, last_open, failed_reads, wal) =
         d1_step(deadline, "the settle poller", poller)
             .await
             .unwrap();
+
+    // Three diagnostic lines, before the first assertion. None of them states
+    // a verdict or a cause; the consumer has stopped, so the failure counters
+    // are whole-run counts.
+    let gaps: Vec<(Instant, Duration)> = by_time
+        .windows(2)
+        .map(|w| (w[0].1, w[1].1.saturating_duration_since(w[0].1)))
+        .collect();
+
+    // Line 1: delivery gaps strictly over D1_SLOW_GAP, whole run and window.
+    let slow: Vec<(Instant, Duration)> = gaps
+        .iter()
+        .copied()
+        .filter(|(_, d)| *d > D1_SLOW_GAP)
+        .collect();
+    let slow_total: Duration = slow.iter().map(|(_, d)| *d).sum();
+    let in_window: Vec<(Instant, Duration)> = gaps
+        .iter()
+        .copied()
+        .filter(|(start, _)| *start >= t_start && *start <= t_end)
+        .collect();
+    let window_slow_count = in_window.iter().filter(|(_, d)| *d > D1_SLOW_GAP).count();
+    let window_slow_total: Duration = in_window
+        .iter()
+        .filter(|(_, d)| *d > D1_SLOW_GAP)
+        .map(|(_, d)| *d)
+        .sum();
+    let window_all_total: Duration = in_window.iter().map(|(_, d)| *d).sum();
+    let first_at = slow.first().map_or_else(
+        || "n/a".to_string(),
+        |(start, _)| format!("+{} ms", d1_offset_ms(run_start, *start)),
+    );
+    let last_at = slow.last().map_or_else(
+        || "n/a".to_string(),
+        |(start, _)| format!("+{} ms", d1_offset_ms(run_start, *start)),
+    );
+    eprintln!(
+        "D1 delivery gaps > {} ms: {} totalling {} ms, first at {first_at}, last at {last_at}; \
+         append window +{}..+{} ms: {} totalling {} ms, all gaps there {} ms",
+        D1_SLOW_GAP.as_millis(),
+        slow.len(),
+        slow_total.as_millis(),
+        d1_offset_ms(run_start, t_start),
+        d1_offset_ms(run_start, t_end),
+        window_slow_count,
+        window_slow_total.as_millis(),
+        window_all_total.as_millis(),
+    );
+
+    // Line 2: split each live-row delivery gap that starts in the window.
+    let mut rows = 0usize;
+    let mut settle_total = Duration::ZERO;
+    let mut next_total = Duration::ZERO;
+    let mut unresolved_total = Duration::ZERO;
+    let mut slow_rows = 0usize;
+    let mut slow_settle = Duration::ZERO;
+    let mut slow_next = Duration::ZERO;
+    let mut slow_unresolved = Duration::ZERO;
+    let mut not_seen_settled = 0usize;
+    let mut reordered = 0usize;
+    for w in by_time.windows(2) {
+        let (seq, d) = w[0];
+        let n = w[1].1;
+        if seq <= D1_BACKLOG || d < t_start || d > t_end {
+            continue;
+        }
+        let [s, nx, u] = d1_split(
+            d,
+            n,
+            last_open.get(&seq).copied(),
+            settled.get(&seq).copied(),
+        );
+        rows += 1;
+        settle_total += s;
+        next_total += nx;
+        unresolved_total += u;
+        if n.saturating_duration_since(d) > D1_SLOW_GAP {
+            slow_rows += 1;
+            slow_settle += s;
+            slow_next += nx;
+            slow_unresolved += u;
+        }
+        if !settled.contains_key(&seq) {
+            not_seen_settled += 1;
+        }
+        if last_open.get(&seq).is_some_and(|t| *t > n) {
+            reordered += 1;
+        }
+    }
+    eprintln!(
+        "D1 live-row gaps in the window, settle>=/next>=/unresolved ms: {rows} rows \
+         {}/{}/{}, over {} ms {slow_rows} rows {}/{}/{}; not seen settled={not_seen_settled} \
+         reordered={reordered} ambiguous={} retryable={} settle_retries={}",
+        settle_total.as_millis(),
+        next_total.as_millis(),
+        unresolved_total.as_millis(),
+        D1_SLOW_GAP.as_millis(),
+        slow_settle.as_millis(),
+        slow_next.as_millis(),
+        slow_unresolved.as_millis(),
+        stats.ambiguous,
+        stats.retryable,
+        stats.settle_retries,
+    );
+
+    // Line 3: WAL size samples, merged into agreeing intervals. "No sample
+    // succeeded" means no sizes or times can be claimed.
+    let wal_span = match (wal.first, wal.last.map(|(t, _)| t)) {
+        (Some(f), Some(l)) => Some((f, l)),
+        _ => None,
+    };
+    let wal_high = wal_span.map_or(Duration::ZERO, |(f, l)| wal.bracketed(true, f, l));
+    let wal_low = wal_span.map_or(Duration::ZERO, |(f, l)| wal.bracketed(false, f, l));
+    let wal_unknown = wal_span.map_or(Duration::ZERO, |(f, l)| {
+        l.saturating_duration_since(f)
+            .saturating_sub(wal_high)
+            .saturating_sub(wal_low)
+    });
+    let (mut during_high, mut during_low, mut during_unknown) =
+        (Duration::ZERO, Duration::ZERO, Duration::ZERO);
+    for &(start, gap) in &slow {
+        let end = start + gap;
+        let h = wal.bracketed(true, start, end);
+        let lw = wal.bracketed(false, start, end);
+        during_high += h;
+        during_low += lw;
+        during_unknown += gap.saturating_sub(h).saturating_sub(lw);
+    }
+    match wal_span.filter(|_| wal.succeeded > 0) {
+        Some((f, l)) => eprintln!(
+            "D1 WAL file > {} MiB: high/low/unknown {}/{}/{} ms over +{}..+{} ms, \
+             peak {:.1} MiB, {} samples, max interval {} ms, missing={} failed={}; \
+             during gaps > {} ms {}/{}/{} ms",
+            D1_WAL_HIGH / (1024 * 1024),
+            wal_high.as_millis(),
+            wal_low.as_millis(),
+            wal_unknown.as_millis(),
+            d1_offset_ms(run_start, f),
+            d1_offset_ms(run_start, l),
+            wal.peak as f64 / (1024.0 * 1024.0),
+            wal.samples,
+            wal.max_interval.as_millis(),
+            wal.missing,
+            wal.failed,
+            D1_SLOW_GAP.as_millis(),
+            during_high.as_millis(),
+            during_low.as_millis(),
+            during_unknown.as_millis(),
+        ),
+        None => eprintln!(
+            "D1 WAL file > {} MiB: high/low/unknown n/a, over n/a, peak n/a, {} samples, \
+             max interval n/a, missing={} failed={}; during gaps > {} ms n/a",
+            D1_WAL_HIGH / (1024 * 1024),
+            wal.samples,
+            wal.missing,
+            wal.failed,
+            D1_SLOW_GAP.as_millis(),
+        ),
+    }
+
+    assert_eq!(stats.retired, D1_BACKLOG + D1_LIVE, "every row settled");
 
     // Durable settle latency (N2) of every live row, from just before its
     // ingest to the poller-observed upper bound on its settle.
