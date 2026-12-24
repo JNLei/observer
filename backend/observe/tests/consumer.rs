@@ -2996,6 +2996,140 @@ fn d1_wal_brackets_only_agreeing_samples() {
     assert_eq!(w.runs.len(), 5);
 }
 
+/// An append interval `[start, end)` on the same monotonic clock as the
+/// delivery gaps: `start` is just before the ingest, `end` just after the
+/// acknowledged append.
+type D1Append = (Instant, Instant);
+
+/// True when append `[a, b)` strictly overlaps gap `[g, h)`: a positive-length
+/// intersection. Touching boundaries (`a == h` or `b == g`) are not overlap.
+fn d1_overlaps(a: Instant, b: Instant, g: Instant, h: Instant) -> bool {
+    a < h && b > g
+}
+
+/// Total length of gap `[g, h)` covered by the union of the append intervals
+/// (each clipped to the gap), so overlapping appends are counted once.
+fn d1_covered(appends: &[D1Append], g: Instant, h: Instant) -> Duration {
+    let mut ivs: Vec<(Instant, Instant)> = appends
+        .iter()
+        .filter(|&&(a, b)| a < h && b > g)
+        .map(|&(a, b)| (a.max(g), b.min(h)))
+        .collect();
+    ivs.sort_unstable_by_key(|&(a, _)| a);
+    let mut total = Duration::ZERO;
+    let mut cur: Option<(Instant, Instant)> = None;
+    for (a, b) in ivs {
+        match cur {
+            None => cur = Some((a, b)),
+            Some((ca, cb)) => {
+                if a <= cb {
+                    cur = Some((ca, cb.max(b)));
+                } else {
+                    total += cb.saturating_duration_since(ca);
+                    cur = Some((a, b));
+                }
+            }
+        }
+    }
+    if let Some((ca, cb)) = cur {
+        total += cb.saturating_duration_since(ca);
+    }
+    total
+}
+
+/// Aggregated append/gap overlap, computed once after the run. All durations
+/// are append durations except `covered`, which is slow-gap time.
+#[derive(Default)]
+struct D1AppendOverlap {
+    /// Appends that strictly overlap at least one slow gap.
+    overlapping: usize,
+    overlap_total: Duration,
+    overlap_longest: Duration,
+    /// The remaining appends (no overlap with any slow gap).
+    remaining: usize,
+    rest_total: Duration,
+    rest_longest: Duration,
+    /// Slow gaps with at least one overlapping append.
+    gaps_overlapped: usize,
+    /// Union of slow-gap time covered by appends.
+    covered: Duration,
+}
+
+/// Aggregate append/gap overlap. Each append counts once even if it spans
+/// several gaps; covered time is a union, so overlapping appends are never
+/// counted twice. `gaps` are `(start, duration)`.
+fn d1_append_overlap(appends: &[D1Append], gaps: &[(Instant, Duration)]) -> D1AppendOverlap {
+    let overlaps_gap =
+        |a: Instant, b: Instant, g: Instant, d: Duration| d1_overlaps(a, b, g, g + d);
+    let mut out = D1AppendOverlap {
+        remaining: appends.len(),
+        ..Default::default()
+    };
+    for &(a, b) in appends {
+        let dur = b.saturating_duration_since(a);
+        if gaps.iter().any(|&(g, d)| overlaps_gap(a, b, g, d)) {
+            out.overlapping += 1;
+            out.overlap_total += dur;
+            out.overlap_longest = out.overlap_longest.max(dur);
+            out.remaining -= 1;
+        } else {
+            out.rest_total += dur;
+            out.rest_longest = out.rest_longest.max(dur);
+        }
+    }
+    for &(g, d) in gaps {
+        if appends.iter().any(|&(a, b)| overlaps_gap(a, b, g, d)) {
+            out.gaps_overlapped += 1;
+        }
+        out.covered += d1_covered(appends, g, g + d);
+    }
+    out
+}
+
+#[test]
+fn d1_append_overlap_aggregates() {
+    let t = Instant::now();
+    let at = |n: u64| t + Duration::from_millis(n);
+    let iv = |a: u64, b: u64| (at(a), at(b));
+    let gap = |g: u64, h: u64| (at(g), Duration::from_millis(h - g));
+
+    // Empty inputs: nothing overlaps, nothing covered.
+    let o = d1_append_overlap(&[], &[]);
+    assert_eq!(
+        (o.overlapping, o.remaining, o.gaps_overlapped, o.covered),
+        (0, 0, 0, Duration::ZERO)
+    );
+
+    // No overlap: append and gap far apart.
+    let o = d1_append_overlap(&[iv(0, 10)], &[gap(100, 150)]);
+    assert_eq!((o.overlapping, o.remaining, o.gaps_overlapped), (0, 1, 0));
+    assert_eq!(o.covered, Duration::ZERO);
+
+    // Touching boundary: append ends where the gap starts is not overlap.
+    let o = d1_append_overlap(&[iv(0, 50)], &[gap(50, 100)]);
+    assert_eq!((o.overlapping, o.remaining, o.gaps_overlapped), (0, 1, 0));
+    assert_eq!(o.covered, Duration::ZERO);
+
+    // One append across two gaps counts once, and covers both gaps.
+    let o = d1_append_overlap(&[iv(0, 200)], &[gap(50, 100), gap(150, 180)]);
+    assert_eq!(o.overlapping, 1);
+    assert_eq!(o.remaining, 0);
+    assert_eq!(o.gaps_overlapped, 2);
+    assert_eq!(o.covered, Duration::from_millis(80));
+    assert_eq!(o.overlap_total, Duration::from_millis(200));
+
+    // Overlapping appends are not double counted in covered time: the single
+    // gap [0,150) is fully covered by the union of [0,100) and [50,150).
+    let o = d1_append_overlap(&[iv(0, 100), iv(50, 150)], &[gap(0, 150)]);
+    assert_eq!(o.overlapping, 2);
+    assert_eq!(o.gaps_overlapped, 1);
+    assert_eq!(o.covered, Duration::from_millis(150));
+
+    // Partial coverage: an append covering only the tail of a gap.
+    let o = d1_append_overlap(&[iv(80, 120)], &[gap(0, 100)]);
+    assert_eq!(o.covered, Duration::from_millis(20));
+}
+
 /// D1: 1000-row backlog plus 100 live appends. The live lane keeps delivering
 /// while the old lane drains its backlog, so live settle latency is bounded by
 /// the live queue (not the 1000-old backlog) and, during contention, the old
@@ -3127,6 +3261,9 @@ async fn measure_d1(load: D1Load) {
     // window. This is the only appender, so a bound checked here holds.
     let t_start = Instant::now();
     let mut ingest_times: Vec<(u64, Instant)> = Vec::new();
+    // Preallocated to the workload's append count, so capturing each append's
+    // (start, end) on the same clock as the gap times is bounded in memory.
+    let mut append_ivs: Vec<D1Append> = Vec::with_capacity(D1_LIVE as usize);
     let mut append_time = Duration::ZERO;
     let mut append_max = Duration::ZERO;
     for seq in D1_BACKLOG + 1..=D1_BACKLOG + D1_LIVE {
@@ -3147,6 +3284,7 @@ async fn measure_d1(load: D1Load) {
         append_max = append_max.max(took);
         acked.store(seq, Ordering::SeqCst);
         ingest_times.push((seq, t));
+        append_ivs.push((t, t + took));
         if let D1Load::OpenLoop(pace) = load {
             tokio::time::sleep(pace).await;
         }
@@ -3355,6 +3493,47 @@ async fn measure_d1(load: D1Load) {
             D1_SLOW_GAP.as_millis(),
         ),
     }
+
+    // Line 4: append overlap with slow delivery gaps. Printed only — nothing
+    // asserts on these values. A longer append is more likely to overlap a
+    // gap, so any difference is correlation, not cause.
+    let overlap = d1_append_overlap(&append_ivs, &slow);
+    let overlap_mean = if overlap.overlapping == 0 {
+        "n/a".to_string()
+    } else {
+        format!(
+            "{:.1}",
+            overlap.overlap_total.as_secs_f64() * 1000.0 / overlap.overlapping as f64
+        )
+    };
+    let rest_mean = if overlap.remaining == 0 {
+        "n/a".to_string()
+    } else {
+        format!(
+            "{:.1}",
+            overlap.rest_total.as_secs_f64() * 1000.0 / overlap.remaining as f64
+        )
+    };
+    eprintln!(
+        "D1 append overlap with delivery gaps > {} ms: {}/{} appends total {} ms mean \
+         {} ms longest {} ms; the rest {}/{} total {} ms mean {} ms longest {} ms; \
+         {}/{} gaps overlapped; gap time covered {} of {} ms",
+        D1_SLOW_GAP.as_millis(),
+        overlap.overlapping,
+        append_ivs.len(),
+        overlap.overlap_total.as_millis(),
+        overlap_mean,
+        overlap.overlap_longest.as_millis(),
+        overlap.remaining,
+        append_ivs.len(),
+        overlap.rest_total.as_millis(),
+        rest_mean,
+        overlap.rest_longest.as_millis(),
+        overlap.gaps_overlapped,
+        slow.len(),
+        overlap.covered.as_millis(),
+        slow_total.as_millis(),
+    );
 
     assert_eq!(stats.retired, D1_BACKLOG + D1_LIVE, "every row settled");
 
