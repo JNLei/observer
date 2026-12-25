@@ -7,7 +7,7 @@
 //! a stored digest. The sink's own recorded rejections (not a modulus) decide
 //! which acknowledged records were discarded.
 
-use crate::record::{self, ScopeInfo};
+use crate::record::{self, Corpus, ScopeInfo};
 use serde::Serialize;
 use serde_json::{json, Value as Json};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -79,7 +79,14 @@ fn key(t: &str, s: &str, seq: u64) -> String {
     format!("{t}/{s}/{seq}")
 }
 
-fn expected_content(seed: u64, run: &str, tenant: &str, signal: &str, seq: u64) -> Json {
+fn expected_content(
+    corpus: Corpus,
+    seed: u64,
+    run: &str,
+    tenant: &str,
+    signal: &str,
+    seq: u64,
+) -> Json {
     let resource = record::resource_attributes();
     let scope = ScopeInfo::canonical();
     if signal == "logs" {
@@ -88,7 +95,7 @@ fn expected_content(seed: u64, run: &str, tenant: &str, signal: &str, seq: u64) 
             &scope,
             record::SCHEMA_URL,
             record::SCOPE_SCHEMA_URL,
-            &record::gen_log(seed, tenant, seq, run),
+            &record::log_record(corpus, seed, tenant, seq, run),
         )
     } else {
         record::canonical_span_content(
@@ -96,7 +103,7 @@ fn expected_content(seed: u64, run: &str, tenant: &str, signal: &str, seq: u64) 
             &scope,
             record::SCHEMA_URL,
             record::SCOPE_SCHEMA_URL,
-            &record::gen_span(seed, tenant, seq, run),
+            &record::span(corpus, seed, tenant, seq, run),
         )
     }
 }
@@ -124,6 +131,27 @@ fn mask_a3(v: &Json, secret: &str, canary: &str) -> Json {
             )
         }
         Json::Array(arr) => Json::Array(arr.iter().map(|x| mask_a3(x, secret, canary)).collect()),
+        other => other.clone(),
+    }
+}
+
+/// What Observer's redaction stores: every string value holding a secret is
+/// replaced whole, at any depth.
+fn redact_whole(v: &Json) -> Json {
+    match v {
+        Json::Object(map) => {
+            if let Some(Json::String(s)) = map.get("stringValue") {
+                if s.contains(record::SECRET_PREFIX) {
+                    return json!({"stringValue": OBSERVER_REDACTED});
+                }
+            }
+            Json::Object(
+                map.iter()
+                    .map(|(k, x)| (k.clone(), redact_whole(x)))
+                    .collect(),
+            )
+        }
+        Json::Array(arr) => Json::Array(arr.iter().map(redact_whole).collect()),
         other => other.clone(),
     }
 }
@@ -173,6 +201,10 @@ fn attr_string(content: &Json, key: &str) -> Option<String> {
     None
 }
 
+/// `capture::REDACTED` in `backend/observe`.
+const OBSERVER_REDACTED: &str = "[REDACTED]";
+
+#[allow(clippy::too_many_arguments)]
 pub fn reconcile(
     seed: u64,
     arm: &str,
@@ -181,6 +213,7 @@ pub fn reconcile(
     results: &[ResultLine],
     deliveries: &[Delivery],
     rejections: &[Rejection],
+    corpus: Corpus,
 ) -> Verdict {
     let mut v = Verdict {
         seed,
@@ -291,6 +324,8 @@ pub fn reconcile(
     // still apply, so a client-claimed tenant or an unstable/missing record ID
     // is flagged instead of silently passing.
     let is_stamped = arm == "b-stamped";
+    // Arm B with stamps and redaction on, as Observer ships.
+    let is_redacted = arm == "b-redacted";
     // Per-delivery checks: duplicates, corruption, redaction, transform, parents.
     let mut dup_seen: HashSet<(String, String, u64)> = HashSet::new();
     let mut corrupt_seen: HashSet<(String, String, u64)> = HashSet::new();
@@ -311,7 +346,7 @@ pub fn reconcile(
             v.duplicate_deliveries
                 .push(key(&d.tenant, &d.signal, d.seq));
         }
-        let expected = expected_content(seed, run, &d.tenant, &d.signal, d.seq);
+        let expected = expected_content(corpus, seed, run, &d.tenant, &d.signal, d.seq);
         let raw_secret = record::secret(seed, &d.tenant, &d.signal, d.seq);
         let stored = parsed(&d.content);
         let (stored_stripped, expected_stripped) = if is_a3 {
@@ -321,6 +356,11 @@ pub fn reconcile(
                     .as_ref()
                     .map(|s| strip_a3(&mask_a3(s, &raw_secret, canary))),
                 Some(strip_a3(&mask_a3(&expected, &raw_secret, canary))),
+            )
+        } else if is_redacted {
+            (
+                stored.as_ref().map(strip_a3),
+                Some(strip_a3(&redact_whole(&expected))),
             )
         } else if is_stamped {
             // Full typed fidelity; only the stamp keys (and any redaction.*
@@ -343,7 +383,12 @@ pub fn reconcile(
             }
         }
 
-        if is_a3 || is_stamped {
+        // No synthetic secret of any kind may survive Observer's redaction.
+        if is_redacted && d.content.contains(record::SECRET_PREFIX) {
+            v.redaction_breach.push(key(&d.tenant, &d.signal, d.seq));
+        }
+
+        if is_a3 || is_stamped || is_redacted {
             // The trusted tenant stamp must agree with the stored tenant and a
             // stable record ID must be present (read from the dedicated column).
             let observer = stored
@@ -463,7 +508,7 @@ mod tests {
     }
 
     fn correct_content(seed: u64, tenant: &str, signal: &str, seq: u64) -> String {
-        expected_content(seed, RUN, tenant, signal, seq).to_string()
+        expected_content(Corpus::default(), seed, RUN, tenant, signal, seq).to_string()
     }
 
     fn ok(intents: &[Intent]) -> Vec<ResultLine> {
@@ -482,7 +527,16 @@ mod tests {
         deliveries: &[Delivery],
         rejections: &[Rejection],
     ) -> Verdict {
-        super::reconcile(seed, arm, run, intents, results, deliveries, rejections)
+        super::reconcile(
+            seed,
+            arm,
+            run,
+            intents,
+            results,
+            deliveries,
+            rejections,
+            Corpus::default(),
+        )
     }
 
     #[test]
@@ -779,5 +833,107 @@ mod tests {
         ];
         let v = reconcile(7, "b-stamped", RUN, &intents, &results, &deliveries, &[]);
         assert_eq!(v.record_id_unstable, vec!["a/logs/1"]);
+    }
+
+    // -- arm-B with redaction (b-redacted), as Observer ships -----------------
+
+    const NESTED: Corpus = Corpus {
+        plain_body: false,
+        nested_secret: true,
+    };
+
+    /// What a correct Observer delivers: whole-string redaction plus stamps.
+    fn redacted_delivery(corpus: Corpus, signal: &str, seq: u64) -> Delivery {
+        let mut v = redact_whole(&expected_content(corpus, 7, RUN, "a", signal, seq));
+        let attrs = v["record"]["attributes"].as_array_mut().unwrap();
+        attrs.push(json!({"key": record::TRUSTED_TENANT_KEY, "value": {"stringValue": "a"}}));
+        attrs.push(json!({"key": record::RECORD_ID_KEY, "value": {"stringValue": "rid"}}));
+        Delivery {
+            record_id: Some("rid".to_string()),
+            ..delivery("a", signal, seq, RUN, v.to_string())
+        }
+    }
+
+    fn redacted_verdict(corpus: Corpus, records: u64, deliveries: &[Delivery]) -> Verdict {
+        let intents = vec![intent("a", "logs", 1, records)];
+        let results = ok(&intents);
+        super::reconcile(
+            7,
+            "b-redacted",
+            RUN,
+            &intents,
+            &results,
+            deliveries,
+            &[],
+            corpus,
+        )
+    }
+
+    #[test]
+    fn b_redacted_accepts_redacted_content_and_catches_planted_loss() {
+        for corpus in [Corpus::default(), NESTED] {
+            let mut all = vec![
+                redacted_delivery(corpus, "logs", 1),
+                redacted_delivery(corpus, "logs", 2),
+            ];
+            let v = redacted_verdict(corpus, 2, &all);
+            assert!(v.corrupt.is_empty(), "{v:?}");
+            assert!(v.redaction_breach.is_empty(), "{v:?}");
+            assert!(v.a3_transform_mismatch.is_empty(), "{v:?}");
+            assert!(v.acked_missing.is_empty(), "{v:?}");
+            all.pop();
+            let v = redacted_verdict(corpus, 2, &all);
+            assert_eq!(v.acked_missing, vec!["a/logs/2"]);
+        }
+    }
+
+    #[test]
+    fn b_redacted_flags_a_secret_that_survived() {
+        // Unredacted content: both the breach and the content mismatch.
+        let mut d = redacted_delivery(NESTED, "logs", 1);
+        d.content = d.content.replacen("[REDACTED]", record::NESTED_CANARY, 1);
+        let v = redacted_verdict(NESTED, 1, &[d]);
+        assert_eq!(v.redaction_breach, vec!["a/logs/1"]);
+        assert_eq!(v.corrupt, vec!["a/logs/1"]);
+    }
+
+    #[test]
+    fn a3_keeps_a_nested_secret_and_that_is_not_corruption() {
+        // A3 masks matches in the body, attributes and resource, and leaves the
+        // nested value: what the Collector's processor is documented to do.
+        let secret = record::secret(7, "a", "logs", 1);
+        let mut v: Json = expected_content(NESTED, 7, RUN, "a", "logs", 1);
+        v = mask_a3(&v, &secret, record::RESOURCE_CANARY);
+        let attrs = v["record"]["attributes"].as_array_mut().unwrap();
+        attrs.push(json!({"key": record::TRUSTED_TENANT_KEY, "value": {"stringValue": "a"}}));
+        attrs.push(json!({"key": record::RECORD_ID_KEY, "value": {"stringValue": "rid"}}));
+        let content = v.to_string();
+        assert!(content.contains(record::NESTED_CANARY));
+        let intents = vec![intent("a", "logs", 1, 1)];
+        let results = ok(&intents);
+        let deliveries = vec![Delivery {
+            record_id: Some("rid".to_string()),
+            ..delivery("a", "logs", 1, RUN, content)
+        }];
+        let v = super::reconcile(7, "a3", RUN, &intents, &results, &deliveries, &[], NESTED);
+        assert!(v.corrupt.is_empty(), "{v:?}");
+        assert!(v.redaction_breach.is_empty(), "{v:?}");
+    }
+
+    #[test]
+    fn a_plain_body_carries_no_secret_and_keeps_its_size() {
+        let plain = Corpus {
+            plain_body: true,
+            nested_secret: false,
+        };
+        for seq in 1..=4u64 {
+            let body = expected_content(plain, 7, RUN, "a", "logs", seq)["record"]["body"]
+                ["stringValue"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            assert!(!body.contains(record::SECRET_PREFIX), "{body}");
+            assert_eq!(body.len(), record::BODY_SIZES[(seq - 1) as usize]);
+        }
     }
 }

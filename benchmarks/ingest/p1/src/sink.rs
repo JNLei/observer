@@ -240,6 +240,26 @@ struct Sink {
     /// With `--arrivals`, the requests refused because their row was not
     /// written. Above zero, every later request is refused too.
     arrivals: Option<AtomicU64>,
+    /// Data requests being handled now, and the most at any one time.
+    in_flight: AtomicU64,
+    peak_in_flight: AtomicU64,
+}
+
+/// Counts one data request until it is answered or dropped.
+struct InFlight(Arc<Sink>);
+
+impl InFlight {
+    fn enter(sink: Arc<Sink>) -> Self {
+        let now = sink.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        sink.peak_in_flight.fetch_max(now, Ordering::SeqCst);
+        InFlight(sink)
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.in_flight.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl Sink {
@@ -643,31 +663,29 @@ fn commit(
 }
 
 /// Record `committed_ns` (and, for a normal reply, `replied_ns` taken
-/// immediately before the response is handed to hyper) in one UPDATE.
+/// immediately before the response is handed to hyper) for every row of one
+/// request in one transaction. A transaction per row would cost one disk sync
+/// per record and make the sink, not the system under test, the limit.
 fn finalize(ids: &[i64], committed_ns: u128, sink: &Sink, replied: bool) -> Result<(), String> {
     if ids.is_empty() {
         return Ok(());
     }
-    let db = sink.db.lock().unwrap();
-    if replied {
-        let replied_ns = now_ns() as i64;
-        let mut stmt = db
+    let mut db = sink.db.lock().unwrap();
+    let tx = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    {
+        // NULL leaves `replied_ns` unset for a reply that will never be sent.
+        let replied_ns = replied.then(|| now_ns() as i64);
+        let mut stmt = tx
             .prepare("UPDATE deliveries SET committed_ns = ?1, replied_ns = ?2 WHERE id = ?3")
             .map_err(|e| e.to_string())?;
         for id in ids {
             stmt.execute(params![committed_ns as i64, replied_ns, id])
                 .map_err(|e| e.to_string())?;
         }
-    } else {
-        let mut stmt = db
-            .prepare("UPDATE deliveries SET committed_ns = ?1 WHERE id = ?2")
-            .map_err(|e| e.to_string())?;
-        for id in ids {
-            stmt.execute(params![committed_ns as i64, id])
-                .map_err(|e| e.to_string())?;
-        }
     }
-    Ok(())
+    tx.commit().map_err(|e| e.to_string())
 }
 
 async fn read_body(req: Request<Incoming>) -> Result<Vec<u8>, u16> {
@@ -756,6 +774,7 @@ async fn ingest(
     permit: Arc<OwnedSemaphorePermit>,
 ) -> Result<Reply, AnyError> {
     let received_ns = now_ns();
+    let _in_flight = InFlight::enter(sink.clone());
     let signal = match req.uri().path() {
         "/v1/logs" => "logs",
         "/v1/traces" => "traces",
@@ -1296,6 +1315,19 @@ async fn control_client(stream: TcpStream, sink: Arc<Sink>) -> Result<()> {
                     format!("mode={}\n", sink.mode.lock().await.name())
                 }
             }
+            // Memory only: a run can poll this without touching the database.
+            "progress" => {
+                let c = sink.counts.lock().await;
+                format!(
+                    "{}\n",
+                    json!({
+                        "committed": c.committed,
+                        "replied": c.replied,
+                        "requests": c.requests,
+                        "peak_in_flight": sink.peak_in_flight.load(Ordering::SeqCst),
+                    })
+                )
+            }
             "counts" => {
                 let c = sink.counts.lock().await;
                 let unique: i64 = {
@@ -1447,6 +1479,8 @@ fn open_sink(args: SinkArgs) -> Result<Arc<Sink>> {
         registry,
         routes: args.routes.then(StdMutex::default),
         arrivals: args.arrivals.then(AtomicU64::default),
+        in_flight: AtomicU64::new(0),
+        peak_in_flight: AtomicU64::new(0),
     }))
 }
 

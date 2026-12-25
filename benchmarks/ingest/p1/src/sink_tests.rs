@@ -1677,3 +1677,38 @@ async fn a7_a_commit_failure_on_a_routed_request_is_not_synthetic() {
         assert_eq!(rig.arrival_status().await, (1, 0), "{name}");
     }
 }
+
+/// One request's finalize is one transaction: a failure on its second row
+/// leaves the first unmarked, which a transaction per row would not.
+#[tokio::test(flavor = "multi_thread")]
+async fn finalize_marks_a_request_in_one_transaction() {
+    let rig = Rig::new("finalize", "ok", None).await;
+    let rows = [delivery(1), delivery(2)].map(|[d]| d);
+    let (at, ids) = commit(&rows, &[], 1, &rig.sink, None).unwrap();
+    rig.sql(&format!(
+        "CREATE TRIGGER fault BEFORE UPDATE ON deliveries WHEN NEW.id = {}
+         BEGIN SELECT RAISE(ABORT, 'injected'); END",
+        ids[1]
+    ));
+    assert!(finalize(&ids, at, &rig.sink, true).is_err());
+    assert_eq!(rig.count("deliveries WHERE committed_ns != 0"), 0);
+    rig.sql("DROP TRIGGER fault");
+    finalize(&ids, at, &rig.sink, true).unwrap();
+    assert_eq!(
+        rig.count("deliveries WHERE committed_ns != 0 AND replied_ns IS NOT NULL"),
+        2
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn progress_reports_the_peak_of_concurrent_requests() {
+    let rig = Rig::new("peak", "delay", None).await;
+    let body = logs(RUN, &[1]);
+    let mut first = rig.send("", &body).await;
+    let mut second = rig.send("", &body).await;
+    assert_eq!(status(&mut first).await, Some(200));
+    assert_eq!(status(&mut second).await, Some(200));
+    let progress: serde_json::Value = serde_json::from_str(&rig.ctl("progress\n").await).unwrap();
+    assert_eq!(progress["peak_in_flight"], 2);
+    assert_eq!(progress["committed"], 2);
+}

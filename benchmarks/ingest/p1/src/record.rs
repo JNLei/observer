@@ -29,6 +29,12 @@ pub const TRUSTED_TENANT_KEY: &str = "observer.tenant";
 /// attributes, not only record attributes.
 pub const RESOURCE_CANARY: &str = "p1-secret-00cafec0de";
 
+/// Secret placed two levels down (map, then array) by [`Corpus::nested_secret`].
+/// It matches the same redaction patterns as every other synthetic secret and is
+/// distinct from them, so it can be searched for on its own.
+pub const NESTED_CANARY: &str = "p1-secret-00bedded0000";
+pub const NESTED_KEY: &str = "p1.nested";
+
 /// Fixed scope and schema identity exercised by the wire encoder so resource,
 /// scope and schema-URL fidelity is checked, not silently dropped.
 pub const SCOPE_NAME: &str = "p1-bench";
@@ -374,6 +380,65 @@ pub fn gen_span(seed: u64, tenant: &str, seq: u64, run: &str) -> Span {
         }),
         flags: flags(seq),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Corpus variants for the arm comparison. Both default to off, which is the
+// corpus every other script uses.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Corpus {
+    /// Keep the secret out of log bodies. Observer replaces a whole matching
+    /// string and A3 only the match, so a secret in the body leaves the two
+    /// storing very different byte counts.
+    pub plain_body: bool,
+    /// Add [`NESTED_CANARY`] inside a map inside each record's attributes.
+    pub nested_secret: bool,
+}
+
+/// The body of [`log_body`] without its secret, at the same nominal size.
+fn plain_body(seq: u64) -> String {
+    let size = BODY_SIZES[((seq - 1) % 4) as usize];
+    let mut body = format!("bench-log-{seq:09}-");
+    body.extend(std::iter::repeat_n('x', size.saturating_sub(body.len())));
+    body
+}
+
+fn add_nested_secret(attrs: &mut Vec<KeyValue>) {
+    use opentelemetry_proto::tonic::common::v1::{ArrayValue, KeyValueList};
+    let array = AnyValue {
+        value: Some(V::ArrayValue(ArrayValue {
+            values: vec![sv(NESTED_CANARY)],
+        })),
+    };
+    attrs.push(kv(
+        NESTED_KEY,
+        AnyValue {
+            value: Some(V::KvlistValue(KeyValueList {
+                values: vec![kv("inner", array)],
+            })),
+        },
+    ));
+}
+
+pub fn log_record(corpus: Corpus, seed: u64, tenant: &str, seq: u64, run: &str) -> LogRecord {
+    let mut record = gen_log(seed, tenant, seq, run);
+    if corpus.plain_body {
+        record.body = Some(sv(plain_body(seq)));
+    }
+    if corpus.nested_secret {
+        add_nested_secret(&mut record.attributes);
+    }
+    record
+}
+
+pub fn span(corpus: Corpus, seed: u64, tenant: &str, seq: u64, run: &str) -> Span {
+    let mut span = gen_span(seed, tenant, seq, run);
+    if corpus.nested_secret {
+        add_nested_secret(&mut span.attributes);
+    }
+    span
 }
 
 // ---------------------------------------------------------------------------

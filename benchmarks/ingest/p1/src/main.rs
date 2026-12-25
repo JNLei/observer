@@ -69,6 +69,14 @@ fn count_switch(flags: &HashMap<String, Vec<String>>, key: &str) -> Result<u64> 
     parse(flags, key, 1u64)
 }
 
+/// The corpus variant, which `gen` and `reconcile` must be given alike.
+fn corpus(flags: &HashMap<String, Vec<String>>) -> Result<record::Corpus> {
+    Ok(record::Corpus {
+        plain_body: parse(flags, "plain-body", false)?,
+        nested_secret: parse(flags, "nested-secret", false)?,
+    })
+}
+
 /// `--attempt-registry --max-handle-ms N` turns the sink's attempt registry on.
 /// Either flag alone is an error: a silently ignored one would weaken evidence.
 fn attempt_registry(flags: &HashMap<String, Vec<String>>) -> Result<Option<Duration>> {
@@ -122,6 +130,8 @@ fn main() -> Result<()> {
             gzip: parse(&flags, "gzip", false)?,
             first_seq: count_switch(&flags, "first-seq")?,
             copies: count_switch(&flags, "copies")?,
+            corpus: corpus(&flags)?,
+            summary: parse(&flags, "summary", false)?,
         })),
         "sink" => runtime.block_on(sink::run(sink::SinkArgs {
             db: PathBuf::from(required(&flags, "db")?),
@@ -224,6 +234,7 @@ fn main() -> Result<()> {
                 &results,
                 &deliveries,
                 &rejections,
+                corpus(&flags)?,
             );
             let out = serde_json::to_string_pretty(&verdict)?;
             std::fs::write(&output, format!("{out}\n"))?;
