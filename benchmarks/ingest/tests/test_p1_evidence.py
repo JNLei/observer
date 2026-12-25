@@ -13,6 +13,7 @@ import sys
 import tempfile
 import types
 import unittest
+from collections import defaultdict
 from unittest import mock
 
 P1 = str(Path(__file__).resolve().parents[1] / "p1")
@@ -69,7 +70,8 @@ def clean(accounting="probe", lost=False, profile="bench", tenants=("a",)):
             trace.deliveries[-1]["signal"] = signal
     if lost:
         plan.update(lost_replies=1, route_hits={"drop": 1},
-                    max_copies=2 if accounting == "legacy" else 1)
+                    max_copies=2 if accounting == "legacy" else 1,
+                    duplicates=int(accounting == "legacy"))
     ids = {s: [a["attempt"] for a in trace.arrivals if a["signal"] == s]
            for s in evidence.SIGNALS}
     consumers = {s: {"attempt_accounting": accounting} for s in evidence.SIGNALS}
@@ -839,6 +841,64 @@ class Capture(unittest.TestCase):
                 self.assertEqual(self.refused(
                     evidence.inspect, *captured, name, "wal", query,
                     self.dir / "clones"), reason)
+
+
+class Faults(unittest.TestCase):
+    """The contract's fault expectations, on the clean trial's own rows."""
+
+    PAIRS = (("a", "logs"), ("a", "traces"))
+
+    def outage(self):
+        plan, facts = clean()
+        plan.update(refusals={("a", "logs"): 429}, stalled=(self.PAIRS[0],),
+                    progressed=(self.PAIRS[1],))
+        facts["oracle"]["ledger"] = facts["oracle"]["ledger"] + [
+            {"kind": "result", "tenant": "a", "signal": "logs", "http_status": 429}]
+        row = {"committed": 1, "indexed": 0, "acked": 1}
+        facts["marks"] = {
+            "fault": {self.PAIRS[0]: dict(row),
+                      self.PAIRS[1]: dict(row, indexed=1)},
+            "live": {self.PAIRS[0]: dict(row, acked=2)}}
+        return plan, facts
+
+    def reasons(self, plan, facts):
+        bad = defaultdict(list)
+        evidence._faults(plan, facts, bad)
+        return sorted(bad)
+
+    def test_the_planned_outage_is_accepted(self):
+        self.assertEqual(self.reasons(*self.outage()), [])
+
+    def test_each_missing_part_of_the_outage_is_rejected(self):
+        def refusal_missing(plan, facts):
+            facts["oracle"]["ledger"].pop()
+
+        def not_stalled(plan, facts):
+            facts["marks"]["fault"][self.PAIRS[0]]["indexed"] = 1
+
+        def refused_but_committed(plan, facts):
+            facts["marks"]["fault"][self.PAIRS[0]]["committed"] = 2
+
+        def other_signal_stalled(plan, facts):
+            facts["marks"]["fault"][self.PAIRS[1]]["indexed"] = 0
+
+        def backlog_gone_before_live(plan, facts):
+            facts["marks"]["live"][self.PAIRS[0]]["indexed"] = 1
+
+        def no_live_batch(plan, facts):
+            facts["marks"]["live"][self.PAIRS[0]]["acked"] = 1
+
+        for edit in (refusal_missing, not_stalled, refused_but_committed,
+                     other_signal_stalled, backlog_gone_before_live, no_live_batch):
+            with self.subTest(edit.__name__):
+                plan, facts = self.outage()
+                edit(plan, facts)
+                self.assertEqual(self.reasons(plan, facts), ["outage_not_observed"])
+
+    def test_the_duplicate_count_is_exact(self):
+        plan, facts = clean()
+        self.assertEqual(self.reasons(dict(plan, duplicates=1), facts),
+                         ["duplicate_mismatch"])
 
 
 if __name__ == "__main__":

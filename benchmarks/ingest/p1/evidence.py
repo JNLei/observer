@@ -16,6 +16,14 @@ turn a result into a pass.
   for the shipped binary, which writes none.
 - `status`: `errors, drained, drain_ns` of the status poller.
 - `reconcile`: the `seed, run, arm` asked for, and `output_existed`.
+- `marks`: `{name: {(tenant, signal): status row plus `acked`}}`, read at named
+  points of a fault. `acked` counts the batches acknowledged by then.
+
+A plan's own fault expectations, all empty in a plain plan: `refusals` (the one
+non-200 intake status of each named pair), `stalled` and `progressed` (pairs at
+mark `fault` with nothing indexed, and with everything indexed), `duplicates`
+(records delivered more than once). With `refusals`, a stalled pair must also
+still be behind its backlog at mark `live`.
 
 Limit: a lost reply is matched per arrival on the sink side only. The library
 reports ambiguity per consumer, so the consumer side is matched per signal.
@@ -55,8 +63,8 @@ INVALID = (
     "accounting_mismatch", "attempt_unsampled", "bad_plan", "capture_changed",
     "capture_custody", "capture_incomplete", "capture_source",
     "consumer_exited_early", "deadline", "drain_unconfirmed", "driver_unclean",
-    "evidence_unreadable", "lost_reply_arrival", "lost_reply_signal",
-    "not_quiescent", "reconcile_stale", "registry_mismatch", "resource_cap",
+    "duplicate_mismatch", "evidence_unreadable", "lost_reply_arrival",
+    "lost_reply_signal", "not_quiescent", "outage_not_observed", "reconcile_stale", "registry_mismatch", "resource_cap",
     "sample_signal", "sampler_error", "sampler_gap", "secret_leak", "selfcheck",
     "sink_refused_unrecorded", "status_sample_error", "stop_stats_missing",
 )
@@ -66,9 +74,11 @@ PLAN_KEYS = (
     "name", "profile", "accounting", "signals", "tenants", "classes",
     "route_hits", "lost_replies", "max_copies", "drained", "hold_ns",
     "sink_starts", "observer_segments", "failpoint", "sentinel", "claims",
-    "selfchecks",
+    "selfchecks", "script", "routes", "intake", "refusals", "stalled",
+    "progressed", "duplicates",
 )
 PROFILES = ("shipped", "bench", "fault")
+SCRIPTS = ("plain", "isolation", "outage")
 SIGNALS = ("logs", "traces")
 CAPABILITIES = ("attempt_sampler", "consumer_stats")
 SELFCHECKS = (
@@ -139,6 +149,11 @@ def check_plan(plan):
     def counts(value):
         return isinstance(value, dict) and all(map(_count, value.values()))
 
+    def pairs(value):
+        return isinstance(value, (list, tuple)) and all(
+            isinstance(p, tuple) and len(p) == 2 and p[1] in SIGNALS
+            for p in value)
+
     def claims(value):
         return isinstance(value, dict) and len(value) > 0 and all(
             isinstance(needs, (set, frozenset)) and needs <= set(CAPABILITIES)
@@ -160,7 +175,17 @@ def check_plan(plan):
         "signals": lambda v: _names(v, SIGNALS),
         "tenants": _names,
         "classes": lambda v: counts(v) and set(v) <= set(CLASSES),
-        "route_hits": counts,
+        "route_hits": lambda v: isinstance(v, dict)
+        and all(n is None or _count(n) for n in v.values()),
+        "script": lambda v: v in SCRIPTS,
+        "routes": lambda v: isinstance(v, dict)
+        and all(isinstance(spec, str) for spec in v.values()),
+        "intake": counts,
+        "refusals": lambda v: isinstance(v, dict) and pairs(tuple(v))
+        and all(s in (429, 503) for s in v.values()),
+        "stalled": pairs,
+        "progressed": pairs,
+        "duplicates": _count,
         "lost_replies": lambda v: v is None or _count(v),
         "max_copies": lambda v: _count(v, 1),
         "drained": lambda v: type(v) is bool,
@@ -177,6 +202,8 @@ def check_plan(plan):
         return problems
     if plan["profile"] == "shipped" and plan["accounting"] != "legacy":
         problems.append("the shipped binary only does legacy accounting")
+    if plan["profile"] == "shipped" and plan["intake"]:
+        problems.append("the shipped binary has no intake settings")
     if "attempt_sampler" not in plan["claims"].get("slots_released",
                                                    {"attempt_sampler"}):
         problems.append("slots_released needs the attempt sampler")
@@ -747,6 +774,40 @@ def _sampling(plan, facts, bad):
                 bad["sampler_gap"].append("gap %s ns" % gap)
 
 
+def _faults(plan, facts, bad):
+    """That the planned fault happened and left the rest running."""
+    ledger = facts["oracle"]["ledger"]
+    refused = defaultdict(set)
+    for line in ledger:
+        if line.get("kind") == "result" and line.get("http_status") != 200:
+            refused[line["tenant"], line["signal"]].add(line["http_status"])
+    if dict(refused) != {pair: {s} for pair, s in plan["refusals"].items()}:
+        bad["outage_not_observed"].append("intake refusals %s" % dict(refused))
+
+    marks = facts.get("marks", {})
+    fault = marks.get("fault", {})
+    for pair in tuple(plan["stalled"]) + tuple(plan["progressed"]):
+        row = fault.get(pair)
+        stalled = pair in plan["stalled"]
+        if (row is None or not row["committed"] == row["acked"] > 0
+                or row["indexed"] != (0 if stalled else row["committed"])):
+            bad["outage_not_observed"].append(
+                "%s/%s was not %s" % (pair + ("stalled" if stalled
+                                              else "progressing",)))
+        elif stalled and plan["refusals"]:
+            live = marks.get("live", {}).get(pair)
+            if (live is None or not live["acked"] > row["acked"]
+                    or not live["indexed"] < row["committed"]):
+                bad["outage_not_observed"].append(
+                    "%s/%s took no live traffic behind its backlog" % pair)
+
+    copies = Counter((d["tenant"], d["signal"], d["seq"])
+                     for d in facts["oracle"]["deliveries"])
+    twice = sum(n > 1 for n in copies.values())
+    if twice != plan["duplicates"]:
+        bad["duplicate_mismatch"].append("%s records delivered twice" % twice)
+
+
 def _status(plan, facts, bad):
     status = facts["status"]
     if status["errors"]:
@@ -771,6 +832,7 @@ def check(plan, facts):
     _lost_replies(plan, facts, bad)
     _observers(plan, facts, bad)
     _sampling(plan, facts, bad)
+    _faults(plan, facts, bad)
     _status(plan, facts, bad)
     reasons = sorted(k for k, v in bad.items() if v)
     assert set(reasons) <= set(INVALID), reasons

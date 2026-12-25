@@ -1,4 +1,11 @@
-# P1 evidence: direct Collector against Observer (TEST-059)
+# P1 evidence
+
+Two parts: the direct Collector comparison (TEST-059), and the
+[outage, isolation and duplicate scenarios](#outage-isolation-and-duplicates).
+Neither marks P1 complete: eight exit-criterion changes and the keep-or-drop
+decision on the owned log are still the owner's.
+
+## Direct Collector against Observer (TEST-059)
 
 This compares Collector arm A3 with Observer as shipped on one laptop (v0.6
 §27.1, ADR-017). There is no pass threshold, no parity claim and no decision
@@ -268,7 +275,9 @@ Run serially on the source that was committed as `feb0511`.
 * The CPU difference was not profiled. It was 2.3 to 2.7 s at both loads.
 * The sink database is deleted after a passing trial, so per-batch commit times
   are not retained. Ledgers, verdicts and the summary are.
-* `scripts/bench-b-scenarios.sh` and `scripts/bench-b-negative.sh` were not run.
+* `scripts/bench-b-scenarios.sh` and `scripts/bench-b-negative.sh` were not run
+  for this comparison. They were run later, on other source; see
+  [below](#outage-isolation-and-duplicates).
 
 ## Raw results
 
@@ -386,3 +395,62 @@ The tables below are its generated summary.
 ```json
 {"arm": "observer-unredacted-control", "drained": true, "kind": "guarantee", "load_average": 2.341796875, "on_disk_while_blocked": {"nested": 40, "other": 82}, "pair": null, "problems": {}, "sent": {"success:200": 2}, "sink_content_bytes": 130281, "sink_records": 40, "sink_records_with_nested_secret": 40, "sink_records_with_other_secret": 40, "test": "g_nested"}
 ```
+
+## Outage, isolation and duplicates
+
+Three scenarios on the S7d1 runner (`scripts/bench-b-scenarios.sh`), run on one
+laptop (Apple M4, macOS), loopback, synthetic fixtures and the synthetic SQLite
+sink, seed 42. These are functional results, not performance results. The
+scenario code is commit `05df121bff3fad21b8a83db8fb00e42c59734a8a`; no file under
+`backend/` differs from the TEST-059 head.
+
+| Scenario | Binary | What passed |
+|---|---|---|
+| `outage` (TEST-058, 060) | `p1-observe`, legacy accounting, lowered byte quotas | The sink answered 503 to logs delivery. Tenant a's 7th and 8th batches got 429, tenant b's 5th and 6th got 503, and none of the four was committed. Traces of both tenants were accepted and delivered meanwhile. After the sink recovered, both tenants' live logs batches were accepted while the old backlog was still standing, and all 110 acknowledged records were stored once |
+| `isolation` (TEST-058) | shipped `observer-observe` | The sink answered 503 for tenant a only. Tenant b drained both signals while tenant a had nothing indexed; a then drained. 200 records stored once |
+| `lost-reply`, shipped (TEST-061) | shipped `observer-observe` | One committed logs batch and one committed traces batch lost their replies. Both were sent again: 10 records delivered twice, each with the same record ID |
+| `lost-reply`, probe (TEST-061, 066) | `p1-observe`, probe accounting | The same fault. The probe learned of the commit: no record delivered twice, and the sampled attempts were released |
+
+For each trial the oracle checks every status sample taken during it: positions
+never go back, stay within what was acknowledged or delivered, and belong to the
+asking tenant.
+
+**Five consecutive runs** of the whole script were clean: each had 6 passing
+trials (these four and two runner baselines) and all 5 controls rejected. No run
+was dropped.
+
+**No-fault controls.** Each scenario also runs with its expectations kept and
+its fault removed, and must be `invalid`: `outage` for
+`class_count_mismatch`, `fault_not_observed` and `outage_not_observed`;
+`isolation` for `fault_not_observed` and `outage_not_observed`; `lost-reply` for
+`fault_not_observed` and `lost_reply_disagreement`, plus `duplicate_mismatch` in
+shipped mode.
+
+**Revocation control.** `scripts/bench-b-negative.sh` had gone stale: with the
+two safeguards it removed, the `auth_hold` filter of the delivery reads still
+kept the revoked data back. It now removes that filter too, and passes only when
+the revoke trial alone fails because tenant `a` was delivered (100 records in
+the run). The revoke trial now also waits 10 s for tenant a after tenant b has
+drained: a batch already sent into the blocked sink is retried only after the
+5 s request timeout, so the earlier check could end before a leak showed.
+
+### Limits of these scenarios
+
+* The 429 and 503 come from byte quotas of 90,000 and 147,500 bytes, set through
+  the benchmark driver. The shipped binary's defaults (64 MiB per tenant,
+  256 MiB together) were not filled. Spec TEST-058 words the refusal as 503;
+  a tenant at its own quota gets 429.
+* The outage is a sink answering 503. A killed or unreachable sink, and a kill
+  of Observer during an outage, were not run.
+* The outage trial caps retry backoff at 200 ms (default 30 s), and delays the
+  recovering sink by 300 ms per request so that live batches arrive behind a
+  backlog. It says nothing about recovery time.
+* The plan declares that each 429 and 503 committed nothing, so that positions
+  stay checkable. A commit behind such a reply is then a violation.
+* `lost-reply` loses one reply per signal. It does not repeat lost replies or
+  hang a request, so it adds little to the in-process TEST-066 evidence, and the
+  shipped default still frees a slot on timeout.
+* TEST-061 is partial: `possible_retry` and its experiment do not exist, and
+  identical genuine logs were not part of these scenarios.
+* The crash matrix and real-store visibility are not covered. D1 (#28) stays
+  open.

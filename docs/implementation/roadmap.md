@@ -50,6 +50,15 @@ M3 authorization remains a prerequisite throughout.
 | P6 integrated mixed load and recovery | M9 | TEST-067 |
 | P7 held-out agent comparison | M9 | TEST-068 |
 
+**P1 status (2026-12-25): not complete.** [validation-p1.md](validation-p1.md)
+records the TEST-059 comparison (macOS only) and synthetic scenarios for
+TEST-058, 060, 061 and 066. Open for the owner: keep or drop the owned log
+(ADR-017), and eight changes to the P1 exit criteria: move TEST-063, TEST-038
+and the logs/spans peer run out of P1; accept TEST-057 without a pass target,
+TEST-061 without `possible_retry`, TEST-066 on in-process and probe-mode
+evidence, and TEST-058, 060 and query visibility on a synthetic sink; and decide
+how D1 failures (#28) count toward "tests passing in CI". None is decided.
+
 P1 and P2 pin a provisional peer version and baseline before their exploratory
 (unscored) peer comparisons, which test commit and storage cost early. G4 (peer
 latency objectives, pinned versions, machine) supersedes the provisional pin and
