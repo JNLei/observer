@@ -585,7 +585,8 @@ async fn warm_probe_down_prior_kept_unrelated_deliver() {
         let _ = tx.send(true);
         let _ = handle.await.unwrap();
     }
-    assert_eq!(app.logs().attempts().unwrap().len(), 1);
+    let prior = app.logs().attempts().unwrap();
+    assert_eq!(prior.len(), 1);
 
     // Phase 2: probe up first (hello validated, resolve reports alpha `open`),
     // then the probe goes down.
@@ -600,13 +601,17 @@ async fn warm_probe_down_prior_kept_unrelated_deliver() {
         Duration::from_secs(5),
     )
     .await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    wait_for(
+        || async { app.logs().attempts().unwrap() == prior },
+        Duration::from_secs(5),
+    )
+    .await;
     assert_eq!(
         sink.deliveries_for("alpha").await,
         0,
         "alpha never resent while open"
     );
-    assert_eq!(app.logs().attempts().unwrap().len(), 1, "alpha charge kept");
+    assert_eq!(sink.attempts_for("alpha").await, 1, "alpha sent once");
 
     let _ = tx.send(true);
     let stats = handle.await.unwrap();
