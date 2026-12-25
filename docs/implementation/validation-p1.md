@@ -24,16 +24,20 @@ In this setup, on this machine:
   84 MB).
 * **Same observed outcome:** SIGKILL with the sink blocked, a lost reply, and a
   wrong tenant claim.
-* **Different:** a nested secret (A3 stored it on disk and delivered it;
+* **Different:** a nested secret (A3 as run stored it on disk and delivered it;
   Observer did not), full-queue behaviour, what each reports about a backlog,
   how long live traffic waits behind a backlog, and the largest span batch
-  accepted.
+  accepted. Median live sink commit behind a backlog was about 0.2 s for Observer
+  and 15 s for A3; Observer's slower live batches depend on
+  [when the sink recovers](#backlog-timing).
 
-The plan's decision rule asks for equal guarantees at equal or lower cost. A3 as
-configured did not give an equal result in the nested-secret test. Its cost was
-lower on CPU and healthy-state disk, and higher on latency, memory and disk
-syncs. Whether another Collector configuration would change either was not
-tested.
+The plan's decision rule asks for equal guarantees at equal or lower cost. The
+nested-secret difference is a configuration choice: one more built-in A3
+processor [removes the leak](#nested-secret), but changes the attribute
+structure. The remaining difference in that test is that Observer redacts while
+keeping the nested structure. A3 as run cost less on CPU and healthy-state disk,
+and more on latency, memory and disk syncs. The changed configuration's cost was
+not measured.
 
 ## Headline figures
 
@@ -62,6 +66,13 @@ Sink blocked while accepting 24,000 records (41.6 MB of input), then unblocked.
 Medians of three trials; A1 once. Here the generators run closed-loop and ACK
 latency is measured from the actual send.
 
+The workload was sized to Observer's limits. It decodes at most four requests at
+once and returns 503 beyond that (`backend/observe/src/lib.rs:234`,
+`ingest.rs:413-417`), and it refused 50-span batches, hence batches of 20. "ACK
+capacity" is therefore the rate with four requests in flight, not a maximum for
+either arm. The times measured from the unblock depend on its timing (see
+[below](#backlog-timing)).
+
 | | A3 | Observer | A1 |
 |---|---|---|---|
 | ACK capacity, records/s (MB/s) | 3,654 (6.33) | 5,180 (9.00) | 2,477 (4.29) |
@@ -86,8 +97,29 @@ the sink was unblocked. Medians of three pairs.
 
 In this configuration A3 has one FIFO queue with one consumer per tenant and
 signal, so live records wait behind the backlog. Observer schedules old and live
-batches separately. At most 5% of its live batches took longer than about
-0.3 s, and the slowest took about 18 s.
+batches separately, but only live data arriving **after its first successful
+delivery** is live: data arriving before recovery waits with the backlog.
+
+### Backlog timing
+
+Observer's figures above depend on when the sink was unblocked. A blocked sink
+holds each request until the client's 5 s timeout. Observer took about 4.6 s to
+accept the backlog, so the unblock came about 0.4 s before that timeout. A
+reviewer reran the Observer trial twice at `fb083677` with the unblock 1.2 s
+later (an independent review of this work). These two reruns are **not part of
+the published run**:
+
+| Observer | Published, 3 trials | Reviewer's 2 reruns |
+|---|---|---|
+| Unblock to first sink commit, s | 0.40-0.49 | 4.34, 4.34 |
+| Live sink commit p50, s | 0.19-0.20 | 0.21, 0.21 |
+| Live sink commit p95, s | 0.27-0.30 | **19.2, 19.6** |
+| Unblock to backlog delivered, s | 17.5-18.1 | 21.5, 21.7 |
+
+In the second rerun, 44 of 300 live batches waited more than 10 s. So the low
+median held, but the published p95 and 0.4 s to first commit do not hold in
+general. A3's first-commit and drain times also include retry waits (its streams
+resumed 0.4 to 6.0 s after the unblock); A3 was not rerun with a later unblock.
 
 ## Guarantees by test
 
@@ -102,7 +134,10 @@ batches separately. At most 5% of its live batches took longer than about
 | …other tenant meanwhile | 5 of 5 accepted | 5 of 5 accepted |
 | …after unblocking | No acknowledged record lost, no refused record delivered | Same |
 | Backlog visibility | Unauthenticated `/metrics`: queued requests per exporter (here, per tenant and signal) for all tenants | `GET /v1/status`: own tenant only; bytes, committed and indexed positions, oldest age; 401 without a credential |
-| 50 spans in one request | Accepted | **413** under default decode limits |
+| 50 spans in one request (separate check) | Accepted | **413** under default decode limits |
+
+The 50-span row comes from a separate one-off check. It is not in `result.json`
+or the runner. Both arms accepted batches of 50 log records.
 
 The queue limits differ in kind: A3 counts requests per queue and Observer
 counts bytes per tenant and signal, so the accepted counts depend on batch size.
@@ -116,6 +151,14 @@ not cover process memory, logs or deleted files.
 Planted loss was caught: deleting one delivered record from a copy of the sink
 database gave `acked_missing = 1` in both arms. The reconciler and runner rules
 also have unit tests.
+
+### Nested secret
+
+The reviewer's check at `fb083677`, also not part of the published run, added the
+built-in `transform` processor with `flatten(attributes)` before `redaction` to
+a temporary copy of A3. The nested secret was then absent from disk (0 matches)
+and from all 40 delivered records. Nested maps became flat keys, so the
+reconciler marked all 40 records as changed.
 
 ## The sink was the limit, and was fixed first
 
