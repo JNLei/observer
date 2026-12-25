@@ -1,0 +1,345 @@
+# P1 evidence: direct Collector against Observer (TEST-059)
+
+This compares Collector arm A3 with Observer as shipped on one laptop (v0.6
+§27.1, ADR-017). There is no pass threshold, no parity claim and no decision
+here on keeping or dropping the owned log.
+
+The results come from a clean tree at
+`feb051170904b6fc4e90fb6177b5094256f52d54` (tree
+`26feccf4e2366b372c73153165a6e043ed33f59a`), run on 2026-12-25 with
+`scripts/bench-compare.sh`. It ran 57 trials: none errored, none was marked
+invalid, and every healthy trial reconciled with no loss, corruption or
+cross-tenant record.
+
+## What the evidence shows
+
+In this setup, on this machine:
+
+* **Latency:** Observer's ACK and time to sink commit (p50, p95 and max) were
+  lower than A3's in all five pairs at both loads.
+* **Resources:** Observer used about 14 MB of memory against about 220 MB, and
+  1.5 full disk syncs per batch against 6.0. It used **more CPU** (2.7 times at
+  200 records/s, 1.6 times at 500) and **more disk while healthy** (16 MB
+  against 0.8 MB). With a 24,000-record backlog it used less disk (59 MB against
+  84 MB).
+* **Same observed outcome:** SIGKILL with the sink blocked, a lost reply, and a
+  wrong tenant claim.
+* **Different:** a nested secret (A3 stored it on disk and delivered it;
+  Observer did not), full-queue behaviour, what each reports about a backlog,
+  how long live traffic waits behind a backlog, and the largest span batch
+  accepted.
+
+The plan's decision rule asks for equal guarantees at equal or lower cost. A3 as
+configured did not give an equal result in the nested-secret test. Its cost was
+lower on CPU and healthy-state disk, and higher on latency, memory and disk
+syncs. Whether another Collector configuration would change either was not
+tested.
+
+## Headline figures
+
+Healthy sink, paced load, 30 s of traffic. A3 and Observer are medians of five
+trials in alternating order; A1 (no redaction, no tenants) ran once as a cost
+floor. "max" is the median of the per-trial maxima. Every trial is listed under
+[Raw results](#raw-results).
+
+| | 200 A3 | 200 Observer | 200 A1 | 500 A3 | 500 Observer | 500 A1 |
+|---|---|---|---|---|---|---|
+| ACK p50/p95/max, ms | 20.6/27.5/43.7 | 15.7/19.5/22.6 | 23.2/50.9/56.5 | 20.8/28.4/42.0 | 14.7/17.8/26.5 | 22.8/48.3/66.8 |
+| Sink commit p50/p95/max, ms | 64.4/94.2/113.5 | 51.5/80.2/97.7 | 73.3/108.6/125.7 | 63.9/92.9/108.3 | 47.9/76.4/98.7 | 66.4/97.7/121.9 |
+| Records/s | 202 | 202 | 202 | 501 | 502 | 501 |
+| Input MB/s | 0.35 | 0.35 | 0.35 | 0.87 | 0.87 | 0.87 |
+| CPU seconds | 1.63 | 4.34 | 1.56 | 3.98 | 6.44 | 3.81 |
+| Peak memory, MB | 220 | 14 | 211 | 222 | 14 | 214 |
+| Peak disk, MB | 0.8 | 16.1 | 0.8 | 0.8 | 16.2 | 0.8 |
+| Full syncs per batch | 6.0 | 1.5 | 6.0 | 6.0 | 1.5 | 6.0 |
+| Lost / duplicated | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
+
+Latency is measured from each request's scheduled send time. CPU is that of the
+system under test from the start of load until drained. Input MB/s is
+uncompressed OTLP protobuf; it travels gzipped.
+
+Sink blocked while accepting 24,000 records (41.6 MB of input), then unblocked.
+Medians of three trials; A1 once. Here the generators run closed-loop and ACK
+latency is measured from the actual send.
+
+| | A3 | Observer | A1 |
+|---|---|---|---|
+| ACK capacity, records/s (MB/s) | 3,654 (6.33) | 5,180 (9.00) | 2,477 (4.29) |
+| ACK p50/p95/max, ms | 17.8/28.0/57.7 | 14.3/16.9/58.8 | 29.9/39.0/60.9 |
+| Full syncs per batch while accepting | 2.0 | 0.5 | 2.0 |
+| Peak disk, MB | 84 | 59 | 67 |
+| Unblock to first sink commit, s | 1.7 | 0.4 | 1.5 |
+| Unblock to backlog delivered, s | 25.3 | 14.8 | 28.1 |
+| Drain, records/s | 1,017 | 1,671 | 903 |
+
+Backlog of 24,000 records, then 200 records/s of live traffic from the moment
+the sink was unblocked. Medians of three pairs.
+
+| | A3 | Observer |
+|---|---|---|
+| Live ACK p50/p95/max, ms | 27.8/60.0/81.2 | 18.7/42.6/57.1 |
+| Live sink commit p50/p95/max, s | 15.3 / 26.2 / 28.1 | 0.19 / 0.29 / 17.9 |
+| Unblock to backlog delivered, s | 28.1 | 17.9 |
+| Full syncs per batch | 4.4 | 1.1 |
+| CPU seconds | 6.4 | 8.1 |
+| Peak disk, MB | 84 | 60 |
+
+In this configuration A3 has one FIFO queue with one consumer per tenant and
+signal, so live records wait behind the backlog. Observer schedules old and live
+batches separately. At most 5% of its live batches took longer than about
+0.3 s, and the slowest took about 18 s.
+
+## Guarantees by test
+
+| Test | A3 | Observer |
+|---|---|---|
+| SIGKILL with the sink blocked (20 batches) | All acknowledged, 0 lost, 0 duplicated | Same |
+| Reply lost after the sink committed | 0 lost, stable record IDs; redelivered after 4.2 s, 1 extra copy per record | 0 lost, stable record IDs; redelivered after 0.07 s, 2 extra copies per record |
+| Records claim tenant `b`, sent with `a`'s credential | Stored under `a`, claim kept as data; unknown token 401 | Same |
+| Secret in a map inside a record attribute | **On disk while blocked (80 matches) and in all 40 delivered records** | Not on disk, not delivered |
+| Secret in body, attribute, event and resource | Not on disk, not delivered (match replaced) | Not on disk, not delivered (whole string replaced) |
+| One tenant's queue full, 1,600 batches of 20 offered | 1,000 batches accepted, then **503 without `Retry-After`** | 1,195 batches accepted (64 MiB quota), then **429 with `Retry-After: 1`** |
+| …other tenant meanwhile | 5 of 5 accepted | 5 of 5 accepted |
+| …after unblocking | No acknowledged record lost, no refused record delivered | Same |
+| Backlog visibility | Unauthenticated `/metrics`: queued requests per exporter (here, per tenant and signal) for all tenants | `GET /v1/status`: own tenant only; bytes, committed and indexed positions, oldest age; 401 without a credential |
+| 50 spans in one request | Accepted | **413** under default decode limits |
+
+The queue limits differ in kind: A3 counts requests per queue and Observer
+counts bytes per tenant and signal, so the accepted counts depend on batch size.
+Observer's global quota was not exercised.
+
+The disk scan reads the queue or state directory for the synthetic secret. It
+found both kinds of secret in the two unredacted controls (A1, and Observer with
+`OBSERVE_NO_REDACT`), so a zero is meaningful for both storage formats. It does
+not cover process memory, logs or deleted files.
+
+Planted loss was caught: deleting one delivered record from a copy of the sink
+database gave `acked_missing = 1` in both arms. The reconciler and runner rules
+also have unit tests.
+
+## The sink was the limit, and was fixed first
+
+The sink marked each reply with one transaction per record. It now uses one per
+request. Four closed-loop streams straight into the sink, batches of 20:
+
+| Sink | Records/s, three runs |
+|---|---|
+| Before (`p1-bench` built from `17dc3cf`) | 235, 237, 239 |
+| After | 2,378, 2,316, 2,309 (2,506 in the full run) |
+
+The old rate was below every arm's closed-loop rate here (700 to 1,389), so it
+would have capped all of them. The paced loads are at most 22% of the new rate.
+The closed-loop and drain figures are less clear of it: the sink still needs two
+full syncs per request, against Observer's about one and A3's four while
+draining. Treat Observer's 1,389 and 1,671 records/s, in particular, as possibly
+held down by the sink.
+
+## Configuration
+
+Host: Apple M4, 10 logical CPUs, 16 GiB, macOS 15.6, APFS. Generator, system
+under test and sink shared it over loopback. Load average was 1.6 to 3.9 during
+the run. Rust 1.100.0 release builds, Python 3.9.6, `otelcol-contrib` 0.165.0.
+Seed 42.
+
+| File | SHA-256 |
+|---|---|
+| `otelcol-contrib` | `b19bcb7c192c77126ba530fed7bf361183d125b8a9decdec265cbb68b856cc2b` |
+| `observer-observe` | `2db013d8eb8c3f6bd03577464643956ef38584a752c571f7ecba0300c283c7e1` |
+| `p1-bench` | `15456275928833ccde9ee946854e92fac4236c8d760ba33fe1a266defd43ca17` |
+| `collector/a3.yaml` | `6698ff81fc712c7b962a4c0b4257b556dfcf10c37936e063f77d3d8e20c92a1a` |
+| `collector/a1.yaml` (before the change below) | `2e028752ccee3c2c312f718826a6b572c47e6227ac653e5a5d41d9429acb64ea` |
+| `compare.py` | `b76f4570110d1aaac8dbd4609b41b633943198bce88b74d487c1c590be4c4de5` |
+| `synccount.c` | `b1855cc04b6c8886d293b0e168f9fbbed4bd1969a267344eaef003098174fa6d` |
+
+**Matched:** redaction on; full capture; four streams (two tenants by logs and
+traces), one request in flight each, batches of 20, same schedule; up to four
+requests in flight to the sink; the same sink; records stamped with a trusted
+tenant and a record ID; a full disk sync per commit of the queue (A3) or ingest
+log (Observer).
+
+* **Sink concurrency.** `a3.yaml` is unchanged. Its `num_consumers: 1` applies to
+  each of four queues (tenant by signal), and Observer allows one batch in
+  flight per tenant and signal, so both reach four. The sink measured a peak of
+  four for both (three in most of A3's paced trials).
+* **Disk syncs.** `synccount.c` counts sync calls inside the process under
+  test. Both arms issued `F_FULLFSYNC`; the Collector issued no plain `fsync`
+  (`file_storage` has `fsync: true`). Observer's plain `fsync` calls happen at
+  setup, outside the measured windows: their count was 30 in every trial. They
+  fit its authority database (tenants, credentials, revocations), which does not
+  set `fullfsync`; on macOS that is a weaker sync than the ingest log's.
+* **A1** runs with `num_consumers: 2` on its two queues, to have four in flight.
+
+**Not matched:**
+
+* First retry delay: A3 5 s (maximum 30 s), Observer 50 ms (maximum 30 s).
+* Queue limits, as in the full-queue test. A3 also has a 256 MiB memory limiter.
+* A3 adds `redaction.*` summary attributes to each record, and replaces only the
+  matched text. Observer replaces the whole string.
+* Both processes ran with their default parallelism. Unlike `run.py`, this
+  runner does not set `GOMAXPROCS=2`.
+
+**Observer** is the release binary with default limits, redaction and consumer
+settings, plus the opt-ins `OBSERVE_STAMP_IDENTITY` (A3 also stamps) and
+`OBSERVE_SYNTHETIC_SPANS` (the fixture's timestamps), and capture `full`.
+
+**Workload.** Log bodies cycle through 32, 256, 1,024 and 8,192 bytes; spans
+carry events, links and typed attributes. In the capacity, calibration, load,
+backlog and full-queue trials the log body holds **no secret**
+(`--plain-body`), while attributes, events and resources still do. With a secret
+in every body, Observer would replace each whole body and store far less than
+A3: in the nested-secret test, which keeps the secret in bodies, the same 40
+records were 80,656 bytes from Observer and 142,581 from A3.
+
+## Calibration and validity
+
+Recorded before the paced trials. The loads are 25% and 60% of the slower arm's
+median closed-loop end-to-end rate (A3: 861, 858, 838; Observer: 1,389, 1,389,
+1,359 records/s), rounded to 100: **200 and 500 records/s**.
+
+A paced trial is invalid if any stream's send lag has p95 above 50 ms or a
+maximum above 1,000 ms. None was; the largest lag in any paced trial was 14.2 ms.
+No trial was dropped or rerun within the full run.
+
+## Verification
+
+Run serially on the source that was committed as `feb0511`.
+
+| Command | Result | Time |
+|---|---|---|
+| `scripts/check.sh` | exit 0: 699 Rust tests passed, 2 ignored (the opt-in `d1_open_loop_measurement`, twice); 104 Python tests | 263 s |
+| `scripts/bench-p1.sh` | exit 0: 12 smoke and 10 fault trials as expected | 182 s |
+| `scripts/bench-b.sh` | exit 0: 5 trials | 9 s |
+| `scripts/bench-compare.sh --smoke` | exit 0: no failed or invalid trial | 285 s |
+| `scripts/bench-compare.sh` | exit 0: 57 trials | 1,548 s |
+
+## Limits and open risks
+
+* One shared laptop, loopback, a synthetic SQLite sink, one seed, 30 s paced
+  trials. These give a direction, not a capacity figure. No soak run.
+* **macOS only. These results neither explain nor clear the Linux D1 latency
+  failures (#28).** D1's test, workload and limit are unchanged, and it remains
+  an open risk. A Linux comparison also needs a pinned Linux Collector digest.
+* Process crash only. Power loss, node loss and disk loss are untested.
+* Not compared: revocation of accepted data, handling of rejected or partial
+  batches, one tenant's sink failing, a second kill during recovery.
+* The CPU difference was not profiled. It was 2.3 to 2.7 s at both loads.
+* The sink database is deleted after a passing trial, so per-batch commit times
+  are not retained. Ledgers, verdicts and the summary are.
+* `scripts/bench-b-scenarios.sh` and `scripts/bench-b-negative.sh` were not run.
+
+## Raw results
+
+The full file is `benchmarks/ingest/results/compare.NoCukC/result.json`
+(git-ignored), SHA-256
+`ba7978ee774d9938cf460d46c0371ffc7be32b7e5fc3ee9b161cf8a89d841acd`.
+The tables below are its generated summary.
+
+### Every calibrate trial
+
+| arm | records/s | ACK p50/p95/max ms | commit p50/p95/max ms | CPU s | full syncs/batch | lost | dup | in flight | problems |
+|---|---|---|---|---|---|---|---|---|---|
+| a3 | 861.0 | 21.9/61.9/83.5 | 11620.8/17004.7/17875.9 | 7.30 | 6.0 | 0 | 0 | 4 | {} |
+| observer | 1389.2 | 22.0/36.8/118.8 | 5999.0/8819.7/9440.4 | 7.78 | 1.6 | 0 | 0 | 4 | {} |
+| observer | 1388.6 | 22.7/38.2/111.9 | 5964.6/8890.5/9498.6 | 7.69 | 1.5 | 0 | 0 | 4 | {} |
+| a3 | 858.3 | 20.9/59.0/80.0 | 11685.1/17723.3/18800.8 | 7.41 | 6.0 | 0 | 0 | 4 | {} |
+| a3 | 837.8 | 20.8/61.0/80.8 | 12054.6/18171.0/19208.3 | 7.40 | 6.0 | 0 | 0 | 4 | {} |
+| observer | 1359.1 | 22.7/39.0/117.1 | 6226.6/9156.8/9508.7 | 7.87 | 1.6 | 0 | 0 | 4 | {} |
+| a1 | 700.1 | 53.9/75.1/94.1 | 13455.7/17152.6/17731.3 | 7.15 | 6.0 | 0 | 0 | 4 | {} |
+
+### Every capacity trial
+
+| arm | ACK records/s | ACK MB/s | ACK p50/p95/max ms | accept syncs/batch | accept CPU s | unblock to first commit s | stream resume s | unblock to done s | drain records/s | drain syncs/batch | peak disk MB | in flight | lost | dup | problems |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| a3 | 3653.9 | 6.33 | 17.8/28.0/68.7 | 2.0 | 2.99 | 2.2 | 6.0 5.9 3.9 2.2 | 26.4 | 989.6 | 4.0 | 84.0 | 4 | 0 | 0 | {} |
+| observer | 5180.3 | 9.00 | 14.8/16.2/58.8 | 0.5 | 3.08 | 0.4 | 0.5 0.4 0.5 0.5 | 14.8 | 1670.9 | 1.0 | 59.0 | 4 | 0 | 0 | {} |
+| observer | 5198.6 | 9.04 | 14.3/16.9/60.6 | 0.5 | 3.03 | 0.5 | 0.5 0.5 0.5 0.5 | 14.7 | 1690.4 | 1.0 | 60.0 | 4 | 0 | 0 | {} |
+| a3 | 3218.9 | 5.58 | 20.1/28.7/55.7 | 2.0 | 2.93 | 0.4 | 4.0 0.4 2.0 2.8 | 23.9 | 1019.9 | 4.0 | 84.1 | 4 | 0 | 0 | {} |
+| a3 | 3774.8 | 6.54 | 17.0/25.1/57.7 | 2.0 | 3.02 | 1.7 | 1.7 5.3 2.5 2.4 | 25.3 | 1016.8 | 4.0 | 84.0 | 4 | 0 | 0 | {} |
+| observer | 5152.2 | 8.96 | 14.0/16.9/58.6 | 0.5 | 3.06 | 0.4 | 0.4 0.4 0.5 0.4 | 14.9 | 1659.9 | 1.0 | 59.0 | 4 | 0 | 0 | {} |
+| a1 | 2477.3 | 4.29 | 29.9/39.0/60.9 | 2.0 | 2.92 | 1.5 | 1.5 7.4 1.5 7.4 | 28.0 | 902.8 | 4.0 | 67.2 | 4 | 0 | 0 | {} |
+
+### Every load trial
+
+| load | arm | trial | ACK p50/p95/max ms | commit p50/p95/max ms | records/s | MB/s | CPU s | RSS MB | disk MB | syncs/batch | lag p95/max ms | invalid | lost | dup | in flight | problems |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 200 | a3 | 1 | 19.1/26.1/39.1 | 59.0/87.1/104.1 | 202.1 | 0.35 | 1.63 | 221.9 | 0.8 | 6.0 | 7.0/9.3 | no | 0 | 0 | 3 | {} |
+| 200 | observer | 1 | 15.8/19.5/22.2 | 51.5/78.5/99.5 | 202.3 | 0.35 | 4.32 | 13.7 | 16.1 | 1.5 | 4.2/4.3 | no | 0 | 0 | 4 | {} |
+| 200 | observer | 2 | 15.3/19.3/22.6 | 52.2/81.0/97.4 | 202.3 | 0.35 | 4.25 | 13.9 | 16.1 | 1.5 | 3.7/4.0 | no | 0 | 0 | 4 | {} |
+| 200 | a3 | 2 | 22.7/29.1/39.8 | 66.8/94.3/113.5 | 202.0 | 0.35 | 1.67 | 220.6 | 0.8 | 6.0 | 8.8/11.6 | no | 0 | 0 | 3 | {} |
+| 200 | a3 | 3 | 21.7/28.9/43.7 | 66.3/94.2/116.6 | 202.1 | 0.35 | 1.65 | 218.3 | 0.8 | 6.0 | 8.9/9.9 | no | 0 | 0 | 3 | {} |
+| 200 | observer | 3 | 15.3/19.3/26.7 | 53.3/84.0/98.7 | 202.2 | 0.35 | 4.36 | 13.8 | 16.1 | 1.5 | 4.0/4.1 | no | 0 | 0 | 4 | {} |
+| 200 | observer | 4 | 15.7/19.8/22.3 | 51.5/80.2/97.7 | 202.2 | 0.35 | 4.34 | 13.9 | 16.1 | 1.5 | 4.2/4.3 | no | 0 | 0 | 4 | {} |
+| 200 | a3 | 4 | 20.6/27.2/47.6 | 64.4/97.4/115.1 | 202.0 | 0.35 | 1.62 | 220.5 | 0.8 | 6.0 | 7.2/8.7 | no | 0 | 0 | 3 | {} |
+| 200 | a3 | 5 | 19.9/27.5/44.1 | 63.1/93.6/105.1 | 202.0 | 0.35 | 1.60 | 216.4 | 0.8 | 6.0 | 8.3/8.8 | no | 0 | 0 | 3 | {} |
+| 200 | observer | 5 | 15.9/20.6/23.3 | 51.1/79.9/97.6 | 202.2 | 0.35 | 4.34 | 13.7 | 16.1 | 1.5 | 4.2/4.4 | no | 0 | 0 | 4 | {} |
+| 200 | a1 | 1 | 23.2/50.9/56.5 | 73.3/108.6/125.7 | 202.0 | 0.35 | 1.56 | 211.4 | 0.8 | 6.0 | 6.7/7.8 | no | 0 | 0 | 3 | {} |
+| 500 | a3 | 1 | 21.7/29.0/39.9 | 65.5/94.7/108.3 | 501.0 | 0.87 | 4.06 | 219.7 | 0.8 | 6.0 | 9.0/10.7 | no | 0 | 0 | 3 | {} |
+| 500 | observer | 1 | 14.2/17.7/29.0 | 47.4/77.0/98.8 | 501.6 | 0.87 | 6.39 | 14.0 | 16.2 | 1.5 | 6.3/7.7 | no | 0 | 0 | 4 | {} |
+| 500 | observer | 2 | 14.7/18.6/26.5 | 47.9/77.9/106.1 | 501.3 | 0.87 | 6.44 | 14.1 | 16.2 | 1.5 | 5.0/6.1 | no | 0 | 0 | 4 | {} |
+| 500 | a3 | 2 | 19.7/27.8/45.9 | 61.6/92.5/114.9 | 501.0 | 0.87 | 4.00 | 221.6 | 0.8 | 6.0 | 8.4/9.9 | no | 0 | 0 | 3 | {} |
+| 500 | a3 | 3 | 20.8/28.4/39.3 | 63.9/92.9/107.5 | 501.1 | 0.87 | 3.93 | 220.9 | 0.8 | 6.0 | 8.8/10.1 | no | 0 | 0 | 3 | {} |
+| 500 | observer | 3 | 14.2/17.7/24.1 | 47.3/75.6/93.6 | 501.6 | 0.87 | 6.45 | 14.0 | 16.2 | 1.5 | 5.5/6.2 | no | 0 | 0 | 4 | {} |
+| 500 | observer | 4 | 15.0/17.8/23.9 | 48.1/76.4/97.6 | 501.5 | 0.87 | 6.40 | 14.2 | 16.2 | 1.5 | 4.0/6.8 | no | 0 | 0 | 4 | {} |
+| 500 | a3 | 4 | 22.8/29.4/46.5 | 68.8/97.6/116.2 | 500.9 | 0.87 | 3.98 | 223.0 | 0.8 | 6.0 | 8.9/10.0 | no | 0 | 0 | 4 | {} |
+| 500 | a3 | 5 | 18.9/27.3/42.0 | 60.3/89.8/105.3 | 500.9 | 0.87 | 3.97 | 222.1 | 0.8 | 6.0 | 7.6/11.9 | no | 0 | 0 | 3 | {} |
+| 500 | observer | 5 | 15.1/17.9/29.0 | 48.6/76.0/98.7 | 501.4 | 0.87 | 6.44 | 14.0 | 16.2 | 1.5 | 6.6/7.9 | no | 0 | 0 | 4 | {} |
+| 500 | a1 | 1 | 22.8/48.3/66.8 | 66.4/97.7/121.9 | 501.1 | 0.87 | 3.81 | 213.9 | 0.8 | 6.0 | 6.6/8.0 | no | 0 | 0 | 3 | {} |
+
+### Every backlog trial
+
+| arm | trial | live ACK p50/p95/max ms | live commit p50/p95/max ms | first commit s | backlog done s | syncs/batch | CPU s | disk MB | lag p95/max ms | invalid | lost | dup | problems |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| a3 | 1 | 27.1/59.1/81.2 | 14222.9/25415.8/27051.0 | 2.6 | 27.0 | 4.4 | 6.38 | 84.0 | 9.8/14.0 | no | 0 | 0 | {} |
+| observer | 1 | 19.1/44.3/68.5 | 196.6/295.3/18074.3 | 0.5 | 18.1 | 1.2 | 8.20 | 60.0 | 6.4/8.6 | no | 0 | 0 | {} |
+| observer | 2 | 18.5/42.6/57.1 | 187.5/270.2/17507.1 | 0.4 | 17.5 | 1.1 | 8.13 | 59.0 | 7.0/8.7 | no | 0 | 0 | {} |
+| a3 | 2 | 27.8/60.0/84.2 | 15413.3/27885.3/29912.8 | 3.0 | 29.9 | 4.4 | 6.43 | 84.0 | 9.7/13.8 | no | 0 | 0 | {} |
+| a3 | 3 | 28.3/62.3/76.3 | 15311.2/26159.2/28109.2 | 3.0 | 28.1 | 4.4 | 6.35 | 84.0 | 11.4/14.2 | no | 0 | 0 | {} |
+| observer | 3 | 18.7/40.6/51.6 | 193.1/286.6/17907.6 | 0.5 | 17.9 | 1.1 | 8.10 | 61.1 | 6.2/9.0 | no | 0 | 0 | {} |
+
+### Sink alone, guarantee tests and errors
+
+```json
+{"arm": "none", "kind": "sink", "load_average": 2.56591796875, "pair": null, "records": 16000, "records_per_s": 2505.8162344003154, "reply_ms": {"max": 127.937, "n": 800, "p50": 27.459, "p95": 52.879}, "requests_per_s": 125.29081172001577, "test": "sink_only"}
+```
+```json
+{"acked_batches": 20, "arm": "a3", "batches": 20, "drained": true, "duplicates": 0, "findings": {}, "kind": "guarantee", "load_average": 2.06689453125, "lost": 0, "pair": null, "planted_loss": {"caught": true, "problems": {"acked_missing": 1, "unique_delivered_count": 399}}, "problems": {}, "test": "g_sigkill"}
+```
+```json
+{"arm": "a3", "drained": true, "duplicates": 20, "extra_copies": 20, "findings": {"duplicate_deliveries": 20}, "kind": "guarantee", "load_average": 1.9013671875, "lost": 0, "pair": null, "problems": {}, "record_id_unstable": 0, "records": 20, "redelivery_after_s": 4.199391, "test": "g_lost_reply"}
+```
+```json
+{"arm": "a3", "claim_kept_as_data": ["b"], "drained": true, "kind": "guarantee", "load_average": 1.9013671875, "pair": null, "problems": {}, "sent": {"success:200": 1}, "stored_records": 20, "stored_under_tenants": ["a"], "test": "g_wrong_claim", "unknown_token_status": 401}
+```
+```json
+{"arm": "a3", "drained": true, "findings": {}, "kind": "guarantee", "load_average": 1.7490234375, "on_disk_while_blocked": {"nested": 80, "other": 0}, "pair": null, "problems": {}, "sent": {"success:200": 2}, "sink_content_bytes": 142581, "sink_records": 40, "sink_records_with_nested_secret": 40, "sink_records_with_other_secret": 0, "test": "g_nested"}
+```
+```json
+{"after_drain": {"queues": [{"data_type": "logs", "exporter": "otlp_http/a", "requests": 0.0}, {"data_type": "logs", "exporter": "otlp_http/b", "requests": 0.0}, {"data_type": "traces", "exporter": "otlp_http/a", "requests": 0.0}, {"data_type": "traces", "exporter": "otlp_http/b", "requests": 0.0}], "source": "unauthenticated /metrics; unit is requests"}, "arm": "a3", "backlog_batches": {"a": 6, "b": 2}, "blocked": {"queues": [{"data_type": "logs", "exporter": "otlp_http/a", "requests": 6.0}, {"data_type": "logs", "exporter": "otlp_http/b", "requests": 2.0}, {"data_type": "traces", "exporter": "otlp_http/a", "requests": 0.0}, {"data_type": "traces", "exporter": "otlp_http/b", "requests": 0.0}], "source": "unauthenticated /metrics; unit is requests"}, "drained": true, "findings": {}, "kind": "guarantee", "load_average": 1.7138671875, "pair": null, "problems": {}, "test": "g_visibility"}
+```
+```json
+{"accepted_batches": 1000, "arm": "a3", "disk_when_full_mb": 68.56704, "drained": true, "duplicates": 0, "input_mb_per_batch": 0.056327048125, "kind": "guarantee", "load_average": 3.0732421875, "lost": 0, "offered_batches": 1600, "other_tenant": {"success:200": 5}, "pair": null, "problems": {}, "refused": {"unknown:503": 600}, "refused_records_delivered": 0, "retry_after": ["none"], "test": "g_full_queue"}
+```
+```json
+{"acked_batches": 20, "arm": "observer", "batches": 20, "drained": true, "duplicates": 0, "findings": {}, "kind": "guarantee", "load_average": 2.90673828125, "lost": 0, "pair": null, "planted_loss": {"caught": true, "problems": {"acked_missing": 1, "unique_delivered_count": 399}}, "problems": {}, "test": "g_sigkill"}
+```
+```json
+{"arm": "observer", "drained": true, "duplicates": 20, "extra_copies": 40, "findings": {"duplicate_deliveries": 20}, "kind": "guarantee", "load_average": 2.833984375, "lost": 0, "pair": null, "problems": {}, "record_id_unstable": 0, "records": 20, "redelivery_after_s": 0.066878, "test": "g_lost_reply"}
+```
+```json
+{"arm": "observer", "claim_kept_as_data": ["b"], "drained": true, "kind": "guarantee", "load_average": 2.833984375, "pair": null, "problems": {}, "sent": {"success:200": 1}, "stored_records": 20, "stored_under_tenants": ["a"], "test": "g_wrong_claim", "unknown_token_status": 401}
+```
+```json
+{"arm": "observer", "drained": true, "findings": {}, "kind": "guarantee", "load_average": 2.68701171875, "on_disk_while_blocked": {"nested": 0, "other": 0}, "pair": null, "problems": {}, "sent": {"success:200": 2}, "sink_content_bytes": 80656, "sink_records": 40, "sink_records_with_nested_secret": 0, "sink_records_with_other_secret": 0, "test": "g_nested"}
+```
+```json
+{"after_drain": {"no_credential_status": 401, "source": "authenticated GET /v1/status; one tenant per credential", "tenant_a": {"logs": {"backlog_bytes": 0, "committed": 6, "completeness": "complete", "indexed": 6, "oldest_unindexed_age_s": null}, "spans": {"backlog_bytes": 0, "committed": 0, "completeness": "complete", "indexed": 0, "oldest_unindexed_age_s": null}}, "tenant_b": {"logs": {"backlog_bytes": 0, "committed": 2, "completeness": "complete", "indexed": 2, "oldest_unindexed_age_s": null}, "spans": {"backlog_bytes": 0, "committed": 0, "completeness": "complete", "indexed": 0, "oldest_unindexed_age_s": null}}}, "arm": "observer", "backlog_batches": {"a": 6, "b": 2}, "blocked": {"no_credential_status": 401, "source": "authenticated GET /v1/status; one tenant per credential", "tenant_a": {"logs": {"backlog_bytes": 52379, "committed": 6, "completeness": "complete", "indexed": 0, "oldest_unindexed_age_s": 1}, "spans": {"backlog_bytes": 0, "committed": 0, "completeness": "complete", "indexed": 0, "oldest_unindexed_age_s": null}}, "tenant_b": {"logs": {"backlog_bytes": 17443, "committed": 2, "completeness": "complete", "indexed": 0, "oldest_unindexed_age_s": 1}, "spans": {"backlog_bytes": 0, "committed": 0, "completeness": "complete", "indexed": 0, "oldest_unindexed_age_s": null}}}, "drained": true, "findings": {}, "kind": "guarantee", "load_average": 2.7119140625, "pair": null, "problems": {}, "test": "g_visibility"}
+```
+```json
+{"accepted_batches": 1195, "arm": "observer", "disk_when_full_mb": 72.617984, "drained": true, "duplicates": 0, "input_mb_per_batch": 0.056447048125, "kind": "guarantee", "load_average": 2.341796875, "lost": 0, "offered_batches": 1600, "other_tenant": {"success:200": 5}, "pair": null, "problems": {}, "refused": {"unknown:429": 405}, "refused_records_delivered": 0, "retry_after": ["1"], "test": "g_full_queue"}
+```
+```json
+{"arm": "a1-unredacted-control", "drained": true, "kind": "guarantee", "load_average": 2.341796875, "on_disk_while_blocked": {"nested": 80, "other": 164}, "pair": null, "problems": {}, "sent": {"success:200": 2}, "sink_content_bytes": 124021, "sink_records": 40, "sink_records_with_nested_secret": 40, "sink_records_with_other_secret": 40, "test": "g_nested"}
+```
+```json
+{"arm": "observer-unredacted-control", "drained": true, "kind": "guarantee", "load_average": 2.341796875, "on_disk_while_blocked": {"nested": 40, "other": 82}, "pair": null, "problems": {}, "sent": {"success:200": 2}, "sink_content_bytes": 130281, "sink_records": 40, "sink_records_with_nested_secret": 40, "sink_records_with_other_secret": 40, "test": "g_nested"}
+```
