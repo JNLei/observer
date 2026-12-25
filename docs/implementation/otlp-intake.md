@@ -123,15 +123,18 @@ default, no run script uses it, and it says nothing about a real store.
 ## Scenario runner (benchmark only, P1 S7d1)
 
 `scripts/bench-b-scenarios.sh` runs `run_b.py --scenario`, an opt-in path beside
-the default arm-B run, which is unchanged. It exercises the runner itself and
-supports no TEST claim.
+the default arm-B run. Results and limits of the fault scenarios are in
+[validation-p1.md](validation-p1.md#outage-isolation-and-duplicates).
 
+* `outage`, `isolation` and `lost-reply` inject one quota or sink fault each.
+  Their `planted-no-*` twins drop the fault and must be rejected.
 * `runner-baseline` runs once through `p1-observe` with probe accounting and
   once through `observer-observe` with legacy accounting. `planted-invalid` and
   `planted-unsupported` are negative controls of the checker: the script
-  requires each one's exit code, status and exact reason.
-* `p1/evidence.py` checks the evidence before the unchanged `p1/oracle.py`
-  judges it. It can only add `invalid` or `unsupported`.
+  requires each one's exit code, status and exact reason. The baseline supports
+  no TEST claim.
+* `p1/evidence.py` checks the evidence before `p1/oracle.py` judges it. It can
+  only add `invalid` or `unsupported`.
 * Exit 0: every claim passed. Exit 1: a `fail`, `invalid` or `error`, or no
   trial. Exit 2: bad arguments. Exit 3: nothing failed, but a claim is
   `unsupported`.
@@ -151,10 +154,9 @@ Left for later slices:
 
 * Each remaining control of the S7 plan §5.5 joins `SELFCHECKS` with the
   scenario that can exercise it: a replayed record ID (needs a replay), an index
-  past a backlog and false completeness over a quarantine (need an outage or a
-  refused row), and a position lowered after a restart.
-* The runner installs no sink routes and takes no outage action.
-* An outage trial would be `invalid: lost_reply_signal`: a refused connection
+  past a backlog and false completeness over a quarantine (need a refused row),
+  and a position lowered after a restart.
+* An outage trial that killed the sink would be `invalid: lost_reply_signal`: a refused connection
   counts as `ambiguous` too, though no lost reply is planned.
 * The trial deadline is not checked again once reconciliation has started.
 * `removed` lists what was to be deleted, even if a deletion failed.
@@ -321,11 +323,11 @@ host fault injection, disk fill, real data or untrusted network exposure.
   blocked consumers; identity stamps override reserved client keys;
   independent logs+spans consumers drain concurrently.
 
-**Outstanding (I4):** TEST-058 (store outage/backlog drain), TEST-060/061
-(positions/duplicates), TEST-057 throughput. `TEST-057` must additionally
-account for I2's separate maintenance syncs later. For TEST-060, `consumer.rs`
-samples `GET /v1/status` in-process against a synthetic sink; that is partial
-evidence and does not complete it.
+**P1 evidence and gaps:** TEST-058, 060 and 061 have synthetic cross-process
+scenarios, with limits listed in [validation-p1.md](validation-p1.md); TEST-061
+is partial. Accepting them for the P1 exit is the owner's decision. TEST-057
+has no pass target (no peer is pinned) and must additionally account for I2's
+separate maintenance syncs.
 
 ## No claims
 
