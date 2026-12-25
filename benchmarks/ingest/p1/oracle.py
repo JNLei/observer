@@ -29,7 +29,11 @@ With the registry, a committed attempt's arrival owns one delivery per record
 it did not reject, and any other arrival owns none.
 
 Expect: `classes` (required: exact count per class, over acknowledged record
-copies), `route_hits` (`{route id: hits}`), `lost_replies` (required once a
+copies), `route_hits` (`{route id: hits}`; None means at least one, for a fault
+that is retried an unknown number of times), `intake_refusals` (default false:
+every intake 429 and 503 of this trial is declared to have committed nothing, so
+acknowledged order stays known; a commit behind one is then a violation),
+`lost_replies` (required once a
 reply was to be dropped or hung), `accounting` (legacy or probe; probe needs
 the registry), `max_copies` (per batch and sequence, default 1), `drained`
 (default true), `registry` (default true), `hold_ns` (when a held batch's
@@ -47,7 +51,8 @@ What this cannot establish, and does not claim:
   signal and sequence. Only a retained partial row ties it to a batch.
 - Anything about a request the sink refused before writing an arrival row, or
   about a sender whose ledger is not given.
-- That a 503 from intake committed nothing; only a 429 is read as a refusal.
+- That a 503 from intake committed nothing; only a 429 is read as a refusal,
+  unless `intake_refusals` declares it.
 - A batch's `tenant_seq` unless its tenant and signal were sent to one request at
   a time with every outcome known.
 - Which of two identical copies an accepted, deleted row was. A sample that
@@ -90,8 +95,9 @@ REQUIRED = (
 )
 
 EXPECT_KEYS = (
-    "accounting", "classes", "drained", "hold_ns", "lost_replies", "max_copies",
-    "registry", "requires", "route_hits", "sink_starts",
+    "accounting", "classes", "drained", "hold_ns", "intake_refusals",
+    "lost_replies", "max_copies", "registry", "requires", "route_hits",
+    "sink_starts",
 )
 
 # Arrival modes that answer an error of their own, or that lose the reply.
@@ -162,12 +168,14 @@ def _check_expect(expect, found):
         "classes": lambda v: counts(v) and set(v) <= set(CLASSES),
         "drained": lambda v: type(v) is bool,
         "hold_ns": count,
+        "intake_refusals": lambda v: type(v) is bool,
         "lost_replies": lambda v: v is None or count(v),
         "max_copies": lambda v: count(v, 1),
         "registry": lambda v: type(v) is bool,
         "requires": lambda v: isinstance(v, (list, tuple))
         and all(isinstance(k, str) for k in v),
-        "route_hits": counts,
+        "route_hits": lambda v: isinstance(v, dict)
+        and all(n is None or count(n) for n in v.values()),
         "sink_starts": lambda v: count(v, 1),
     }
     for key in sorted(set(expect) - set(EXPECT_KEYS)):
@@ -212,7 +220,7 @@ def _sends(ledger, found):
     return sends
 
 
-def _acked_in_order(sends):
+def _acked_in_order(sends, refusals=False):
     """`(tenant, signal)` to its acknowledged sends in `tenant_seq` order, for
     each pair sent one request at a time with every outcome known."""
     grouped = defaultdict(list)
@@ -221,14 +229,20 @@ def _acked_in_order(sends):
     ordered = {}
     for pair, group in grouped.items():
         group = sorted(group, key=lambda s: s["sent_ns"])
-        known = all(s["http_status"] != 429 and
-                    (s["http_status"] == 200 or 400 <= s["http_status"] < 500)
-                    for s in group)
+        known = all(
+            s["http_status"] in (429, 503) if refusals and _refusal(s)
+            else s["http_status"] != 429 and
+            (s["http_status"] == 200 or 400 <= s["http_status"] < 500)
+            for s in group)
         serial = all(a["reply_ns"] is not None and a["reply_ns"] <= b["sent_ns"]
                      for a, b in zip(group, group[1:]))
         if known and serial:
             ordered[pair] = [s for s in group if s["http_status"] == 200]
     return ordered
+
+
+def _refusal(send):
+    return send["http_status"] in (429, 503)
 
 
 def _batches(arrivals, found):
@@ -404,7 +418,7 @@ def _check_copies(sends, shapes, delivered, rows, rejections, expect, found):
             record = (send["tenant"], send["signal"], seq)
             if status == 200:
                 acked[record] += 1
-            elif status == 429:
+            elif status == 429 or (expect.get("intake_refusals") and status == 503):
                 refused[record] += 1
             elif not 400 <= status < 500:
                 ambiguous[record] += 1
@@ -491,15 +505,21 @@ def _check_sink(evidence, expect, shapes, found):
         found.void("evidence_missing", "arrival rows differ from the sink's count")
 
     routed = Counter(a["route"] for a in arrivals if a["route"] is not None)
-    planned = {k: v for k, v in expect.get("route_hits", {}).items() if v}
-    if dict(routed) != planned:
+    planned = {k: v for k, v in expect.get("route_hits", {}).items() if v != 0}
+
+    def as_planned(counts):
+        return set(counts) == set(planned) and all(
+            planned[k] is None or counts[k] == planned[k] for k in planned)
+
+    if not as_planned(dict(routed)):
         found.void("fault_not_observed", "arrival route hits %s" % dict(routed))
     routes = evidence.get("routes")
     if routes is not None:
         if routes["overflow"]:
             found.void("route_overflow", "routes overflow")
         counted = {r["id"]: r["requests"] for r in routes["routes"] if r["requests"]}
-        if counted != planned:
+        # A count the plan leaves open must still agree with the arrivals.
+        if not as_planned(counted) or counted != dict(routed):
             found.void("fault_not_observed", "route counts %s" % counted)
     elif planned:
         found.void("evidence_missing", "routes")
@@ -578,7 +598,7 @@ def _commit_time_known(copy, batch_attempts, by_time, found):
 
 
 def _check_samples(evidence, sends, ordered, shapes, delivered, rows, attempts,
-                   lost, found):
+                   lost, refusals, found):
     samples = evidence.get("samples")
     if samples is None:
         return
@@ -620,7 +640,8 @@ def _check_samples(evidence, sends, ordered, shapes, delivered, rows, attempts,
         own = [s for s in sends if (s["tenant"], s["signal"]) == pair]
         acked_before = sum(s["http_status"] == 200 and s["reply_ns"] <= sample["start_ns"]
                            for s in own)
-        started = sum(s["sent_ns"] <= end for s in own)
+        started = sum(s["sent_ns"] <= end and not (refusals and _refusal(s))
+                      for s in own)
         if not acked_before <= sample["committed"] <= started:
             found.violation("committed_out_of_bounds", where)
 
@@ -760,7 +781,8 @@ def judge(evidence, expect):
         found.void("clock_step", "wall and monotonic differ by %s ns" % (wall - mono))
 
     sends = _sends(evidence["ledger"], found)
-    ordered = _acked_in_order(sends)
+    refusals = expect.get("intake_refusals", False)
+    ordered = _acked_in_order(sends, refusals)
     shapes = _batches(evidence["arrivals"], found)
     attempts = _check_sink(evidence, expect, shapes, found)
     rows = _retained(evidence["log"], shapes, ordered, found)
@@ -773,7 +795,7 @@ def judge(evidence, expect):
     _check_rows(evidence["arrivals"], delivered, rows, expect, found)
     _check_lost_replies(evidence, expect, delivered, attempts, found)
     _check_samples(evidence, sends, ordered, shapes, delivered, rows, attempts,
-                   lost, found)
+                   lost, refusals, found)
     _check_attempt_samples(evidence, expect, attempts, found)
     for name in FIDELITY:
         if evidence["reconcile"].get(name):

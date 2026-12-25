@@ -1020,5 +1020,48 @@ class P1OracleReview(unittest.TestCase):
                           result["detail"]["evidence_missing"])
 
 
+def refused(status):
+    """One stored batch, then one the intake refused with `status`."""
+    t = Trace()
+    t.send("a", 1, 2, 100)
+    t.send("a", 3, 4, 200, status=status)
+    t.arrive(A1, "a", 1, 2, 300, route="down")
+    t.store(A1, "a", [1, 2], 320)
+    expect = {"classes": {"stored": 2}, "route_hits": {"down": None},
+              "intake_refusals": True, "requires": ["samples", "tenant_ids"]}
+    samples = [sample("a", 700, 1, 1, "complete")]
+    return t.evidence(samples=samples, tenant_ids=TENANTS), expect
+
+
+class IntakeRefusals(unittest.TestCase):
+    def test_a_declared_refusal_keeps_positions_checkable(self):
+        for status in (429, 503):
+            with self.subTest(status=status):
+                evidence, expect = refused(status)
+                self.assertEqual(oracle.judge(evidence, expect)["status"], "pass")
+
+    def test_without_the_declaration_the_order_is_unknown(self):
+        for status in (429, 503):
+            with self.subTest(status=status):
+                evidence, expect = refused(status)
+                del expect["intake_refusals"]
+                self.assertEqual(oracle.judge(evidence, expect)["invalid"],
+                                 ["unmapped_row"])
+
+    def test_a_commit_behind_a_refusal_is_a_violation(self):
+        for status in (429, 503):
+            with self.subTest(status=status):
+                evidence, expect = refused(status)
+                evidence["samples"][0]["committed"] = 2
+                self.assertEqual(oracle.judge(evidence, expect)["violations"],
+                                 ["committed_out_of_bounds"])
+
+    def test_an_open_route_count_still_needs_a_hit(self):
+        evidence, expect = refused(429)
+        expect["route_hits"]["never"] = None
+        self.assertEqual(oracle.judge(evidence, expect)["invalid"],
+                         ["fault_not_observed"])
+
+
 if __name__ == "__main__":
     unittest.main()

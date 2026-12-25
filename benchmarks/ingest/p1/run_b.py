@@ -450,9 +450,15 @@ def run(args):
         ab.run_gen(run_id, args.seed, "b", "logs", args.records, args.batch, obs_port, ledger_b,
                    creds["b"][0])
         ledgers.append(ledger_b)
-        counts = ab.drain(ctrl_port, args.records)
+        ab.drain(ctrl_port, args.records)
+        # b's delivery alone proves nothing about a: a batch of a's that was
+        # sent into the blocked sink is retried only after the consumer's 5 s
+        # request timeout. Wait past that for records that must not come.
+        counts = ab.drain(ctrl_port, 2 * args.records, wait_s=10)
         tenants = json.loads(control(ctrl_port, "tenants"))
         delivered_tenants = {t for t, _ in tenants}
+        # Recorded before the assertion: a leak must be in the result by name.
+        run["delivered_tenants"] = tenants
         assert "a" not in delivered_tenants, f"revoked tenant a leaked: {tenants}"
         assert observe_held(state_dir, "logs") == batches, "a held identity changed"
         verdict = ab.reconcile(args.seed, run_id, ledgers, sink_db, trial_dir / "verdict.json")

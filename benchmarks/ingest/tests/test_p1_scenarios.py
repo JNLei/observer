@@ -69,10 +69,11 @@ class Plans(unittest.TestCase):
             for plan in plans:
                 with self.subTest(plan["name"]):
                     self.assertEqual(evidence.check_plan(plan), [])
-        self.assertEqual(scenarios_b.select(["all"]), ["runner-baseline"])
+        real = ["runner-baseline", "outage", "isolation", "lost-reply"]
+        self.assertEqual(scenarios_b.select(["all"]), real)
         self.assertEqual(
             scenarios_b.select(["planted-invalid", "all", "all"]),
-            ["planted-invalid", "runner-baseline"])
+            ["planted-invalid"] + real)
 
     def test_refusals_are_decided_from_the_plan(self):
         base = scenarios_b.SCENARIOS["runner-baseline"][0]

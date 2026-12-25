@@ -1,7 +1,10 @@
 """P1 S7d1 opt-in scenario runner for arm B (`run_b.py --scenario`).
 
-The scenarios here test the runner. None supports a TEST claim, and none is a
-performance, durability or parity result. Loopback and synthetic fixtures only.
+`runner-baseline` and `planted-*` test the runner. `outage`, `isolation` and
+`lost-reply` inject one sink or quota fault each; their `planted-no-*` twins
+keep the expectations, drop the fault and must be rejected. Their scope is one
+local run against a synthetic sink: none is a performance, durability or parity
+result. Loopback and synthetic fixtures only.
 
 A trial drives one plan, captures what its stopped processes left, judges the
 evidence contract and then the unchanged oracle, and on a pass shows that the
@@ -54,6 +57,8 @@ def plan(name, profile, accounting, claims, **changes):
         "route_hits": {}, "lost_replies": None, "max_copies": 1, "drained": True,
         "hold_ns": 0, "sink_starts": 1, "observer_segments": ("clean",),
         "failpoint": None, "sentinel": None, "claims": claims,
+        "script": "plain", "routes": {}, "intake": {}, "refusals": {},
+        "stalled": (), "progressed": (), "duplicates": 0,
     }
     built.update(changes)
     if "selfchecks" not in built:
@@ -70,6 +75,76 @@ def _probe(name, **changes):
                 **changes)
 
 
+# -- faults -------------------------------------------------------------------
+
+def _pairs(*signals):
+    return tuple((t, s) for t in TENANTS for s in signals)
+
+
+# Stored logs batches of this corpus repeat 11857, 12060, 12829 and 20003 bytes
+# (within a few). Per signal log: tenant a holds 6 (80.7 kB, 429 on the 7th),
+# then b holds 4 (137.4 kB together, 503 on the next). The exact class counts
+# below catch a corpus that no longer fits.
+QUOTAS = {"tenant_byte_quota": 90_000, "global_byte_quota": 147_500}
+# Batches per send of the outage script: (tenant, signal, batches).
+FILL = (("a", "logs", 8), ("b", "logs", 6))
+OTHER = (("a", "traces", 4), ("b", "traces", 4))
+LIVE = (("a", "logs", 2), ("b", "logs", 2))
+# Old logs backlog at or under which every live batch fits both quotas: each
+# tenant has then stored two batches and is still behind on the rest.
+ROOM_BYTES = {"a": 57_000, "b": 33_000}
+
+
+def _outage():
+    # Acknowledged records: logs 6 and 4 batches filled, 2 and 2 live; traces
+    # 4 and 4.
+    stored = (6 + 4 + 2 + 2 + 4 + 4) * BATCH
+    return plan(
+        "outage", "bench", "legacy", {"recovered": set()}, script="outage",
+        intake=dict(QUOTAS), classes={"stored": stored},
+        routes={"down": "* logs * always 503",
+                "slow": "* logs * always delay:300"},
+        route_hits={"down": None, "slow": None},
+        refusals={("a", "logs"): 429, ("b", "logs"): 503},
+        stalled=_pairs("logs"), progressed=_pairs("traces"))
+
+
+def _isolation():
+    return plan(
+        "isolation", "shipped", "legacy", {"isolated": set()},
+        script="isolation", routes={"afail": "a * * always 503"},
+        route_hits={"afail": None},
+        stalled=tuple(("a", s) for s in SIGNALS),
+        progressed=tuple(("b", s) for s in SIGNALS))
+
+
+def _lost_reply(profile, accounting):
+    claims = ({"duplicate_same_id": set()} if accounting == "legacy" else
+              {"no_duplicate": set(), "slots_released": {"attempt_sampler"}})
+    shipped = accounting == "legacy"
+    return plan(
+        "lost-reply-%s" % ("shipped" if shipped else "probe"), profile,
+        accounting, claims,
+        routes={"droplog": "a logs 1-5 first:1 commit_then_drop_reply",
+                "droptr": "b traces 1-5 first:1 commit_then_drop_reply"},
+        route_hits={"droplog": 1, "droptr": 1}, lost_replies=2,
+        max_copies=2 if shipped else 1,
+        duplicates=2 * BATCH if shipped else 0)
+
+
+def _faultless(plan_):
+    """The same expectations with no fault injected: it must be rejected."""
+    return dict(plan_, name="no-" + plan_["name"], routes={}, intake={})
+
+
+FAULTS = {
+    "outage": [_outage()],
+    "isolation": [_isolation()],
+    "lost-reply": [_lost_reply("shipped", "legacy"),
+                   _lost_reply("bench", "probe")],
+}
+
+
 SCENARIOS = {
     "runner-baseline": [
         _probe("runner-baseline-bench"),
@@ -82,9 +157,12 @@ SCENARIOS = {
     "planted-unsupported": [_probe(
         "planted-unsupported", route_hits={"drop": 1}, lost_replies=1,
         observer_segments=("sigkill", "clean"))],
+    **FAULTS,
+    **{"planted-no-" + name: [_faultless(p) for p in plans]
+       for name, plans in FAULTS.items()},
 }
 # Negative controls of the checker: run by name, never part of `all`.
-PLANTED = ("planted-invalid", "planted-unsupported")
+PLANTED = tuple(n for n in SCENARIOS if n.startswith("planted-"))
 
 
 def select(names):
@@ -105,6 +183,7 @@ def expect_for(plan_):
     declared = {k: plan_[k] for k in (
         "accounting", "classes", "drained", "hold_ns", "lost_replies",
         "max_copies", "route_hits", "sink_starts")}
+    declared["intake_refusals"] = bool(plan_["refusals"])
     return dict(copy.deepcopy(declared), registry=True, requires=requires)
 
 
@@ -372,7 +451,7 @@ class Poller(threading.Thread):
                            "end_ns": end, "reported_tenant": reply["tenant"]}
                     row.update((k, got[k]) for k in (
                         "committed", "indexed", "completeness", "faulted",
-                        "attempts_outstanding"))
+                        "attempts_outstanding", "backlog_bytes"))
                     self.rows.append(row)
                     self.latest[tenant, signal_] = row
             except Exception as e:  # noqa: BLE001 - every failure is evidence
@@ -486,9 +565,14 @@ def drive(context, plan_, trial_dir, processes, deadline, out):
             consumers[name] = {"url": urls[name], "stamp_identity": True}
             if probe:
                 consumers[name]["probe"] = "127.0.0.1:%s" % ctrl_port
+        if plan_["script"] == "outage":
+            # A short ceiling, so the drain resumes soon after the sink does.
+            for consumer in consumers.values():
+                consumer["backoff_max_ms"] = 200
         config = trial_dir / "driver.json"
         _write_private(config, json.dumps({
-            "intake": {"synthetic_spans": True, "no_redact": True},
+            "intake": dict(plan_["intake"], synthetic_spans=True,
+                           no_redact=True),
             "consumers": consumers, "attempt_sampler_ms": 5}))
         serve_env = env
         argv = [binaries["driver"], "serve", "--dir", state, "--listen",
@@ -501,25 +585,95 @@ def drive(context, plan_, trial_dir, processes, deadline, out):
     owner, creds = arm_b.provision(obs_port, state, plan_["tenants"])
     out["secrets"] += [owner] + [token for token, _ in creds.values()]
 
-    poller = Poller(rig, obs_port, {t: creds[t][0] for t in plan_["tenants"]})
-    ledgers, acked = [], {}
-    try:
-        poller.start()
+    tokens = {t: creds[t][0] for t in plan_["tenants"]}
+    poller = Poller(rig, obs_port, tokens)
+    ledgers, acked, marks, removed = [], {}, {}, []
+    next_seq = {}
+
+    def send(tenant, name, batches):
+        """One generator run, one request at a time, so each batch's
+        `tenant_seq` is known."""
+        ledger = trial_dir / ("ledger-%s-%s-%s.jsonl" % (tenant, name, len(ledgers)))
+        first = next_seq.get((tenant, name), 1)
+        next_seq[tenant, name] = first + batches * BATCH
+        processes.run("gen-%s-%s-%s" % (tenant, name, len(ledgers)), [
+            binaries["bin"], "gen", "--run", run_id, "--seed", seed,
+            "--arm", "b", "--tenant", tenant, "--signal", name,
+            "--records", batches * BATCH, "--batch", BATCH, "--first-seq", first,
+            "--endpoint", "http://127.0.0.1:%s" % obs_port,
+            "--ledger", ledger, "--concurrency", "1", "--gzip=true",
+            "--token", tokens[tenant]], env, deadline)
+        ledgers.append(ledger)
+        acked[tenant, name] = acked.get((tenant, name), 0) + sum(
+            line.get("kind") == "result" and line.get("http_status") == 200
+            for line in evidence.jsonl(ledger))
+
+    def add_route(name):
+        if name in plan_["routes"]:
+            reply = rig.control(ctrl_port, "route add %s %s" % (name, plan_["routes"][name]))
+            if reply != "route=added %s" % name:
+                raise RuntimeError("route add: " + reply)
+
+    def del_route(name):
+        if name in plan_["routes"]:
+            removed.append({"routes": [ask("route del %s" % name)]})
+
+    def wait(ready, seconds=10):
+        """Wait for the fault to show. It not showing is judged, not raised."""
+        end = time.monotonic() + min(seconds, deadline.left())
+        while time.monotonic() < end and observer.alive() and sink.alive():
+            if ready(dict(poller.latest)):
+                return
+            time.sleep(POLL_S)
+
+    def mark(name):
+        reader = Poller(rig, obs_port, tokens)
+        reader.round()
+        poller.errors += reader.errors
+        marks[name] = {pair: dict(row, acked=acked.get(pair, 0))
+                       for pair, row in reader.latest.items()}
+
+    def caught_up(latest, pairs):
+        return all(p in latest and latest[p]["indexed"] == acked[p] for p in pairs)
+
+    def plain():
         for tenant in plan_["tenants"]:
             for name in plan_["signals"]:
-                ledger = trial_dir / ("ledger-%s-%s.jsonl" % (tenant, name))
-                # One request at a time, so each batch's `tenant_seq` is known.
-                processes.run("gen-%s-%s" % (tenant, name), [
-                    binaries["bin"], "gen", "--run", run_id, "--seed", seed,
-                    "--arm", "b", "--tenant", tenant, "--signal", name,
-                    "--records", RECORDS, "--batch", BATCH,
-                    "--endpoint", "http://127.0.0.1:%s" % obs_port,
-                    "--ledger", ledger, "--concurrency", "1", "--gzip=true",
-                    "--token", creds[tenant][0]], env, deadline)
-                ledgers.append(ledger)
-                acked[tenant, name] = sum(
-                    line.get("kind") == "result" and line.get("http_status") == 200
-                    for line in evidence.jsonl(ledger))
+                send(tenant, name, RECORDS // BATCH)
+
+    def isolation():
+        add_route("afail")
+        plain()
+        wait(lambda latest: caught_up(latest, plan_["progressed"]))
+        mark("fault")
+        del_route("afail")
+
+    def outage():
+        add_route("down")
+        for step in FILL + OTHER:
+            send(*step)
+        wait(lambda latest: caught_up(latest, plan_["progressed"]))
+        mark("fault")
+        # Added behind `down`, so it takes over only once `down` is gone. It
+        # keeps a backlog standing while the live batches arrive.
+        add_route("slow")
+        del_route("down")
+        wait(lambda latest: all(
+            latest[t, s]["backlog_bytes"] <= ROOM_BYTES[t]
+            for t, s in plan_["stalled"]))
+        for step in LIVE:
+            send(*step)
+        mark("live")
+
+    def faulted_plain():
+        for name in plan_["routes"]:
+            add_route(name)
+        plain()
+
+    try:
+        poller.start()
+        {"plain": faulted_plain, "isolation": isolation,
+         "outage": outage}[plan_["script"]]()
         end = time.monotonic() + min(DRAIN_S, deadline.left())
         is_drained = False
         while observer.alive() and sink.alive() and time.monotonic() < end:
@@ -545,7 +699,7 @@ def drive(context, plan_, trial_dir, processes, deadline, out):
 
     arrival_status, counts = quiet(
         ask, not is_drained or plan_["lost_replies"] is not None, deadline)
-    routes = evidence.sum_routes([ask("routes")])
+    routes = evidence.sum_routes(removed + [ask("routes")])
     processes.signalled(sink)
     sink.stop()
     sink_record = processes.record(sink)
@@ -623,6 +777,7 @@ def drive(context, plan_, trial_dir, processes, deadline, out):
                    "drain_ns": drain_ns},
         "reconcile": {"seed": seed, "run": run_id, "arm": ARM,
                       "output_existed": existed},
+        "marks": marks,
     }
 
 
