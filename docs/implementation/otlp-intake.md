@@ -120,6 +120,48 @@ default, no run script uses it, and it says nothing about a real store.
 * Restoring an older copy of the database keeps its registry ID and cannot be
   detected. Do not restore one during a trial.
 
+## Scenario runner (benchmark only, P1 S7d1)
+
+`scripts/bench-b-scenarios.sh` runs `run_b.py --scenario`, an opt-in path beside
+the default arm-B run, which is unchanged. It exercises the runner itself and
+supports no TEST claim.
+
+* `runner-baseline` runs once through `p1-observe` with probe accounting and
+  once through `observer-observe` with legacy accounting. `planted-invalid` and
+  `planted-unsupported` are negative controls of the checker: the script
+  requires each one's exit code, status and exact reason.
+* `p1/evidence.py` checks the evidence before the unchanged `p1/oracle.py`
+  judges it. It can only add `invalid` or `unsupported`.
+* Exit 0: every claim passed. Exit 1: a `fail`, `invalid` or `error`, or no
+  trial. Exit 2: bad arguments. Exit 3: nothing failed, but a claim is
+  `unsupported`.
+* SIGKILL, sink-restart and failpoint trials are not implemented (S7d2), so a
+  plan that needs one is `unsupported` and starts nothing. Killing Observer
+  destroys its `ConsumerStats`, so a killed lost-reply trial cannot be judged.
+* A lost reply is matched per arrival at the sink but only per signal at the
+  consumer.
+* After a pass the oracle is rerun on edited evidence, and each edit must give
+  its one violation: a removed delivery, a swap of two tenants' status samples
+  and, for a claim that slots were released, a release before its attempt's
+  end. Such a claim also needs a sampled attempt of every signal.
+* Results stay private in the git-ignored results directory. `state/` and the
+  captured authority database are kept only for a trial that did not pass.
+
+Left for later slices:
+
+* Each remaining control of the S7 plan §5.5 joins `SELFCHECKS` with the
+  scenario that can exercise it: a replayed record ID (needs a replay), an index
+  past a backlog and false completeness over a quarantine (need an outage or a
+  refused row), and a position lowered after a restart.
+* The runner installs no sink routes and takes no outage action.
+* An outage trial would be `invalid: lost_reply_signal`: a refused connection
+  counts as `ambiguous` too, though no lost reply is planned.
+* The trial deadline is not checked again once reconciliation has started.
+* `removed` lists what was to be deleted, even if a deletion failed.
+* An interrupted run leaves an earlier `result.json` in a reused `--out`.
+* No unit test covers the calls to `scrub`, `require_counted` and
+  `_environment`, the deletion of `state/`, or two conditions of `drained`.
+
 ## Trust boundary
 
 Tenant, credential and capture-policy version come only from the authority,
