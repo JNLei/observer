@@ -7,8 +7,11 @@
 //! `N` separate requests, each with its own ledger lines carrying `copy`; they
 //! count towards `--rate`. A reply's `Retry-After` is kept as `retry_after`.
 //! Nothing is ever retried. Without these the ledger lines are as before.
+//!
+//! `--plain-body=true` and `--nested-secret=true` select a [`Corpus`] variant.
+//! `--summary=true` prints the request count and uncompressed bytes on stdout.
 
-use crate::record::{gen_log, gen_span, timestamps_fit};
+use crate::record::{log_record, span, timestamps_fit, Corpus};
 use crate::wire;
 use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
@@ -48,6 +51,8 @@ pub struct GenArgs {
     pub gzip: bool,
     pub first_seq: u64,
     pub copies: u64,
+    pub corpus: Corpus,
+    pub summary: bool,
 }
 
 fn now_ns() -> u128 {
@@ -315,12 +320,12 @@ pub async fn run(args: GenArgs) -> Result<()> {
         let wire = match args.signal.as_str() {
             "logs" => wire::encode_logs_request(
                 (first..=last)
-                    .map(|s| gen_log(args.seed, &args.tenant, s, &args.run))
+                    .map(|s| log_record(args.corpus, args.seed, &args.tenant, s, &args.run))
                     .collect(),
             ),
             _ => wire::encode_traces_request(
                 (first..=last)
-                    .map(|s| gen_span(args.seed, &args.tenant, s, &args.run))
+                    .map(|s| span(args.corpus, args.seed, &args.tenant, s, &args.run))
                     .collect(),
             ),
         };
@@ -348,6 +353,9 @@ pub async fn run(args: GenArgs) -> Result<()> {
         }
         seq = last + 1;
     }
+
+    let requests = jobs.len();
+    let wire_bytes: usize = jobs.iter().map(|job| job.wire.len()).sum();
 
     let file = tokio::fs::OpenOptions::new()
         .create(true)
@@ -385,5 +393,11 @@ pub async fn run(args: GenArgs) -> Result<()> {
         Ok::<(), anyhow::Error>(())
     })
     .await??;
+    if args.summary {
+        println!(
+            "{}",
+            json!({"requests": requests, "wire_bytes": wire_bytes})
+        );
+    }
     Ok(())
 }

@@ -76,4 +76,5 @@ python3 -m py_compile benchmarks/ingest/otlp/*.py
 python3 -m py_compile benchmarks/ingest/harness.py benchmarks/ingest/tests/test_conformance.py
 python3 -m py_compile benchmarks/ingest/p1/run.py benchmarks/ingest/p1/run_b.py
 python3 -m py_compile benchmarks/ingest/p1/evidence.py benchmarks/ingest/p1/scenarios_b.py
+python3 -m py_compile benchmarks/ingest/p1/compare.py
 python3 -m unittest discover -s benchmarks/ingest/tests -v
