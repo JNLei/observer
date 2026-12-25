@@ -331,7 +331,9 @@ is partial. On 2026-12-25 the owner accepted TEST-058 and 060 on a test
 destination, TEST-061 as partial and TEST-066 on test evidence
 ([ADR-024](../adr/ADR-024-p1-exit-criteria.md)). TEST-057 is recorded with no
 pass or fail line until a product to compare against is chosen, and must
-additionally account for I2's separate maintenance syncs.
+additionally account for I2's separate maintenance syncs. Records for TEST-056,
+057 and 062, with their limits, are in
+[validation-p1.md](validation-p1.md#commit-truth-test-056).
 
 ## No claims
 

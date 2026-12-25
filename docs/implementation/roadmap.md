@@ -57,8 +57,9 @@ TEST-058, 060, 061 and 066. The owner approved the P1 exit changes on
 with no pass line; TEST-058, 060 and query visibility are accepted on a test
 destination, TEST-061 as partial and TEST-066 on test evidence; D1 failures
 (#28) are decided case by case. Keeping the owned log is the project manager's
-provisional decision, not an owner approval. TEST-062 (logs, spans) has no
-recorded acceptance run.
+provisional decision, not an owner approval. TEST-056 is met except the clause
+that moves with TEST-063, and TEST-057 is recorded. The TEST-062 run passed, but
+its fixture has no nonzero dropped counts and barely tests absent fields.
 
 Moved out of P1, still required:
 

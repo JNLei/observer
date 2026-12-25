@@ -33,6 +33,10 @@ test as partial does not mean its full spec wording passed.
 §27.1, §30.4; ADR-017) drops it if the Collector-direct path gives equal
 guarantees at equal or lower cost. The TEST-059 comparison did not show that.
 
+The spec words the rule two ways: §27.1 says "lower cost", while §30.4 and
+validation-p1.md say "equal or lower cost". This record uses the latter, which
+drops the log more readily. The difference is not resolved here.
+
 **Evidence** ([validation-p1.md](../implementation/validation-p1.md#what-the-evidence-shows)):
 
 * The Collector arm as run stored and delivered a nested secret; Observer did

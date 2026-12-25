@@ -612,7 +612,7 @@ Additional reconciled decisions:
 | ADR-LANG-01 | Rust-first preferred owned backend, Python AI workers, optional TypeScript UI | PREFERRED; replaces earlier Go-first recommendation | Section 24; independent Go components retained; production prototype required |
 | ADR-BENCH-01 | Workload-specific performance/reliability suites and Rust/Go validation gate | CONFIRMED process | Sections 23–25; numerical acceptance charter must precede measurement |
 
-Additional decisions added in v0.6 (each has a file in `docs/adr/`; all PROPOSED except the direction parts of ADR-022 and ADR-023):
+Additional decisions added in v0.6 (each has a file in `docs/adr/`; all PROPOSED except the direction parts of ADR-022 and ADR-023, and ADR-024 as marked in its row):
 
 | ADR | Decision | Status | Supersedes / refines |
 | --- | --- | --- | --- |
@@ -623,6 +623,7 @@ Additional decisions added in v0.6 (each has a file in `docs/adr/`; all PROPOSED
 | ADR-021 | Summary-first investigation API with budgets, stable pagination and change context | PROPOSED | Refines ADR-011, ADR-012, ADR-EVID-01, ADR-CTX-01 |
 | ADR-022 | Peer-matched throughput and tail gate | PROPOSED; direction CONFIRMED | Supersedes the performance-target portion of ADR-008 and REQ-006 |
 | ADR-023 | Paired held-out agent-effectiveness gate | PROPOSED; direction CONFIRMED | Extends ADR-BENCH-01 |
+| ADR-024 | P1 exit criteria changes, and keeping the owned log | Exit changes ACCEPTED (owner, 2026-12-25); keeping the log PROVISIONAL (project manager, not an owner approval) | Changes the P1 row of §31.2; ADR-017 stays PROPOSED |
 
 ## 12. Deferred decisions — ask only when implementation reaches them
 
