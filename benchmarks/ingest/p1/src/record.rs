@@ -383,8 +383,8 @@ pub fn gen_span(seed: u64, tenant: &str, seq: u64, run: &str) -> Span {
 }
 
 // ---------------------------------------------------------------------------
-// Corpus variants for the arm comparison. Both default to off, which is the
-// corpus every other script uses.
+// Corpus variants. All default to off, which is the corpus every other script
+// uses.
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -395,6 +395,55 @@ pub struct Corpus {
     pub plain_body: bool,
     /// Add [`NESTED_CANARY`] inside a map inside each record's attributes.
     pub nested_secret: bool,
+    /// Give some records nonzero dropped counts and leave some optional fields
+    /// absent, by `seq % 4`. See [`sparsen_log`] and [`sparsen_span`].
+    pub sparse_fields: bool,
+}
+
+/// `seq % 4`: 1 has a nonzero dropped count; 2 has no body, severity or event
+/// name; 3 has no trace or span ID, flags or observed time; 0 is unchanged.
+fn sparsen_log(record: &mut LogRecord, seq: u64) {
+    match seq % 4 {
+        1 => record.dropped_attributes_count = 3,
+        2 => {
+            record.body = None;
+            record.severity_number = 0;
+            record.severity_text.clear();
+            record.event_name.clear();
+        }
+        3 => {
+            record.trace_id.clear();
+            record.span_id.clear();
+            record.flags = 0;
+            record.observed_time_unix_nano = 0;
+        }
+        _ => {}
+    }
+}
+
+/// `seq % 4`: 1 has nonzero dropped counts on the span, its events and links; 2
+/// has no status or trace state; 3 has no events, links or flags; 0 is
+/// unchanged. Roots have no parent in every corpus.
+fn sparsen_span(span: &mut Span, seq: u64) {
+    match seq % 4 {
+        1 => {
+            span.dropped_attributes_count = 3;
+            span.dropped_events_count = 2;
+            span.dropped_links_count = 1;
+            span.events[0].dropped_attributes_count = 4;
+            span.links[0].dropped_attributes_count = 5;
+        }
+        2 => {
+            span.status = None;
+            span.trace_state.clear();
+        }
+        3 => {
+            span.events.clear();
+            span.links.clear();
+            span.flags = 0;
+        }
+        _ => {}
+    }
 }
 
 /// The body of [`log_body`] without its secret, at the same nominal size.
@@ -430,6 +479,9 @@ pub fn log_record(corpus: Corpus, seed: u64, tenant: &str, seq: u64, run: &str) 
     if corpus.nested_secret {
         add_nested_secret(&mut record.attributes);
     }
+    if corpus.sparse_fields {
+        sparsen_log(&mut record, seq);
+    }
     record
 }
 
@@ -437,6 +489,9 @@ pub fn span(corpus: Corpus, seed: u64, tenant: &str, seq: u64, run: &str) -> Spa
     let mut span = gen_span(seed, tenant, seq, run);
     if corpus.nested_secret {
         add_nested_secret(&mut span.attributes);
+    }
+    if corpus.sparse_fields {
+        sparsen_span(&mut span, seq);
     }
     span
 }

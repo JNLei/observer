@@ -8,7 +8,8 @@
 //! count towards `--rate`. A reply's `Retry-After` is kept as `retry_after`.
 //! Nothing is ever retried. Without these the ledger lines are as before.
 //!
-//! `--plain-body=true` and `--nested-secret=true` select a [`Corpus`] variant.
+//! `--plain-body=true`, `--nested-secret=true` and `--sparse-fields=true` select
+//! a [`Corpus`] variant.
 //! `--summary=true` prints the request count and uncompressed bytes on stdout.
 
 use crate::record::{log_record, span, timestamps_fit, Corpus};

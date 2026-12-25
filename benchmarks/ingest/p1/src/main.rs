@@ -74,6 +74,7 @@ fn corpus(flags: &HashMap<String, Vec<String>>) -> Result<record::Corpus> {
     Ok(record::Corpus {
         plain_body: parse(flags, "plain-body", false)?,
         nested_secret: parse(flags, "nested-secret", false)?,
+        sparse_fields: parse(flags, "sparse-fields", false)?,
     })
 }
 

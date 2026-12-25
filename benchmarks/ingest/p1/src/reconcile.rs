@@ -840,6 +840,7 @@ mod tests {
     const NESTED: Corpus = Corpus {
         plain_body: false,
         nested_secret: true,
+        sparse_fields: false,
     };
 
     /// What a correct Observer delivers: whole-string redaction plus stamps.
@@ -925,6 +926,7 @@ mod tests {
         let plain = Corpus {
             plain_body: true,
             nested_secret: false,
+            sparse_fields: false,
         };
         for seq in 1..=4u64 {
             let body = expected_content(plain, 7, RUN, "a", "logs", seq)["record"]["body"]
@@ -934,6 +936,101 @@ mod tests {
                 .to_string();
             assert!(!body.contains(record::SECRET_PREFIX), "{body}");
             assert_eq!(body.len(), record::BODY_SIZES[(seq - 1) as usize]);
+        }
+    }
+
+    // -- nonzero dropped counts and absent optional fields -------------------
+
+    #[test]
+    fn a_lost_or_invented_sparse_field_is_corruption() {
+        const SPARSE: Corpus = Corpus {
+            plain_body: false,
+            nested_secret: false,
+            sparse_fields: true,
+        };
+        // (signal, seq, JSON pointer, value the corpus has, wrong value)
+        let cases: [(&str, u64, &str, Json, Json); 9] = [
+            (
+                "logs",
+                1,
+                "/record/dropped_attributes_count",
+                json!(3),
+                json!(0),
+            ),
+            (
+                "logs",
+                2,
+                "/record/body",
+                json!({"empty": true}),
+                json!({"stringValue": ""}),
+            ),
+            (
+                "logs",
+                3,
+                "/record/observed_time_unix_nano",
+                json!(0),
+                json!(1),
+            ),
+            (
+                "logs",
+                4,
+                "/record/dropped_attributes_count",
+                json!(0),
+                json!(1),
+            ),
+            (
+                "traces",
+                1,
+                "/record/dropped_events_count",
+                json!(2),
+                json!(0),
+            ),
+            (
+                "traces",
+                1,
+                "/record/dropped_links_count",
+                json!(1),
+                json!(0),
+            ),
+            (
+                "traces",
+                1,
+                "/record/events/0/dropped_attributes_count",
+                json!(4),
+                json!(0),
+            ),
+            (
+                "traces",
+                1,
+                "/record/links/0/dropped_attributes_count",
+                json!(5),
+                json!(0),
+            ),
+            (
+                "traces",
+                2,
+                "/record/status",
+                Json::Null,
+                json!({"message": "", "code": 0}),
+            ),
+        ];
+        for (signal, seq, pointer, right, wrong) in cases {
+            let intents = vec![intent("a", signal, seq, seq)];
+            let results = ok(&intents);
+            let check = |content: &Json| {
+                let d = delivery("a", signal, seq, RUN, content.to_string());
+                super::reconcile(7, "", RUN, &intents, &results, &[d], &[], SPARSE)
+            };
+            let mut content = expected_content(SPARSE, 7, RUN, "a", signal, seq);
+            assert_eq!(content.pointer(pointer), Some(&right), "{pointer}");
+            // The unstamped arm also checks the canaries, which stay present.
+            assert!(check(&content).corrupt.is_empty(), "{signal}/{seq}");
+            *content.pointer_mut(pointer).unwrap() = wrong;
+            assert_eq!(
+                check(&content).corrupt,
+                vec![format!("a/{signal}/{seq}")],
+                "{pointer}"
+            );
         }
     }
 }
