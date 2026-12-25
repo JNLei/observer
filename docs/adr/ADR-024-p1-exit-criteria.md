@@ -24,8 +24,10 @@ log is kept after the TEST-059 comparison.
 | g | Outage, progress-tracking and search-visibility checks are accepted against a test destination, without every crash combination | TEST-058, TEST-060; query visibility | A real store comes in P2 |
 | h | The D1 speed test stays a gate, decided case by case on failure | D1 | Cause unknown; [#28](https://github.com/JNLei/observer/issues/28) stays open |
 
-No test, threshold, script or product code changes with this record. Accepting a
-test as partial does not mean its full spec wording passed.
+These decisions themselves change no test, threshold, script or product code.
+The same change set also adds test and benchmark code for the TEST-057 and
+TEST-062 records. Accepting a test as partial does not mean its full spec wording
+passed.
 
 ## Part 2 — Keep the owned log, provisionally (project manager)
 
@@ -65,3 +67,10 @@ G1b stay open.
   (503; a tenant at its own quota gets 429), TEST-061 row (ambiguity flagged)
   and the §31.3 G1a default ("SQLite until TEST-057 fails", which cannot trigger
   while TEST-057 has no pass line).
+
+## Open, awaiting the owner
+
+* Whether short bursts satisfy TEST-057. The Section 13 row says "sustained", and
+  approval d waives only the pass line.
+* Whether the deferred crash-image capture, full fault matrix and live
+  cross-process mutants are P1 exit requirements.

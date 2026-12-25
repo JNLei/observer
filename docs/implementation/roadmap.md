@@ -58,9 +58,12 @@ with no pass line; TEST-058, 060 and query visibility are accepted on a test
 destination, TEST-061 as partial and TEST-066 on test evidence; D1 failures
 (#28) are decided case by case. Keeping the owned log is the project manager's
 provisional decision, not an owner approval. TEST-056 is met except the clause
-that moves with TEST-063, and TEST-057 is recorded. The TEST-062 run passed,
-including nonzero dropped counts and absent optional fields; resource and scope
-dropped counts are not compared. These records await review and merge.
+that moves with TEST-063, with the limit that no kill lands inside a sync call.
+TEST-057 is recorded as short bursts. The TEST-062 run passed, including nonzero
+dropped counts and absent optional fields; resource and scope dropped counts are
+not compared. Open for the owner: whether short bursts satisfy TEST-057 ("sustained"
+in the spec row), and whether the deferred crash-image capture, full fault matrix
+and live cross-process mutants are P1 exit requirements.
 
 Moved out of P1, still required:
 

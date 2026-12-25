@@ -460,7 +460,10 @@ drained: a batch already sent into the blocked sink is retried only after the
   identical genuine logs were not part of these scenarios. The owner accepted it
   as partial; the marker moves to P3.
 * The crash matrix and real-store visibility are not covered. The owner accepted
-  P1 without them (ADR-024); a real store comes in P2. D1 (#28) stays open.
+  TEST-058, 060 and query visibility without every crash combination and on a
+  test destination (ADR-024, g); a real store comes in P2. Whether the deferred
+  crash work is a P1 requirement is [open](#crash-and-failure-injection-coverage).
+  D1 (#28) stays open.
 
 ## Commit truth (TEST-056)
 
@@ -485,6 +488,10 @@ Recorded with no pass or fail line (ADR-024, d). One serial run on 2026-12-25,
 373 s, not repeated. These are short closed-loop bursts, **not sustained rates**,
 and support no capacity or parity claim.
 
+**Open, awaiting the owner:** the spec row says "sustained". Approval d waives
+the pass line only, so whether these short bursts satisfy TEST-057 is not
+decided.
+
 **Configuration.** Source `b9b85913267eb0f84aab60ddadc183943ec19ae7` (no product
 code differs from `ccf5660`). Apple M4, 10 CPUs, 16 GiB, macOS 15.6, loopback,
 load average 1.8 to 2.5. Rust 1.100.0 release builds, Python 3.9.6.
@@ -507,7 +514,8 @@ python3 -I benchmarks/ingest/p1/matrix.py "$PWD" "$OUT"
 ```
 
 The full-sync column is not in `result.json`: it is the first native-endian
-64-bit integer of each cell's `syncs.bin`.
+64-bit integer of each cell's `syncs.bin`. Those files were not kept with the
+result, so the column below cannot be checked against the original run.
 
 The table was measured with the driver before it was committed (SHA-256
 `27752cb257bc305dd3352a8aa531957a8a8a443edeac95fd428904ee95ca7915`). The
@@ -591,8 +599,6 @@ reconciler to flag exactly those ten. It did. A unit test
 * Redaction was off (`OBSERVE_NO_REDACT`), so this is full-capture fidelity.
 * Metric buckets, resets and exemplars, which are P4.
 
-This record is local until it is reviewed and merged.
-
 ## Crash and failure-injection coverage
 
 For the restart and recovery paths in #16. Recorded from existing tests.
@@ -606,15 +612,22 @@ For the restart and recovery paths in #16. Recorded from existing tests.
   settle, and during reconciliation, plus sink restart and settle faults
   (`attempt_restart.rs`); outage, revocation and restart replay (`consumer.rs`).
 
-**Covered across processes:** SIGKILL of Observer with the sink blocked
-(`bench-b.sh`, `bench-compare.sh`).
+**Covered across processes, with the real Observer binary:**
+
+* in `scripts/check.sh`: SIGKILL mid-drain with a sparse backlog
+  (`d2_intra_tenant_sparse_sigkill_reopens_and_reconciles` in `consumer.rs`) and
+  SIGKILL after the 200 (`durability.rs`);
+* outside it: SIGKILL with the sink blocked (`bench-b.sh`, `bench-compare.sh`).
 
 **Deferred, not run:** the scenario runner's SIGKILL, sink-restart and failpoint
-trials (S7d2), and the closeout plan's S7g and S7h slices, which no repository
-document defines. Its remaining controls, sink routes and outage actions are
-also not done. Disk-full on a real filesystem, power loss and node loss are
+trials with crash-image capture (S7d2), and the closeout plan's full fault matrix
+and live cross-process mutants (S7g, S7h). The runner's remaining controls, sink
+routes and outage actions are also not done. Disk-full on a real filesystem, power loss and node loss are
 untested.
 
 **What the approvals cover:** only item g of ADR-024 accepts missing crash
 combinations, and only for TEST-058, TEST-060 and query visibility. No approval
 covers the rest of this matrix.
+
+**Open, awaiting the owner:** whether the deferred crash-image capture, full
+fault matrix and live cross-process mutants are P1 exit requirements.
