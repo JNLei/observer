@@ -495,13 +495,27 @@ window, synthetic SQLite sink, seed 42, `--plain-body=true`, gzip. Four requests
 in flight in total, split evenly over the tenants. 2,000 records at batch 1,
 otherwise 8,000, divided over the tenants; one signal per cell.
 
-**How it was run.** The committed binaries and `compare.py` functions were used
-unchanged, with existing `p1-bench gen` flags. No committed script runs this
-matrix: a one-off driver chose the batch size and tenant names (by setting
-`compare.TENANTS`). The driver and `result.json` are kept, git-ignored, in
-`benchmarks/ingest/results/t057.szxbOW/`. Driver SHA-256
-`27752cb257bc305dd3352a8aa531957a8a8a443edeac95fd428904ee95ca7915`, result
-`539a49d8e0932819705566fa6854083e325124818ef9d9a2cac8a75cf4db682f`.
+**How to run it.** `benchmarks/ingest/p1/matrix.py` chooses the batch size and
+tenant names (by setting `compare.TENANTS`) and calls the committed binaries and
+`compare.py` functions:
+
+```sh
+cargo build --release --locked -p p1-bench -p observer-observe
+OUT=$(mktemp -d "$PWD/benchmarks/ingest/results/t057.XXXXXX")
+cc -dynamiclib -O2 -Wall -Werror -o "$OUT/synccount.dylib" benchmarks/ingest/p1/synccount.c
+python3 -I benchmarks/ingest/p1/matrix.py "$PWD" "$OUT"
+```
+
+The full-sync column is not in `result.json`: it is the first native-endian
+64-bit integer of each cell's `syncs.bin`.
+
+The table was measured with the driver before it was committed (SHA-256
+`27752cb257bc305dd3352a8aa531957a8a8a443edeac95fd428904ee95ca7915`). The
+committed file differs only in its docstring. The run was not repeated, and
+`p1-bench` has since gained the opt-in sparse corpus, which this matrix does not
+use. The measured `result.json`, SHA-256
+`539a49d8e0932819705566fa6854083e325124818ef9d9a2cac8a75cf4db682f`, is kept
+git-ignored in `benchmarks/ingest/results/t057.szxbOW/`.
 
 Rates count acknowledged records from first send to last reply; MB/s is
 uncompressed OTLP protobuf. Full syncs are for the whole Observer process,
@@ -538,29 +552,46 @@ mixed signals, compaction, repeats, and Linux.
 
 ## Fidelity for logs and spans (TEST-062)
 
-One run of `scripts/bench-b.sh` on 2026-12-25 at `b9b8591` (clean tree, seed 42,
-100 records per tenant and signal, batches of 20, same binaries as above): exit
-0. The logs, spans and mixed trials delivered 200, 200 and 400 records, and the
-blocked-sink trial 100, each compared field by field with the generated record
-and clean. The revoke trial passed by withholding the revoked tenant's 100
-records. `result.json` SHA-256
-`2e1a56f9af4f0157da92ab9d1960670f805c38982c3cac26dfbdbb74fdf834bf`
-(`benchmarks/ingest/results/b.xwsdWG/`, git-ignored).
+One run of `scripts/bench-b.sh` on 2026-12-25 at
+`dd5ee08102af1041ef77cf93c5be1cfdc30e1928` (clean tree, seed 42, 100 records per
+tenant and signal, batches of 20; no file under `backend/` differs from
+`ccf5660`): exit 0. `observer-observe` SHA-256
+`2db013d8eb8c3f6bd03577464643956ef38584a752c571f7ecba0300c283c7e1`, `p1-bench`
+`2b2e336a27233f343de85d0fcd36f9288f93537a3807a910f49f90a82ed4a9c9`,
+`result.json` `0eeef76eb13cd37c48fb6ed4a086a9b5e10904e9677e82306eeedc18c37adff4`
+(`benchmarks/ingest/results/b.mNrAbQ/`, git-ignored).
 
-The fixture covers string, boolean, integer, double, bytes, array and map
+The logs, spans and mixed trials delivered 200, 200 and 400 records, the
+sparse-field trial 400 and the blocked-sink trial 100, each compared field by
+field with the generated record and clean. The revoke trial passed by
+withholding the revoked tenant's 100 records.
+
+The base fixture covers string, boolean, integer, double, bytes, array and map
 values, trace and span IDs, 32-bit flags, events including exceptions, links,
-status, trace state and parents.
+status, trace state and parents. The sparse-field trial (`--sparse-fields=true`)
+adds:
 
-**Gaps:**
+* nonzero dropped attribute counts on logs, spans, events and links, and nonzero
+  dropped event and link counts;
+* logs with no body, severity or event name, and logs with no trace or span ID,
+  flags or observed time;
+* spans with no status or trace state, and spans with no events, links or flags.
 
-* Every dropped count in the fixture is zero, so preserving nonzero dropped
-  attribute, event and link counts is not tested.
-* Absent fields are barely exercised: root spans have no parent and link trace
-  state is empty, but no record omits a body, severity, status or trace ID.
+**Negative control.** The same trial edits ten records in a copy of the sink
+database, losing a nonzero count or inventing an absent value, and requires the
+reconciler to flag exactly those ten. It did. A unit test
+(`a_lost_or_invented_sparse_field_is_corruption`) repeats the check in
+`scripts/check.sh`; `bench-b.sh` itself is not part of that script.
+
+**Not covered:**
+
+* Resource and scope dropped counts, and absent resource or scope: the fixture
+  sends neither variation and the comparison omits those counts.
+* Proto3 scalar fields that are unset cannot be told from zero values.
 * Redaction was off (`OBSERVE_NO_REDACT`), so this is full-capture fidelity.
+* Metric buckets, resets and exemplars, which are P4.
 
-The run passed on what the fixture covers. No approval in ADR-024 accepts these
-gaps.
+This record is local until it is reviewed and merged.
 
 ## Crash and failure-injection coverage
 
