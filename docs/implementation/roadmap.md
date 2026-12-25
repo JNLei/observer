@@ -42,8 +42,8 @@ M3 authorization remains a prerequisite throughout.
 
 | v0.6 phase | Extends milestone(s) | Exit |
 | --- | --- | --- |
-| P1 ingest log and typed schema (logs/spans) | M2, M4, M5 | TEST-056–061, 063, 066; TEST-062 (logs, spans); TEST-038; logs/spans peer run |
-| P2 storage candidates and layouts | M2, M4 | TEST-064, G2; logs/spans peer run |
+| P1 ingest log and typed schema (logs/spans) | M2, M4, M5 | TEST-056–061, 066; TEST-062 (logs, spans); limits in [ADR-024](../adr/ADR-024-p1-exit-criteria.md) |
+| P2 storage candidates and layouts | M2, M4 | TEST-064, G2; logs/spans peer run; TEST-038 (from P1); real-store checks |
 | P3 investigation API | M6 | TEST-065, small agent pilot |
 | P4 metrics path and exemplars | M4 | TEST-045, TEST-062 (metrics), scored peer run |
 | P5 LLM run projection and evaluation writes | M7, M8 | TEST-016, 031, 046, TEST-062 (LLM runs), scored peer run |
@@ -52,20 +52,28 @@ M3 authorization remains a prerequisite throughout.
 
 **P1 status (2026-12-25): not complete.** [validation-p1.md](validation-p1.md)
 records the TEST-059 comparison (macOS only) and synthetic scenarios for
-TEST-058, 060, 061 and 066. Open for the owner: keep or drop the owned log
-(ADR-017), and eight changes to the P1 exit criteria: move TEST-063, TEST-038
-and the logs/spans peer run out of P1; accept TEST-057 without a pass target,
-TEST-061 without `possible_retry`, TEST-066 on in-process and probe-mode
-evidence, and TEST-058, 060 and query visibility on a synthetic sink; and decide
-how D1 failures (#28) count toward "tests passing in CI". None is decided.
+TEST-058, 060, 061 and 066. The owner approved the P1 exit changes on
+2026-12-25 ([ADR-024](../adr/ADR-024-p1-exit-criteria.md)): TEST-057 is recorded
+with no pass line; TEST-058, 060 and query visibility are accepted on a test
+destination, TEST-061 as partial and TEST-066 on test evidence; D1 failures
+(#28) are decided case by case. Keeping the owned log is the project manager's
+provisional decision, not an owner approval. TEST-062 (logs, spans) has no
+recorded acceptance run.
 
-P1 and P2 pin a provisional peer version and baseline before their exploratory
-(unscored) peer comparisons, which test commit and storage cost early. G4 (peer
+Moved out of P1, still required:
+
+* TEST-063 (separate storage for large payloads): before large agent payloads.
+* TEST-038 (Rust/Go language gate): P2, before broad language commitment.
+* Logs/spans peer comparison: P2.
+* `possible_retry` marker (rest of TEST-061): P3.
+* Real-store outage, position and visibility checks: P2.
+
+P2 pins a provisional peer version and baseline before its exploratory
+(unscored) peer comparison, which tests commit and storage cost early. G4 (peer
 latency objectives, pinned versions, machine) supersedes the provisional pin and
 is an entry condition for the first scored peer run (P4 onward); G5 (held-out set
-and spending) is an entry condition for P7. TEST-038 (Rust/Go language gate) runs
-on the P1/P2 owned-backend slice before broad language commitment, as in M2. See
-the [evaluation plan](evaluation-plan.md) for the peer and agent gate procedures.
+and spending) is an entry condition for P7. See the
+[evaluation plan](evaluation-plan.md) for the peer and agent gate procedures.
 
 ## M0 — Repository foundation
 

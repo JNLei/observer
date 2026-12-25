@@ -277,7 +277,9 @@ exactly (`application/json`), so `application/json; charset=utf-8` is a 415.
 - I4: async consumer, checkpoint/replay, per-record dispositions, orphan budget,
   fairness. `GET /v1/status` already reports positions, but their acceptance
   validation is still outstanding (see Tests).
-- Detached payloads (large values), per TEST-063, are not implemented.
+- Detached payloads (large values), per TEST-063, are not implemented. Moved out
+  of P1 ([ADR-024](../adr/ADR-024-p1-exit-criteria.md)); still required before
+  large agent payloads.
 
 ## Tests (local-only, synthetic fixtures)
 
@@ -325,9 +327,11 @@ host fault injection, disk fill, real data or untrusted network exposure.
 
 **P1 evidence and gaps:** TEST-058, 060 and 061 have synthetic cross-process
 scenarios, with limits listed in [validation-p1.md](validation-p1.md); TEST-061
-is partial. Accepting them for the P1 exit is the owner's decision. TEST-057
-has no pass target (no peer is pinned) and must additionally account for I2's
-separate maintenance syncs.
+is partial. On 2026-12-25 the owner accepted TEST-058 and 060 on a test
+destination, TEST-061 as partial and TEST-066 on test evidence
+([ADR-024](../adr/ADR-024-p1-exit-criteria.md)). TEST-057 is recorded with no
+pass or fail line until a product to compare against is chosen, and must
+additionally account for I2's separate maintenance syncs.
 
 ## No claims
 

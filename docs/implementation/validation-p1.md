@@ -2,8 +2,10 @@
 
 Two parts: the direct Collector comparison (TEST-059), and the
 [outage, isolation and duplicate scenarios](#outage-isolation-and-duplicates).
-Neither marks P1 complete: eight exit-criterion changes and the keep-or-drop
-decision on the owned log are still the owner's.
+Neither marks P1 complete. The owner approved changes to the P1 exit criteria on
+2026-12-25, and the project manager decided, provisionally and not as an owner
+approval, to keep the owned log. Both are recorded, with their limits, in
+[ADR-024](../adr/ADR-024-p1-exit-criteria.md).
 
 ## Direct Collector against Observer (TEST-059)
 
@@ -451,6 +453,7 @@ drained: a batch already sent into the blocked sink is retried only after the
   hang a request, so it adds little to the in-process TEST-066 evidence, and the
   shipped default still frees a slot on timeout.
 * TEST-061 is partial: `possible_retry` and its experiment do not exist, and
-  identical genuine logs were not part of these scenarios.
-* The crash matrix and real-store visibility are not covered. D1 (#28) stays
-  open.
+  identical genuine logs were not part of these scenarios. The owner accepted it
+  as partial; the marker moves to P3.
+* The crash matrix and real-store visibility are not covered. The owner accepted
+  P1 without them (ADR-024); a real store comes in P2. D1 (#28) stays open.
