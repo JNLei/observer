@@ -322,7 +322,7 @@ impl Adapter for Memory {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::controls::{Broken, Fault};
+    use crate::controls::{Broken, Fault, SpansOnly};
     use crate::suite::{self, Config, Verdict, CHECKS, RESTART_CHECK};
 
     fn config() -> Config {
@@ -429,6 +429,15 @@ mod tests {
             let report = suite::run(&memory, &mut memory.harness(), &config()).await;
             assert!(report.passed(), "{:#?}", report.outcomes);
         }
+    }
+
+    /// What `bench-storage.sh` does to run the core checks on ClickHouse spans.
+    #[tokio::test]
+    async fn an_adapter_of_both_signals_passes_seen_as_spans_only() {
+        let memory = Memory::default();
+        let spans = SpansOnly(&memory);
+        let report = suite::run(&spans, &mut memory.harness(), &config()).await;
+        assert!(report.passed(), "{:#?}", report.outcomes);
     }
 
     /// Moving the checks to spans must not stop any of them catching its fault.

@@ -143,6 +143,8 @@ pub(crate) struct Pool {
     password: String,
     permits: Semaphore,
     idle: Mutex<Vec<SendRequest<Full<Bytes>>>>,
+    /// The longest one statement's reply is waited for.
+    wait: Duration,
 }
 
 impl Pool {
@@ -153,6 +155,16 @@ impl Pool {
             password,
             permits: Semaphore::new(POOL_SIZE),
             idle: Mutex::default(),
+            wait: TRANSPORT_TIMEOUT,
+        }
+    }
+
+    /// Another pool for the same user, with its own connections, which waits
+    /// `wait` for a reply.
+    pub(crate) fn sibling(&self, wait: Duration) -> Self {
+        Pool {
+            wait,
+            ..Pool::new(self.address, self.user.clone(), self.password.clone())
         }
     }
 
@@ -218,9 +230,7 @@ impl Pool {
                 .to_bytes();
             Ok::<_, StoreError>(Reply { status, code, body })
         };
-        let reply = timeout(TRANSPORT_TIMEOUT, reply)
-            .await
-            .map_err(|e| lost(&e))??;
+        let reply = timeout(self.wait, reply).await.map_err(|e| lost(&e))??;
         self.idle.lock().expect("pool").push(sender);
         Ok(reply)
     }
@@ -271,7 +281,7 @@ fn put_length(out: &mut Vec<u8>, mut length: usize) {
     out.push(length as u8);
 }
 
-fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+pub(crate) fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
     put_length(out, bytes.len());
     out.extend_from_slice(bytes);
 }
@@ -391,7 +401,7 @@ pub(crate) fn decode_data(signal: Signal, bytes: &[u8]) -> Result<Data, StoreErr
 }
 
 /// The column list of an insert, in the order [`encode_row`] writes.
-fn insert_statement(signal: Signal) -> String {
+pub(crate) fn insert_statement(signal: Signal) -> String {
     let names: Vec<&str> = fields(signal).iter().map(|f| f.name()).collect();
     format!(
         "INSERT INTO {}.records (tenant, time_ns, record_id, list_version, present, rejected, {}, \
@@ -401,7 +411,8 @@ fn insert_statement(signal: Signal) -> String {
     )
 }
 
-fn encode_row(out: &mut Vec<u8>, tenant: &str, row: &Row) -> Result<(), StoreError> {
+/// Appends one row and says how long its lossless copy is.
+pub(crate) fn encode_row(out: &mut Vec<u8>, tenant: &str, row: &Row) -> Result<usize, StoreError> {
     let time = row.data.time_ns();
     if time == 0 {
         return Err(StoreError::Invalid("record has no time"));
@@ -427,17 +438,26 @@ fn encode_row(out: &mut Vec<u8>, tenant: &str, row: &Row) -> Result<(), StoreErr
             None => {}
         }
     }
-    put_bytes(out, &encode_data(&row.data));
-    Ok(())
+    let copy = encode_data(&row.data);
+    put_bytes(out, &copy);
+    Ok(copy.len())
+}
+
+/// The columns a read returns, in the order [`decode_page`] reads.
+pub(crate) fn select_columns(signal: Signal) -> String {
+    let names: Vec<&str> = fields(signal).iter().map(|f| f.name()).collect();
+    format!(
+        "record_id, time_ns, list_version, present, rejected, {}, payload",
+        names.join(", ")
+    )
 }
 
 fn select_statement(signal: Signal, filter: &str) -> String {
-    let names: Vec<&str> = fields(signal).iter().map(|f| f.name()).collect();
     format!(
-        "SELECT record_id, time_ns, list_version, present, rejected, {}, payload FROM {}.records \
+        "SELECT {} FROM {}.records \
          WHERE {SCOPE}{filter} ORDER BY time_ns, record_id \
          LIMIT 1 BY time_ns, record_id, payload LIMIT {{limit:UInt64}} FORMAT RowBinary",
-        names.join(", "),
+        select_columns(signal),
         database(signal)
     )
 }
@@ -495,7 +515,7 @@ fn decode_row(signal: Signal, reader: &mut Reader<'_>) -> Result<StoredRow, Stor
     })
 }
 
-fn decode_page(signal: Signal, body: &[u8], limit: usize) -> Result<Page, StoreError> {
+pub(crate) fn decode_page(signal: Signal, body: &[u8], limit: usize) -> Result<Page, StoreError> {
     let mut reader = Reader(body);
     let mut rows = Vec::new();
     while !reader.0.is_empty() {

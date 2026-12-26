@@ -154,6 +154,12 @@ impl ClickHouseServer {
         &self.directory
     }
 
+    /// The administrator's own connections, straight to the server, for the
+    /// layout experiment.
+    pub(crate) fn admin_pool(&self, wait: Duration) -> Pool {
+        self.admin.sibling(wait)
+    }
+
     pub(crate) fn pid(&self) -> Option<u32> {
         self.child.as_ref().map(Child::id)
     }
@@ -260,10 +266,10 @@ impl ClickHouseServer {
     }
 }
 
-/// The table of a signal. Ordered by tenant, service and time for now; other
-/// layouts are TEST-064's.
-fn table(signal: Signal) -> String {
-    let columns: String = fields(signal)
+/// The columns of a signal's table, for this schema and the layout
+/// experiment's.
+pub(crate) fn columns(signal: Signal) -> String {
+    let promoted: String = fields(signal)
         .iter()
         .map(|field| {
             let kind = match field {
@@ -276,13 +282,24 @@ fn table(signal: Signal) -> String {
         })
         .collect();
     format!(
-        "CREATE TABLE {}.records (tenant LowCardinality(String), time_ns UInt64, \
-         record_id String, list_version UInt16, present UInt32, rejected UInt32, {columns}\
-         payload String) ENGINE = MergeTree ORDER BY (tenant, service, time_ns) \
-         SETTINGS non_replicated_deduplication_window = 0, \
-         fsync_after_insert = 1, fsync_part_directory = 1, \
-         min_rows_to_fsync_after_merge = 1, min_compressed_bytes_to_fsync_after_merge = 1",
-        database(signal)
+        "tenant LowCardinality(String), time_ns UInt64, record_id String, \
+         list_version UInt16, present UInt32, rejected UInt32, {promoted}payload String"
+    )
+}
+
+/// Every table's settings: no remembered inserts, and syncs before a reply.
+pub(crate) const TABLE_SETTINGS: &str = "non_replicated_deduplication_window = 0, \
+     fsync_after_insert = 1, fsync_part_directory = 1, \
+     min_rows_to_fsync_after_merge = 1, min_compressed_bytes_to_fsync_after_merge = 1";
+
+/// The table of a signal. Ordered by tenant, service and time; other layouts are
+/// compared by TEST-064, in [`crate::layout`].
+fn table(signal: Signal) -> String {
+    format!(
+        "CREATE TABLE {}.records ({}) ENGINE = MergeTree ORDER BY (tenant, service, time_ns) \
+         SETTINGS {TABLE_SETTINGS}",
+        database(signal),
+        columns(signal)
     )
 }
 
@@ -314,6 +331,8 @@ fn write_config(directory: &Path, port: u16, admin_hash: &str) -> Result<()> {
   <send_crash_reports><enabled>false</enabled></send_crash_reports>
   <query_log><database>system</database><table>query_log</table>\
 <flush_interval_milliseconds>500</flush_interval_milliseconds></query_log>
+  <part_log><database>system</database><table>part_log</table>\
+<flush_interval_milliseconds>500</flush_interval_milliseconds></part_log>
 </clickhouse>
 "
     );
