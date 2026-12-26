@@ -93,7 +93,9 @@ Once probe mode starts, every active-signal status read requires
 `attempts_outstanding` for each tenant. The two open-gap checkpoints
 require exact counts `[1, 0]`, including after the other tenant has
 indexed its next batch. The affected tenant admits its next batch after
-those checks and before replay. Recovery requires exact counts
+those checks. Before replay, a separate snapshot requires committed
+positions `[4, 3]` with indexed and queryable positions still at
+`[2, 3]`. Recovery requires exact counts
 `[0, 0]` at the final indexed positions `[4, 3]`.
 
 `cargo test --locked -p storage-bench recovery::` exercises the same

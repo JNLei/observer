@@ -654,6 +654,18 @@ async fn scenario(
     // The exact open-gap checks above have no other write for the affected
     // tenant in flight. Admit its next batch before replaying the missing one.
     observer.ingest(base, 0, 4).await?;
+    let prefix = [2, 3];
+    let admitted = observer.snapshot([4, 3], prefix).await?;
+    // With declared visibility, snapshot also requires queryable == indexed.
+    ensure!(
+        observer.visible && admitted.indexed == prefix,
+        "expected indexed and queryable prefix {prefix:?} after later admission: {:?}",
+        admitted.status
+    );
+    mark(
+        "later admission held at confirmed prefix before replay",
+        admitted,
+    );
     batch
         .write(adapter, &AttemptId::new(format!("{attempt}-replay"))?)
         .await?;
