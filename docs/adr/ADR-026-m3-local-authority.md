@@ -71,9 +71,15 @@ engine would add a component without removing one.
 
 ## Still open
 
-Delegation, policy changes through the management API, ticket expiry, bootstrap audit, stale-backup
-detection and production revocation timing. Storage engines stay with G2
-([ADR-025](ADR-025-g2-engine-decision.md)).
+- Delegation, and policy changes through the management API.
+- Credential discovery: no route lists credentials, so one whose id was lost
+  cannot be revoked through the API.
+- Audit of bootstrap and of credential rotation.
+- Linking a replacement credential to its original. Only their shared service
+  account is recorded.
+- Ticket expiry, stale-backup detection and production revocation timing.
+
+Storage engines stay with G2 ([ADR-025](ADR-025-g2-engine-decision.md)).
 
 ## Validation
 

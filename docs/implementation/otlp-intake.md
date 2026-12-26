@@ -370,9 +370,18 @@ until you revoke it:**
 
 1. Rotate, and store the new token.
 2. Switch the service to it and make sure nothing still sends with the old one.
-3. Wait for stored batches to be delivered. In `GET /v1/status`, note `committed`
-   for each signal, then wait until `indexed` reaches it. Batches still
-   undelivered when the original is revoked are held for good.
+3. Let the [sink consumer](#sink-consumer-p1-i3b) work through the stored
+   batches, because any still undelivered when the original is revoked are held
+   for good. For each signal that has a sink configured, note `committed` in
+   `GET /v1/status`, then wait until `indexed` reaches it.
+   - This shows that no batch up to there is still open, **not that all were
+     delivered**: `indexed` also passes quarantined and held batches. Check
+     `completeness` and the `quarantined` and `held` counts. All of these cover
+     the whole tenant, not one credential.
+   - `indexed` stops advancing if the consumer has stopped on a failure.
+   - A signal without a sink delivers nothing, so do not wait for it. Revoking
+     holds all of the original's stored batches there, and a sink configured
+     later will not receive them.
 4. Revoke the original:
    `DELETE /api/v1/tenants/{name}/credentials/{credential}`.
 
@@ -388,8 +397,10 @@ switched, or at once if an interruption is acceptable.
 - *Creation:* a repeat returns `409` if the first one succeeded. Find the id by
   [listing](#listing-tenants-and-service-accounts-m3-slice-4).
 
-Each request is one transaction with its policy revision, so a failed one leaves
-nothing behind.
+Each request and its policy revision are one transaction, so a change is made
+completely or not at all. A `503` does not say which: usually nothing changed, but
+if the commit itself failed the change may have been made. Treat it as a lost
+reply.
 
 | Reply | When |
 | --- | --- |
