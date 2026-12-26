@@ -1,8 +1,9 @@
 //! An in-memory adapter, so the suite and its negative controls run offline. It
 //! stores typed values as they are and proves nothing about any store. By
 //! default it declares everything, to exercise those checks; [`Memory::minimal`]
-//! declares logs only, to exercise the refusals. A batch ID seen before for a
-//! tenant is ignored. It can also make writes visible late, and say so.
+//! declares logs only, to exercise the refusals, and either can be told to
+//! declare other signals. A batch ID seen before for a tenant is ignored. It can
+//! also make writes visible late.
 
 use crate::contract::{
     Adapter, Aggregate, AggregateQuery, AggregateResult, BatchId, Call, Capability, Declarations,
@@ -40,7 +41,10 @@ pub struct Memory {
     lose_reply: Arc<AtomicBool>,
     /// How long after a write its rows stay out of queries.
     lag: Duration,
+    /// The same for a write whose reply was lost, which promises nothing.
+    lost_lag: Duration,
     minimal: bool,
+    signals: Option<&'static [Signal]>,
 }
 
 /// "Restarting" keeps the data, as a durable store would.
@@ -136,15 +140,20 @@ impl Adapter for Memory {
             visible_on_success: self.lag.is_zero(),
             ..DECLARATIONS
         };
-        if !self.minimal {
-            return full;
-        }
+        let declared = if self.minimal {
+            Declarations {
+                signals: &[Signal::Logs],
+                write_time_limit: None,
+                aggregates: &[],
+                deletion: None,
+                ..full
+            }
+        } else {
+            full
+        };
         Declarations {
-            signals: &[Signal::Logs],
-            write_time_limit: None,
-            aggregates: &[],
-            deletion: None,
-            ..full
+            signals: self.signals.unwrap_or(declared.signals),
+            ..declared
         }
     }
 
@@ -166,11 +175,13 @@ impl Adapter for Memory {
                 return Err(StoreError::TimedOut);
             }
         }
+        let lost = self.lose_reply.swap(false, Ordering::SeqCst);
+        let lag = if lost { self.lost_lag } else { self.lag };
         let batch = (call.tenant.clone(), batch.clone());
         let mut batches = self.batches.lock().expect("batches");
         if !batches.contains(&batch) {
             batches.push(batch);
-            let visible = Instant::now() + self.lag;
+            let visible = Instant::now() + lag;
             let new = rows.iter().map(|row| {
                 let stored = StoredRow {
                     id: row.id.clone(),
@@ -182,7 +193,7 @@ impl Adapter for Memory {
             });
             self.rows.lock().expect("rows").extend(new);
         }
-        if self.lose_reply.swap(false, Ordering::SeqCst) {
+        if lost {
             return Err(StoreError::Indeterminate("reply lost".into()));
         }
         Ok(())
@@ -393,6 +404,59 @@ mod tests {
             .collect();
         assert_eq!(not_passed, [("durability", Verdict::Unverified)]);
         assert!(!report.passed() && report.accepted());
+    }
+
+    /// Declarations with spans and no logs, with every capability and with
+    /// none.
+    fn spans_only() -> [fn() -> Memory; 2] {
+        const SPANS: Option<&[Signal]> = Some(&[Signal::Spans]);
+        [
+            || Memory {
+                signals: SPANS,
+                ..Memory::default()
+            },
+            || Memory {
+                signals: SPANS,
+                ..Memory::minimal()
+            },
+        ]
+    }
+
+    #[tokio::test]
+    async fn an_adapter_with_only_spans_passes() {
+        for make in spans_only() {
+            let memory = make();
+            let report = suite::run(&memory, &mut memory.harness(), &config()).await;
+            assert!(report.passed(), "{:#?}", report.outcomes);
+        }
+    }
+
+    /// Moving the checks to spans must not stop any of them catching its fault.
+    #[tokio::test]
+    async fn every_negative_control_is_caught_on_spans_alone() {
+        let [make, _] = spans_only();
+        for fault in Fault::ALL {
+            let memory = make();
+            assert!(fault.applies(&memory.declarations()), "{fault:?}");
+            let broken = Broken::new(&memory, fault);
+            let report = suite::run(&broken, &mut memory.harness(), &config()).await;
+            assert!(
+                fault.caught_in(&report),
+                "{fault:?}: {:#?}",
+                report.outcomes
+            );
+        }
+    }
+
+    /// Visible on success says nothing about a write whose reply was lost.
+    #[tokio::test]
+    async fn a_lost_write_may_show_late() {
+        let memory = Memory {
+            lost_lag: Duration::from_millis(200),
+            ..Memory::default()
+        };
+        let report = suite::run(&memory, &mut memory.harness(), &config()).await;
+        assert!(report.passed(), "{:#?}", report.outcomes);
     }
 
     /// A store that is down fails checks, which must not read as catching a

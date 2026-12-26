@@ -3,6 +3,7 @@ import hashlib
 import importlib.util
 import io
 from pathlib import Path
+import tarfile
 import tempfile
 import unittest
 from unittest import mock
@@ -71,6 +72,73 @@ class ClickHousePin(unittest.TestCase):
     def test_a_wrong_version_or_executable_is_not_installed(self):
         for wrong, message in (({"version": "26.12.7.9"}, "wrong version"),
                                ({"unpacked": b"other"}, "executable digest")):
+            with self.subTest(wrong):
+                _, left, error = self.install(**wrong)
+                self.assertEqual(left, [])
+                self.assertIn(message, error)
+
+
+class VictoriaTracesPin(unittest.TestCase):
+    """Offline: the archive is built here and the version query is faked."""
+
+    VERSION = "victoria-traces-20261105-063349-tags-v0.13.0-0-gf0295d1f7"
+
+    def install(self, download=None, version=VERSION, server=b"server"):
+        ran = []
+        built = io.BytesIO()
+        with tarfile.open(fileobj=built, mode="w:gz") as bundle:
+            member = tarfile.TarInfo("victoria-traces-prod")
+            member.size = len(server)
+            bundle.addfile(member, io.BytesIO(server))
+        archive = built.getvalue()
+
+        def urlopen(url, timeout):
+            self.assertEqual(url, fetch_tools.VICTORIATRACES_URL)
+            return io.BytesIO(archive if download is None else download)
+
+        def run(command, **_):
+            ran.append(Path(command[0]).read_bytes())
+            return mock.Mock(stdout="", stderr=version + "\n")
+
+        digests = {
+            "VICTORIATRACES_SHA256": hashlib.sha256(archive).hexdigest(),
+            "VICTORIATRACES_EXEC_SHA256": hashlib.sha256(b"server").hexdigest(),
+        }
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.multiple(fetch_tools, BIN=Path(d), **digests), \
+                mock.patch.object(fetch_tools.urllib.request, "urlopen", urlopen), \
+                mock.patch.object(fetch_tools.subprocess, "run", run), \
+                contextlib.redirect_stdout(io.StringIO()):
+            try:
+                fetch_tools.install_victoriatraces()
+                error = None
+            except ValueError as raised:
+                error = str(raised)
+            left = sorted(p.name for p in Path(d).iterdir())
+        return ran, left, error
+
+    def test_url_and_digest_are_constants(self):
+        self.assertEqual(
+            fetch_tools.VICTORIATRACES_URL,
+            "https://github.com/VictoriaMetrics/VictoriaTraces/releases/download/"
+            "v0.13.0/victoria-traces-darwin-arm64-v0.13.0.tar.gz")
+        self.assertEqual(
+            fetch_tools.VICTORIATRACES_SHA256,
+            "b0553e27fa77d979ab14032a3463dab5464776883cfb0bdc61fd071db93b8650")
+        self.assertEqual(fetch_tools.VICTORIATRACES_VERSION, "0.13.0")
+
+    def test_a_verified_download_is_run_and_installed(self):
+        self.assertEqual(self.install(),
+                         ([b"server"], ["victoria-traces", "victoria-traces.sha256"], None))
+
+    def test_a_wrong_download_is_never_run(self):
+        ran, left, error = self.install(download=b"tampered")
+        self.assertEqual((ran, left), ([], []))
+        self.assertIn("digest mismatch", error)
+
+    def test_a_wrong_version_or_executable_is_not_installed(self):
+        for wrong, message in (({"version": "victoria-traces-x-tags-v0.13.1-0"}, "wrong version"),
+                               ({"server": b"other"}, "executable digest")):
             with self.subTest(wrong):
                 _, left, error = self.install(**wrong)
                 self.assertEqual(left, [])
