@@ -182,6 +182,21 @@ def groups_of(cells):
     return sorted(found, key=lambda g: (g[0], g[1] != "server default"))
 
 
+def limit_note(group):
+    """Says which cells did not run under the usual memory limit."""
+    raised = {
+        (name.upper(), c["server_memory"])
+        for name, cells in group.items()
+        for c in cells
+        if c["server_memory"] != int(DEFAULT_MEMORY)
+    }
+    for name, limit in sorted(raised):
+        print(
+            f"{name} ran with a server memory limit of {limit / 2**30:g} GiB, "
+            f"the others with {int(DEFAULT_MEMORY) / 2**30:g} GiB.\n"
+        )
+
+
 def tables(out_dir):
     lines = (out_dir / "results.jsonl").read_text().splitlines()
     cells = [json.loads(line) for line in lines]
@@ -193,6 +208,7 @@ def tables(out_dir):
                     group.setdefault(cell["layout"], []).append(cell)
             if group:
                 print(f"### {signal}, {rows / 1e6:g}M rows, codec: {codec}\n")
+                limit_note(group)
                 signal_tables(group)
     path = out_dir / "midnight.jsonl"
     runs = [json.loads(line) for line in path.read_text().splitlines()]
@@ -426,6 +442,7 @@ def summary(out_dir):
             layouts = [name for name in LAYOUTS if name in group]
             repeats = ", ".join(f"{n.upper()} {len(group[n])}" for n in layouts)
             print(f"**{signal}, {rows / 1e6:g}M rows, codec {codec}** (repeats: {repeats})\n")
+            limit_note(group)
 
             def row(label, value):
                 return [label, *(spread([value(c) for c in group[n]]) for n in layouts)]
