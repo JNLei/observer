@@ -2,10 +2,9 @@
 //! from each one, at the check written for that fault and for that reason.
 
 use crate::contract::{
-    Adapter, Aggregate, Call, Declarations, Page, RecordId, Row, Signal, StoreError, TenantId,
-    TraceId, Window,
+    Adapter, AggregateQuery, AggregateResult, BatchId, Call, Data, Declarations, Page, RecordId,
+    Row, Signal, StoreError, TenantId, TraceId, Window,
 };
-use crate::promote::{Field, Value};
 use crate::suite::{Cause, Report};
 use std::sync::Mutex;
 
@@ -28,10 +27,21 @@ pub enum Fault {
     TraceIgnoresWindow,
     /// Record lookups look outside the window.
     RecordIgnoresWindow,
+    /// Keeps one row per time and record ID, as a store that replaces on them
+    /// would.
+    MergesSameTimeVersions,
+    /// Acknowledges deletions and does nothing.
+    IgnoresDelete,
+    /// Reports one more record in every group and bucket than there is.
+    CountsExtra,
+    /// Runs writes without the limit asked for.
+    IgnoresWriteLimit,
+    /// Stores spans without their events.
+    DropsSpanEvents,
 }
 
 impl Fault {
-    pub const ALL: [Fault; 8] = [
+    pub const ALL: [Fault; 13] = [
         Fault::DropsTenantFilter,
         Fault::RepliesBeforeWriting,
         Fault::LosesOneRecord,
@@ -40,7 +50,25 @@ impl Fault {
         Fault::HidesRecordTruncation,
         Fault::TraceIgnoresWindow,
         Fault::RecordIgnoresWindow,
+        Fault::MergesSameTimeVersions,
+        Fault::IgnoresDelete,
+        Fault::CountsExtra,
+        Fault::IgnoresWriteLimit,
+        Fault::DropsSpanEvents,
     ];
+
+    /// Whether the fault changes anything an adapter with these declarations
+    /// does. One that already claims synced writes cannot be made to claim them.
+    pub fn applies(self, declared: &Declarations) -> bool {
+        match self {
+            Fault::ClaimsSync => !declared.synced_before_ack,
+            Fault::IgnoresDelete => declared.deletion.is_some(),
+            Fault::CountsExtra => !declared.aggregates.is_empty(),
+            Fault::IgnoresWriteLimit => declared.write_time_limit.is_some(),
+            Fault::DropsSpanEvents => declared.signals.contains(&Signal::Spans),
+            _ => true,
+        }
+    }
 
     /// The check that exists to catch this fault.
     pub fn caught_by(self) -> &'static str {
@@ -50,7 +78,13 @@ impl Fault {
             Fault::LosesOneRecord => "round_trip",
             Fault::ClaimsSync => "durability",
             Fault::CutsTraces | Fault::TraceIgnoresWindow => "trace_lookup",
-            Fault::HidesRecordTruncation | Fault::RecordIgnoresWindow => "record_lookup",
+            Fault::HidesRecordTruncation
+            | Fault::RecordIgnoresWindow
+            | Fault::MergesSameTimeVersions => "record_lookup",
+            Fault::IgnoresDelete => "deletion",
+            Fault::CountsExtra => "aggregates",
+            Fault::IgnoresWriteLimit => "time_limit",
+            Fault::DropsSpanEvents => "spans",
         }
     }
 
@@ -58,10 +92,16 @@ impl Fault {
     /// is down, is not catching the fault.
     pub fn cause(self) -> Cause {
         match self {
-            Fault::DropsTenantFilter | Fault::TraceIgnoresWindow | Fault::RecordIgnoresWindow => {
-                Cause::ExtraRows
+            Fault::DropsTenantFilter
+            | Fault::TraceIgnoresWindow
+            | Fault::RecordIgnoresWindow
+            | Fault::IgnoresDelete => Cause::ExtraRows,
+            Fault::LosesOneRecord | Fault::CutsTraces | Fault::MergesSameTimeVersions => {
+                Cause::MissingRows
             }
-            Fault::LosesOneRecord | Fault::CutsTraces => Cause::MissingRows,
+            Fault::CountsExtra => Cause::WrongAggregate,
+            Fault::IgnoresWriteLimit => Cause::LimitIgnored,
+            Fault::DropsSpanEvents => Cause::Altered,
             Fault::RepliesBeforeWriting => Cause::NotVisible,
             Fault::HidesRecordTruncation => Cause::Truncation,
             Fault::ClaimsSync => Cause::Unproven,
@@ -89,7 +129,7 @@ pub struct Broken<'a, A> {
     inner: &'a A,
     fault: Fault,
     tenants: Mutex<Vec<TenantId>>,
-    pending: Mutex<Option<(TenantId, Vec<Row>)>>,
+    pending: Mutex<Option<(TenantId, BatchId, Vec<Row>)>>,
 }
 
 impl<'a, A: Adapter> Broken<'a, A> {
@@ -148,6 +188,9 @@ impl<'a, A: Adapter> Broken<'a, A> {
                 page.truncated = false;
             }
             (Fault::HidesRecordTruncation, Read::Record(_)) => page.truncated = false,
+            (Fault::MergesSameTimeVersions, _) => page
+                .rows
+                .dedup_by(|a, b| a.time_ns == b.time_ns && a.id == b.id),
             _ => {}
         }
         Ok(page)
@@ -163,7 +206,7 @@ impl<A: Adapter> Adapter for Broken<'_, A> {
         declarations
     }
 
-    async fn write(&self, call: Call<'_>, rows: &[Row]) -> Result<(), StoreError> {
+    async fn write(&self, call: Call<'_>, batch: &BatchId, rows: &[Row]) -> Result<(), StoreError> {
         match self.fault {
             Fault::DropsTenantFilter => {
                 {
@@ -172,26 +215,38 @@ impl<A: Adapter> Adapter for Broken<'_, A> {
                         seen.push(call.tenant.clone());
                     }
                 }
-                self.inner.write(call, rows).await
+                self.inner.write(call, batch, rows).await
             }
             Fault::RepliesBeforeWriting => {
-                let next = (call.tenant.clone(), rows.to_vec());
+                let next = (call.tenant.clone(), batch.clone(), rows.to_vec());
                 let previous = self.pending.lock().expect("pending batch").replace(next);
-                if let Some((tenant, rows)) = previous {
+                if let Some((tenant, batch, rows)) = previous {
                     // Its caller already has a success reply.
-                    let _ = self.inner.write(Call::new(&tenant), &rows).await;
+                    let _ = self.inner.write(Call::new(&tenant), &batch, &rows).await;
                 }
                 Ok(())
             }
             Fault::LosesOneRecord => {
                 let kept = rows.len().saturating_sub(1);
-                self.inner.write(call, &rows[..kept]).await
+                self.inner.write(call, batch, &rows[..kept]).await
             }
-            Fault::ClaimsSync
-            | Fault::CutsTraces
-            | Fault::HidesRecordTruncation
-            | Fault::TraceIgnoresWindow
-            | Fault::RecordIgnoresWindow => self.inner.write(call, rows).await,
+            Fault::IgnoresWriteLimit => {
+                let unlimited = Call {
+                    time_limit: None,
+                    ..call
+                };
+                self.inner.write(unlimited, batch, rows).await
+            }
+            Fault::DropsSpanEvents => {
+                let mut rows = rows.to_vec();
+                for row in &mut rows {
+                    if let Data::Span(span) = &mut row.data {
+                        span.span.events.clear();
+                    }
+                }
+                self.inner.write(call, batch, &rows).await
+            }
+            _ => self.inner.write(call, batch, rows).await,
         }
     }
 
@@ -233,21 +288,29 @@ impl<A: Adapter> Adapter for Broken<'_, A> {
         &self,
         call: Call<'_>,
         signal: Signal,
-        aggregate: Aggregate,
-        group_by: Field,
+        query: AggregateQuery<'_>,
         window: Window,
-    ) -> Result<Vec<(Option<Value>, u64)>, StoreError> {
-        self.inner
-            .aggregate(call, signal, aggregate, group_by, window)
-            .await
+    ) -> Result<AggregateResult, StoreError> {
+        let mut result = self.inner.aggregate(call, signal, query, window).await?;
+        if self.fault == Fault::CountsExtra {
+            match &mut result {
+                AggregateResult::Count(groups) => groups.iter_mut().for_each(|g| g.1 += 1),
+                AggregateResult::TimeBuckets(buckets) => buckets.iter_mut().for_each(|b| b.1 += 1),
+                AggregateResult::Quantiles(_) => {}
+            }
+        }
+        Ok(result)
     }
 
     async fn delete(
         &self,
         call: Call<'_>,
         signal: Signal,
-        id: &RecordId,
+        ids: &[RecordId],
     ) -> Result<(), StoreError> {
-        self.inner.delete(call, signal, id).await
+        if self.fault == Fault::IgnoresDelete {
+            return Ok(());
+        }
+        self.inner.delete(call, signal, ids).await
     }
 }

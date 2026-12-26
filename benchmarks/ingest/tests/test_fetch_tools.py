@@ -1,0 +1,81 @@
+import contextlib
+import hashlib
+import importlib.util
+import io
+from pathlib import Path
+import tempfile
+import unittest
+from unittest import mock
+
+PATH = Path(__file__).resolve().parents[1] / "otlp/fetch_tools.py"
+spec = importlib.util.spec_from_file_location("fetch_tools", PATH)
+fetch_tools = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(fetch_tools)
+
+
+class ClickHousePin(unittest.TestCase):
+    """Offline: the download and the version query are faked."""
+
+    def install(self, download=b"download", unpacked=b"server", version="26.12.7.8",
+                pinned=None):
+        """Run the installer; return what was run and what was left installed."""
+        ran = []
+
+        def urlopen(url, timeout):
+            self.assertEqual(url, fetch_tools.CLICKHOUSE_URL)
+            return io.BytesIO(download)
+
+        def run(command, **_):
+            binary = Path(command[0])
+            ran.append(binary.read_bytes())
+            binary.write_bytes(unpacked)
+            return mock.Mock(stdout=f"ClickHouse local version {version} (official build).\n")
+
+        digests = {
+            "CLICKHOUSE_SHA256": pinned or hashlib.sha256(b"download").hexdigest(),
+            "CLICKHOUSE_EXEC_SHA256": hashlib.sha256(b"server").hexdigest(),
+        }
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.multiple(fetch_tools, BIN=Path(d), **digests), \
+                mock.patch.object(fetch_tools.urllib.request, "urlopen", urlopen), \
+                mock.patch.object(fetch_tools.subprocess, "run", run), \
+                contextlib.redirect_stdout(io.StringIO()):
+            try:
+                fetch_tools.install_clickhouse()
+                error = None
+            except ValueError as raised:
+                error = str(raised)
+            left = sorted(p.name for p in Path(d).iterdir())
+        return ran, left, error
+
+    def test_url_and_digest_are_constants(self):
+        self.assertEqual(
+            fetch_tools.CLICKHOUSE_URL,
+            "https://github.com/ClickHouse/ClickHouse/releases/download/"
+            "v26.12.7.8-stable/clickhouse-macos-aarch64")
+        self.assertEqual(
+            fetch_tools.CLICKHOUSE_SHA256,
+            "3a42e96cff225acebf725da0978114ce838924477e5655705eb70ee239f5b8f9")
+        self.assertEqual(fetch_tools.CLICKHOUSE_VERSION, "26.12.7.8")
+
+    def test_a_verified_download_is_run_and_installed(self):
+        ran, left, error = self.install()
+        self.assertEqual((ran, left, error),
+                         ([b"download"], ["clickhouse", "clickhouse.sha256"], None))
+
+    def test_a_wrong_download_is_never_run(self):
+        ran, left, error = self.install(download=b"tampered")
+        self.assertEqual((ran, left), ([], []))
+        self.assertIn("digest mismatch", error)
+
+    def test_a_wrong_version_or_executable_is_not_installed(self):
+        for wrong, message in (({"version": "26.12.7.9"}, "wrong version"),
+                               ({"unpacked": b"other"}, "executable digest")):
+            with self.subTest(wrong):
+                _, left, error = self.install(**wrong)
+                self.assertEqual(left, [])
+                self.assertIn(message, error)
+
+
+if __name__ == "__main__":
+    unittest.main()

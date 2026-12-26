@@ -5,6 +5,7 @@ import hashlib
 from pathlib import Path
 import platform
 import shutil
+import subprocess
 import tarfile
 import tempfile
 import urllib.request
@@ -28,18 +29,50 @@ ARCHIVES = {
 COLLECTOR_EXEC = {
     ("darwin", "arm64"): "b19bcb7c192c77126ba530fed7bf361183d125b8a9decdec265cbb68b856cc2b",
 }
+# ClickHouse ships a bare executable, pinned for macOS arm64 only. The digest is
+# the one in GitHub's release metadata for the asset.
+CLICKHOUSE_VERSION = "26.12.7.8"
+CLICKHOUSE_URL = ("https://github.com/ClickHouse/ClickHouse/releases/download/"
+                  "v26.12.7.8-stable/clickhouse-macos-aarch64")
+CLICKHOUSE_SHA256 = "3a42e96cff225acebf725da0978114ce838924477e5655705eb70ee239f5b8f9"
+# The download is self-extracting: its first run replaces the file with the
+# server itself. Derived at install time from the verified download above.
+CLICKHOUSE_EXEC_SHA256 = "dc713c366a0a25bd8681b4fba41ec4ab4bb5dadf1532e42523f972e326d10100"
+
+
+def download(name, url, path, expected):
+    """Save url to path; raise unless its SHA-256 is expected."""
+    sha = hashlib.sha256()
+    with urllib.request.urlopen(url, timeout=60) as response, path.open("wb") as output:
+        for chunk in iter(lambda: response.read(1 << 20), b""):
+            sha.update(chunk)
+            output.write(chunk)
+    if sha.hexdigest() != expected:
+        raise ValueError(f"{name} release digest mismatch (downloaded {sha.hexdigest()})")
+
+
+def install_clickhouse():
+    with tempfile.TemporaryDirectory(dir=BIN) as d:
+        binary = Path(d) / "clickhouse"
+        download("clickhouse", CLICKHOUSE_URL, binary, CLICKHOUSE_SHA256)
+        # Only a verified file is made executable and run.
+        binary.chmod(0o755)
+        version = subprocess.run([str(binary), "local", "--version"], cwd=d, check=True,
+                                 capture_output=True, text=True, timeout=300).stdout
+        if f" version {CLICKHOUSE_VERSION} " not in version:
+            raise ValueError(f"clickhouse reports the wrong version: {version.strip()}")
+        installed = hashlib.sha256(binary.read_bytes()).hexdigest()
+        if installed != CLICKHOUSE_EXEC_SHA256:
+            raise ValueError(f"clickhouse executable digest mismatch (derived {installed})")
+        (BIN / "clickhouse.sha256").write_text(installed + "\n")
+        binary.replace(BIN / "clickhouse")
+        print(f"Installed clickhouse {CLICKHOUSE_VERSION} from verified download {CLICKHOUSE_SHA256}")
 
 
 def install(name, url, member, expected, exec_expected=None):
     with tempfile.TemporaryDirectory(dir=BIN) as d:
         archive = Path(d) / "archive"
-        sha = hashlib.sha256()
-        with urllib.request.urlopen(url, timeout=60) as response, archive.open("wb") as output:
-            for chunk in iter(lambda: response.read(1 << 20), b""):
-                sha.update(chunk)
-                output.write(chunk)
-        if sha.hexdigest() != expected:
-            raise ValueError(f"{name} release archive digest mismatch")
+        download(name, url, archive, expected)
         binary = Path(d) / name
         with (zipfile.ZipFile(archive) if name == "loki" else tarfile.open(archive)) as bundle:
             source = bundle.open(member) if name == "loki" else bundle.extractfile(member)
@@ -62,11 +95,15 @@ if __name__ == "__main__":
         raise SystemExit("Supported trial hosts are macOS and Linux on amd64 and arm64")
     import argparse
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--only", choices=("collector", "loki"), default=None,
-                        help="install only one pinned tool")
+    parser.add_argument("--only", choices=("clickhouse", "collector", "loki"), default=None,
+                        help="install only one pinned tool; clickhouse is installed only when named")
     args = parser.parse_args()
+    if args.only == "clickhouse" and (system, machine) != ("darwin", "arm64"):
+        raise SystemExit("ClickHouse is pinned for macOS arm64 only")
     loki, collector = ARCHIVES[system, machine]
     BIN.mkdir(parents=True, exist_ok=True)
+    if args.only == "clickhouse":
+        install_clickhouse()
     base = "https://github.com"
     if args.only in (None, "loki"):
         member = f"loki-{system}-{machine}"

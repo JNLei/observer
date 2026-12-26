@@ -1,39 +1,46 @@
 //! An in-memory adapter, so the suite and its negative controls run offline. It
-//! stores typed values as they are and proves nothing about any store. It
-//! declares batch dedup, which Loki does not, to exercise that branch: a batch
-//! written before is ignored, and rows within one batch are kept as sent. It can
-//! also make writes visible late, and say so.
+//! stores typed values as they are and proves nothing about any store. By
+//! default it declares everything, to exercise those checks; [`Memory::minimal`]
+//! declares logs only, to exercise the refusals. A batch ID seen before for a
+//! tenant is ignored. It can also make writes visible late, and say so.
 
 use crate::contract::{
-    Adapter, Call, Capability, Declarations, Page, RecordId, Row, Signal, StoreError, StoredRow,
-    TenantId, TraceId, Window,
+    Adapter, Aggregate, AggregateQuery, AggregateResult, BatchId, Call, Capability, Declarations,
+    Page, RecordId, Row, Signal, StoreError, StoredRow, TenantId, TraceId, Window,
 };
-use crate::promote::{promote, Field, Value};
+use crate::promote::{promote, Field, Value, LOG_FIELDS, SPAN_FIELDS};
 use crate::suite::Harness;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const DECLARATIONS: Declarations = Declarations {
     adapter: "memory",
-    signals: &[Signal::Logs],
+    signals: &[Signal::Logs, Signal::Spans],
     visible_on_success: true,
     batch_dedup: true,
+    batch_dedup_window: None,
     synced_before_ack: false,
+    durability: "none",
     query_time_limit: Some(Duration::from_secs(2)),
-    write_time_limit: None,
-    aggregates: &[],
-    deletion: None,
+    write_time_limit: Some(Duration::from_secs(2)),
+    aggregates: &Aggregate::ALL,
+    deletion: Some("removed at once"),
     native_queries: &[],
+    limits: &[],
 };
+
+const TOO_SHORT: Duration = Duration::from_millis(1);
 
 #[derive(Default)]
 pub struct Memory {
     rows: Mutex<Vec<(TenantId, Instant, StoredRow)>>,
-    batches: Mutex<Vec<(TenantId, Vec<Row>)>>,
+    batches: Mutex<Vec<(TenantId, BatchId)>>,
     lose_reply: Arc<AtomicBool>,
     /// How long after a write its rows stay out of queries.
     lag: Duration,
+    minimal: bool,
 }
 
 /// "Restarting" keeps the data, as a durable store would.
@@ -47,8 +54,54 @@ impl Memory {
         }
     }
 
+    /// Logs, query limits and nothing else.
+    pub fn minimal() -> Self {
+        Memory {
+            minimal: true,
+            ..Memory::default()
+        }
+    }
+
     pub fn harness(&self) -> MemoryHarness {
         MemoryHarness(self.lose_reply.clone())
+    }
+
+    fn holds(&self, signal: Signal) -> Result<(), StoreError> {
+        if self.declarations().signals.contains(&signal) {
+            Ok(())
+        } else {
+            Err(StoreError::Unsupported(Capability::Signal(signal)))
+        }
+    }
+
+    /// The visible rows of a tenant, signal and window, identical repeats once.
+    fn matching(
+        &self,
+        call: Call<'_>,
+        signal: Signal,
+        window: Window,
+    ) -> Result<Vec<StoredRow>, StoreError> {
+        self.holds(signal)?;
+        if window.start_ns >= window.end_ns {
+            return Err(StoreError::Invalid("time window"));
+        }
+        if call.time_limit.is_some_and(|limit| limit <= TOO_SHORT) {
+            return Err(StoreError::TimedOut);
+        }
+        let stored = self.rows.lock().expect("rows");
+        let mut rows: Vec<StoredRow> = Vec::new();
+        for (tenant, visible, row) in stored.iter() {
+            if tenant == call.tenant
+                && *visible <= Instant::now()
+                && row.data.signal() == signal
+                && (window.start_ns..window.end_ns).contains(&row.time_ns)
+                && !rows.contains(row)
+            {
+                rows.push(row.clone());
+            }
+        }
+        rows.sort_by(|a, b| (a.time_ns, &a.id).cmp(&(b.time_ns, &b.id)));
+        Ok(rows)
     }
 
     fn read(
@@ -59,30 +112,8 @@ impl Memory {
         limit: usize,
         matches: impl Fn(&StoredRow) -> bool,
     ) -> Result<Page, StoreError> {
-        if signal != Signal::Logs {
-            return Err(StoreError::Unsupported(Capability::Signal(signal)));
-        }
-        if window.start_ns >= window.end_ns {
-            return Err(StoreError::Invalid("time window"));
-        }
-        let short = Duration::from_millis(1);
-        if call.time_limit.is_some_and(|limit| limit <= short) {
-            return Err(StoreError::TimedOut);
-        }
-        let mut rows: Vec<StoredRow> = self
-            .rows
-            .lock()
-            .expect("rows")
-            .iter()
-            .filter(|(tenant, visible, row)| {
-                tenant == call.tenant
-                    && *visible <= Instant::now()
-                    && (window.start_ns..window.end_ns).contains(&row.time_ns)
-                    && matches(row)
-            })
-            .map(|(_, _, row)| row.clone())
-            .collect();
-        rows.sort_by(|a, b| (a.time_ns, &a.id).cmp(&(b.time_ns, &b.id)));
+        let mut rows = self.matching(call, signal, window)?;
+        rows.retain(matches);
         let truncated = rows.len() > limit;
         rows.truncate(limit);
         Ok(Page { rows, truncated })
@@ -101,22 +132,41 @@ impl Harness for MemoryHarness {
 
 impl Adapter for Memory {
     fn declarations(&self) -> Declarations {
-        Declarations {
+        let full = Declarations {
             visible_on_success: self.lag.is_zero(),
             ..DECLARATIONS
+        };
+        if !self.minimal {
+            return full;
+        }
+        Declarations {
+            signals: &[Signal::Logs],
+            write_time_limit: None,
+            aggregates: &[],
+            deletion: None,
+            ..full
         }
     }
 
-    async fn write(&self, call: Call<'_>, rows: &[Row]) -> Result<(), StoreError> {
-        if call.time_limit.is_some() {
-            return Err(StoreError::Unsupported(Capability::WriteTimeLimit));
+    async fn write(&self, call: Call<'_>, batch: &BatchId, rows: &[Row]) -> Result<(), StoreError> {
+        for row in rows {
+            self.holds(row.data.signal())?;
         }
-        if let Some(row) = rows.iter().find(|r| r.data.signal() != Signal::Logs) {
-            return Err(StoreError::Unsupported(Capability::Signal(
-                row.data.signal(),
-            )));
+        if rows
+            .windows(2)
+            .any(|w| w[0].data.signal() != w[1].data.signal())
+        {
+            return Err(StoreError::Invalid("a batch holds one signal"));
         }
-        let batch = (call.tenant.clone(), rows.to_vec());
+        if let Some(limit) = call.time_limit {
+            if self.declarations().write_time_limit.is_none() {
+                return Err(StoreError::Unsupported(Capability::WriteTimeLimit));
+            }
+            if limit <= TOO_SHORT {
+                return Err(StoreError::TimedOut);
+            }
+        }
+        let batch = (call.tenant.clone(), batch.clone());
         let mut batches = self.batches.lock().expect("batches");
         if !batches.contains(&batch) {
             batches.push(batch);
@@ -172,6 +222,90 @@ impl Adapter for Memory {
     ) -> Result<Page, StoreError> {
         self.read(call, signal, window, limit, |row| row.id == *id)
     }
+
+    async fn aggregate(
+        &self,
+        call: Call<'_>,
+        signal: Signal,
+        query: AggregateQuery<'_>,
+        window: Window,
+    ) -> Result<AggregateResult, StoreError> {
+        if !self.declarations().aggregates.contains(&query.kind()) {
+            return Err(StoreError::Unsupported(Capability::Aggregate(query.kind())));
+        }
+        let fields: &[Field] = match signal {
+            Signal::Logs => &LOG_FIELDS,
+            Signal::Spans => &SPAN_FIELDS,
+        };
+        let known = |field| {
+            fields
+                .contains(&field)
+                .then_some(())
+                .ok_or(StoreError::Invalid("field"))
+        };
+        let rows = self.matching(call, signal, window)?;
+        let value = |row: &StoredRow, field| row.promoted.values.get(&field).cloned();
+        Ok(match query {
+            AggregateQuery::Count { group_by } => {
+                known(group_by)?;
+                let mut groups = BTreeMap::new();
+                for row in &rows {
+                    *groups.entry(value(row, group_by)).or_insert(0) += 1;
+                }
+                AggregateResult::Count(groups.into_iter().collect())
+            }
+            AggregateQuery::TimeBuckets { width_ns } => {
+                if width_ns == 0 {
+                    return Err(StoreError::Invalid("bucket width"));
+                }
+                let mut buckets = BTreeMap::new();
+                for row in &rows {
+                    *buckets
+                        .entry(row.time_ns - row.time_ns % width_ns)
+                        .or_insert(0) += 1;
+                }
+                AggregateResult::TimeBuckets(buckets.into_iter().collect())
+            }
+            AggregateQuery::Quantiles { field, per_mille } => {
+                known(field)?;
+                if !field.is_int() || per_mille.iter().any(|q| !(1..=1000).contains(q)) {
+                    return Err(StoreError::Invalid("quantiles"));
+                }
+                let mut values: Vec<u64> = rows
+                    .iter()
+                    .filter_map(|row| match value(row, field) {
+                        Some(Value::Int(n)) => Some(n),
+                        _ => None,
+                    })
+                    .collect();
+                values.sort_unstable();
+                // The first value with enough of the values at or below it.
+                let at = |q: &u16| {
+                    let enough = |i: &usize| (i + 1) * 1000 >= usize::from(*q) * values.len();
+                    values[(0..values.len()).find(enough).unwrap_or(0)]
+                };
+                AggregateResult::Quantiles(
+                    (!values.is_empty()).then(|| per_mille.iter().map(at).collect()),
+                )
+            }
+        })
+    }
+
+    async fn delete(
+        &self,
+        call: Call<'_>,
+        signal: Signal,
+        ids: &[RecordId],
+    ) -> Result<(), StoreError> {
+        if self.declarations().deletion.is_none() {
+            return Err(StoreError::Unsupported(Capability::Deletion));
+        }
+        self.holds(signal)?;
+        self.rows.lock().expect("rows").retain(|(tenant, _, row)| {
+            tenant != call.tenant || row.data.signal() != signal || !ids.contains(&row.id)
+        });
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -185,6 +319,7 @@ mod tests {
             namespace: "offline".into(),
             seed: 42,
             time_base_ns: 1_700_000_000_000_000_000,
+            settle_wait: Duration::from_secs(30),
         }
     }
 
@@ -205,9 +340,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_adapter_declaring_less_passes_by_refusing() {
+        let memory = Memory::minimal();
+        let report = suite::run(&memory, &mut memory.harness(), &config()).await;
+        assert!(report.passed(), "{:#?}", report.outcomes);
+    }
+
+    /// An honest adapter that answers before its rows show passes, and one that
+    /// never shows them is caught for that.
+    #[tokio::test]
+    async fn a_late_adapter_that_drops_a_write_is_not_visible() {
+        let memory = Memory::lagging(Duration::from_millis(50));
+        let broken = Broken::new(&memory, Fault::RepliesBeforeWriting);
+        let config = Config {
+            settle_wait: Duration::from_millis(500),
+            ..config()
+        };
+        let report = suite::run(&broken, &mut memory.harness(), &config).await;
+        assert!(
+            Fault::RepliesBeforeWriting.caught_in(&report),
+            "{:#?}",
+            report.outcomes
+        );
+    }
+
+    #[tokio::test]
     async fn every_negative_control_is_caught_for_its_reason() {
         for fault in Fault::ALL {
             let memory = Memory::default();
+            assert!(fault.applies(&memory.declarations()), "{fault:?}");
             let broken = Broken::new(&memory, fault);
             let report = suite::run(&broken, &mut memory.harness(), &config()).await;
             assert!(!report.passed(), "{fault:?}");
@@ -231,6 +392,7 @@ mod tests {
             .map(|o| (o.check, o.verdict))
             .collect();
         assert_eq!(not_passed, [("durability", Verdict::Unverified)]);
+        assert!(!report.passed() && report.accepted());
     }
 
     /// A store that is down fails checks, which must not read as catching a
@@ -243,6 +405,7 @@ mod tests {
             let broken = Broken::new(&dead, fault);
             let report = suite::run(&broken, &mut memory.harness(), &config()).await;
             assert!(!fault.caught_in(&report), "{fault:?}");
+            assert!(!report.accepted(), "{fault:?}");
         }
     }
 
@@ -257,7 +420,7 @@ mod tests {
             self.0.declarations()
         }
 
-        async fn write(&self, _: Call<'_>, _: &[Row]) -> Result<(), StoreError> {
+        async fn write(&self, _: Call<'_>, _: &BatchId, _: &[Row]) -> Result<(), StoreError> {
             down()
         }
 
@@ -290,6 +453,20 @@ mod tests {
             _: Window,
             _: usize,
         ) -> Result<Page, StoreError> {
+            down()
+        }
+
+        async fn aggregate(
+            &self,
+            _: Call<'_>,
+            _: Signal,
+            _: AggregateQuery<'_>,
+            _: Window,
+        ) -> Result<AggregateResult, StoreError> {
+            down()
+        }
+
+        async fn delete(&self, _: Call<'_>, _: Signal, _: &[RecordId]) -> Result<(), StoreError> {
             down()
         }
     }
