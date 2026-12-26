@@ -16,7 +16,7 @@
 //! escaped. A future filter on such a column must escape its value the same way.
 
 use crate::contract::{
-    Adapter, Call, Capability, Data, Declarations, LogData, Page, RecordId, Row, Signal,
+    Adapter, BatchId, Call, Capability, Data, Declarations, LogData, Page, RecordId, Row, Signal,
     StoreError, StoredRow, TenantId, TraceId, Window,
 };
 use crate::promote::{promote, Field, Promoted, Value, LOG_FIELDS, VERSION};
@@ -53,7 +53,9 @@ const DECLARATIONS: Declarations = Declarations {
     signals: &[Signal::Logs],
     visible_on_success: true,
     batch_dedup: false,
+    batch_dedup_window: None,
     synced_before_ack: false,
+    durability: "no sync before the reply is configured",
     query_time_limit: Some(QUERY_TIMEOUT),
     write_time_limit: None,
     aggregates: &[],
@@ -63,6 +65,7 @@ const DECLARATIONS: Declarations = Declarations {
         r#"{observer_store="logs_v1"} | obs_trace_id="<32 hex digits>""#,
         r#"{observer_store="logs_v1"} | obs_id="<record ID>""#,
     ],
+    limits: &["unpromoted attributes cannot be searched in this layout"],
 };
 
 /// The column holding a promoted field.
@@ -352,7 +355,12 @@ impl Adapter for Loki {
         DECLARATIONS
     }
 
-    async fn write(&self, call: Call<'_>, rows: &[Row]) -> Result<(), StoreError> {
+    async fn write(
+        &self,
+        call: Call<'_>,
+        _batch: &BatchId,
+        rows: &[Row],
+    ) -> Result<(), StoreError> {
         if call.time_limit.is_some() {
             return Err(StoreError::Unsupported(Capability::WriteTimeLimit));
         }

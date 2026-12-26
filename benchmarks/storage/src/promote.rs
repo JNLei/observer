@@ -121,7 +121,7 @@ const RECORD_KEYS: [(Field, &[&str]); 5] = [
     (Field::ErrorType, &["error.type"]),
 ];
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Value {
     Text(String),
     Int(u64),

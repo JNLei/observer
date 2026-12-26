@@ -46,23 +46,43 @@ impl TenantId {
     }
 }
 
-/// Assigned before the record is stored and reused on replay (spec 27.7).
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct RecordId(String);
+macro_rules! plain_id {
+    ($(#[$doc:meta])* $name:ident, $what:literal) => {
+        $(#[$doc])*
+        #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+        pub struct $name(String);
 
-impl RecordId {
-    pub fn new(value: impl Into<String>) -> Result<Self, StoreError> {
-        let value = value.into();
-        if !plain_name(&value, 128) {
-            return Err(StoreError::Invalid("record ID"));
+        impl $name {
+            pub fn new(value: impl Into<String>) -> Result<Self, StoreError> {
+                let value = value.into();
+                if !plain_name(&value, 128) {
+                    return Err(StoreError::Invalid($what));
+                }
+                Ok($name(value))
+            }
+
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
         }
-        Ok(RecordId(value))
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
+    };
 }
+
+plain_id!(
+    /// Assigned before the record is stored and reused on replay (spec 27.7).
+    RecordId,
+    "record ID"
+);
+plain_id!(
+    /// Names one batch of one tenant. A replay of the batch carries the same ID.
+    BatchId,
+    "batch ID"
+);
+plain_id!(
+    /// Names one try at a call, so that it can be found in the store.
+    AttemptId,
+    "attempt ID"
+);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TraceId(pub [u8; 16]);
@@ -153,6 +173,8 @@ pub struct Call<'a> {
     /// An execution limit the store itself enforces. An adapter that cannot
     /// enforce one for this operation refuses the call.
     pub time_limit: Option<Duration>,
+    /// An adapter whose store can name a running call uses this as the name.
+    pub attempt: Option<&'a AttemptId>,
 }
 
 impl<'a> Call<'a> {
@@ -160,6 +182,7 @@ impl<'a> Call<'a> {
         Call {
             tenant,
             time_limit: None,
+            attempt: None,
         }
     }
 
@@ -167,6 +190,14 @@ impl<'a> Call<'a> {
         Call {
             tenant,
             time_limit: Some(limit),
+            attempt: None,
+        }
+    }
+
+    pub fn named(self, attempt: &'a AttemptId) -> Self {
+        Call {
+            attempt: Some(attempt),
+            ..self
         }
     }
 }
@@ -174,6 +205,51 @@ impl<'a> Call<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum Aggregate {
     Count,
+    TimeBuckets,
+    Quantiles,
+}
+
+impl Aggregate {
+    pub const ALL: [Aggregate; 3] = [
+        Aggregate::Count,
+        Aggregate::TimeBuckets,
+        Aggregate::Quantiles,
+    ];
+}
+
+/// An aggregate over the logical records of one tenant and signal in a window:
+/// repeats of a record are counted once, and conflicting versions of one record
+/// ID each count (spec 27.7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AggregateQuery<'a> {
+    /// Records per value of a promoted field of the signal.
+    Count { group_by: Field },
+    /// Records per bucket of `width_ns`, buckets starting at multiples of it.
+    TimeBuckets { width_ns: u64 },
+    /// Nearest-rank quantiles of a numeric promoted field over the records that
+    /// carry it: the smallest value with at least that many thousandths of the
+    /// values at or below it.
+    Quantiles { field: Field, per_mille: &'a [u16] },
+}
+
+impl AggregateQuery<'_> {
+    pub fn kind(&self) -> Aggregate {
+        match self {
+            AggregateQuery::Count { .. } => Aggregate::Count,
+            AggregateQuery::TimeBuckets { .. } => Aggregate::TimeBuckets,
+            AggregateQuery::Quantiles { .. } => Aggregate::Quantiles,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AggregateResult {
+    /// Ascending; `None` holds records without the field.
+    Count(Vec<(Option<Value>, u64)>),
+    /// Bucket start and count, ascending; empty buckets are left out.
+    TimeBuckets(Vec<(u64, u64)>),
+    /// One value per level asked for; `None` when no record carries the field.
+    Quantiles(Option<Vec<u64>>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -194,9 +270,14 @@ pub struct Declarations {
     /// Writing the same batch again adds no row to a query's result. Says
     /// nothing about rows within one batch, or about copies the store keeps.
     pub batch_dedup: bool,
+    /// How many later batches the store remembers a batch ID through. `None`:
+    /// the store does not deduplicate by batch ID.
+    pub batch_dedup_window: Option<u32>,
     /// The store syncs a write to disk before acknowledging it. The suite cannot
     /// prove this and reports a `true` as unverified.
     pub synced_before_ack: bool,
+    /// What the store is configured to do about syncing, behind the flag above.
+    pub durability: &'static str,
     /// The longest a query may run in the store. `None`: no enforced limit.
     pub query_time_limit: Option<Duration>,
     /// The same for a write.
@@ -206,6 +287,8 @@ pub struct Declarations {
     pub deletion: Option<&'static str>,
     /// Every native query shape the adapter may send (S09).
     pub native_queries: &'static [&'static str],
+    /// What a caller must not assume.
+    pub limits: &'static [&'static str],
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -241,8 +324,11 @@ pub trait Adapter {
     fn declarations(&self) -> Declarations;
 
     /// `Ok` means the store acknowledged every row. Rows that share an ID and
-    /// differ are all kept (spec 27.7).
-    async fn write(&self, call: Call<'_>, rows: &[Row]) -> Result<(), StoreError>;
+    /// differ are all kept (spec 27.7). A batch holds one signal. A batch ID
+    /// stands for its rows: a store that deduplicates by it drops other rows
+    /// sent under an ID it remembers. After `TimedOut` or `Indeterminate` the
+    /// batch may be stored; write it again under the same ID.
+    async fn write(&self, call: Call<'_>, batch: &BatchId, rows: &[Row]) -> Result<(), StoreError>;
 
     async fn time_range(
         &self,
@@ -270,23 +356,24 @@ pub trait Adapter {
         limit: usize,
     ) -> Result<Page, StoreError>;
 
-    /// Grouped by a promoted field; a group of `None` holds rows without it.
     async fn aggregate(
         &self,
         _call: Call<'_>,
         _signal: Signal,
-        aggregate: Aggregate,
-        _group_by: Field,
+        query: AggregateQuery<'_>,
         _window: Window,
-    ) -> Result<Vec<(Option<Value>, u64)>, StoreError> {
-        Err(StoreError::Unsupported(Capability::Aggregate(aggregate)))
+    ) -> Result<AggregateResult, StoreError> {
+        Err(StoreError::Unsupported(Capability::Aggregate(query.kind())))
     }
 
+    /// Delete every version of each record ID in the tenant. `Ok` means the
+    /// store applied it; unknown IDs are not an error. After `TimedOut` or
+    /// `Indeterminate` it may still be applied; ask again.
     async fn delete(
         &self,
         _call: Call<'_>,
         _signal: Signal,
-        _id: &RecordId,
+        _ids: &[RecordId],
     ) -> Result<(), StoreError> {
         Err(StoreError::Unsupported(Capability::Deletion))
     }

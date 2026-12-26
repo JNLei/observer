@@ -1,34 +1,53 @@
-//! Run the shared suite against a real Loki, then run it again against each
-//! negative control. Exits nonzero unless the adapter passes every check, with
-//! none unverified, and every control is caught by the check written for it.
+//! Run the shared suite against a real store, then run it again against each
+//! negative control. ClickHouse also gets the proofs the suite cannot make.
+//! Exits nonzero unless every check passes (durability may be unverified), every
+//! control that applies is caught by the check written for it, and every proof
+//! holds.
 
 use anyhow::{bail, ensure, Context, Result};
-use serde_json::json;
+use serde_json::{json, Value as Json};
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use storage_bench::clickhouse_proofs;
+use storage_bench::clickhouse_server::ClickHouseServer;
+use storage_bench::contract::Adapter;
 use storage_bench::controls::{Broken, Fault};
 use storage_bench::harness::LokiHarness;
 use storage_bench::loki::Loki;
-use storage_bench::suite::{self, Config, Report, Verdict};
+use storage_bench::suite::{self, Config, Harness, Report, Verdict};
 
-const USAGE: &str = "usage: storage-bench --bin <loki> --config <loki.yaml> --out <report.json>";
+const USAGE: &str = "usage: storage-bench --store loki|clickhouse --bin <server> \
+                     [--config <loki.yaml>] --out <report.json>";
 
-fn arguments() -> Result<[PathBuf; 3]> {
-    let mut found: [Option<PathBuf>; 3] = [None, None, None];
+struct Arguments {
+    store: String,
+    binary: PathBuf,
+    config: Option<PathBuf>,
+    out: PathBuf,
+}
+
+fn arguments() -> Result<Arguments> {
+    let (mut store, mut binary, mut config, mut out) = (None, None, None, None);
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
-        let slot = match flag.as_str() {
-            "--bin" => 0,
-            "--config" => 1,
-            "--out" => 2,
+        let value = args.next().context(USAGE)?;
+        match flag.as_str() {
+            "--store" => store = Some(value),
+            "--bin" => binary = Some(PathBuf::from(value)),
+            "--config" => config = Some(PathBuf::from(value)),
+            "--out" => out = Some(PathBuf::from(value)),
             _ => bail!("unknown argument {flag}; {USAGE}"),
-        };
-        found[slot] = Some(args.next().context(USAGE)?.into());
+        }
     }
-    let [Some(bin), Some(config), Some(out)] = found else {
+    let (Some(store), Some(binary), Some(out)) = (store, binary, out) else {
         bail!(USAGE);
     };
-    Ok([bin, config, out])
+    Ok(Arguments {
+        store,
+        binary,
+        config,
+        out,
+    })
 }
 
 fn print(label: &str, report: &Report) {
@@ -43,33 +62,30 @@ fn print(label: &str, report: &Report) {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    let [binary, config, out] = arguments()?;
-    let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
-    // Short, because a Unix socket path has to fit in about 100 bytes.
-    let directory = std::env::temp_dir().join(format!("obs-st-{}", std::process::id()));
-    let mut harness = LokiHarness::start(&binary, &config, &directory).await?;
-    let loki = Loki::new(harness.socket());
-    // Inside Loki's 48h age limit.
-    let mut suite_config = Config {
-        namespace: format!("s{}", now.as_secs()),
-        seed: 42,
-        time_base_ns: u64::try_from(now.as_nanos())? - 3_600_000_000_000,
-    };
-
-    let adapter = suite::run(&loki, &mut harness, &suite_config).await;
-    print("loki-logs", &adapter);
-    let mut ok = adapter.passed();
+/// The adapter, then each control. Returns whether all of it was accepted.
+async fn trial<A: Adapter, H: Harness>(
+    adapter: &A,
+    harness: &mut H,
+    mut config: Config,
+) -> (bool, Report, Vec<Json>) {
+    let report = suite::run(adapter, harness, &config).await;
+    let declared = adapter.declarations();
+    print(declared.adapter, &report);
+    let mut ok = report.accepted();
 
     let mut controls = Vec::new();
-    let namespace = suite_config.namespace.clone();
+    let namespace = config.namespace.clone();
     for (index, fault) in Fault::ALL.into_iter().enumerate() {
-        suite_config.namespace = format!("{namespace}-c{index}");
-        let broken = Broken::new(&loki, fault);
-        let report = suite::run(&broken, &mut harness, &suite_config).await;
-        print(&format!("control {fault:?}"), &report);
-        let caught = fault.caught_in(&report);
+        if !fault.applies(&declared) {
+            println!("control {fault:?}: not applicable to these declarations");
+            controls.push(json!({"fault": format!("{fault:?}"), "applies": false}));
+            continue;
+        }
+        config.namespace = format!("{namespace}-c{index}");
+        let broken = Broken::new(adapter, fault);
+        let run = suite::run(&broken, harness, &config).await;
+        print(&format!("control {fault:?}"), &run);
+        let caught = fault.caught_in(&run);
         println!(
             "control {fault:?}: {} at {} ({:?})",
             if caught { "caught" } else { "NOT CAUGHT" },
@@ -79,22 +95,84 @@ async fn main() -> Result<()> {
         ok &= caught;
         controls.push(json!({
             "fault": format!("{fault:?}"),
+            "applies": true,
             "expected_failure": fault.caught_by(),
             "expected_cause": fault.cause(),
             "caught": caught,
-            "outcomes": report.outcomes,
+            "outcomes": run.outcomes,
         }));
     }
+    (ok, report, controls)
+}
 
-    let document = json!({"passed": ok, "adapter": adapter, "controls": controls});
-    std::fs::write(&out, format!("{:#}\n", document))?;
-    drop(harness);
+#[tokio::main]
+async fn main() -> Result<()> {
+    let arguments = arguments()?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
+    // Short, because a Unix socket path has to fit in about 100 bytes.
+    let directory = std::env::temp_dir().join(format!("obs-st-{}", std::process::id()));
+    let config = Config {
+        namespace: format!("s{}", now.as_secs()),
+        seed: 42,
+        // Inside Loki's 48h age limit.
+        time_base_ns: u64::try_from(now.as_nanos())? - 3_600_000_000_000,
+        settle_wait: Duration::from_secs(30),
+    };
+
+    let (mut ok, report, controls, proofs) = match arguments.store.as_str() {
+        "loki" => {
+            let loki_config = arguments.config.context(USAGE)?;
+            let mut harness =
+                LokiHarness::start(&arguments.binary, &loki_config, &directory).await?;
+            let loki = Loki::new(harness.socket());
+            let (ok, report, controls) = trial(&loki, &mut harness, config).await;
+            (ok, report, controls, Vec::new())
+        }
+        "clickhouse" => {
+            let mut server = ClickHouseServer::start(&arguments.binary, &directory).await?;
+            let adapter = server.adapter();
+            let (ok, report, controls) = trial(&adapter, &mut server, config).await;
+            println!("== clickhouse proofs");
+            let proofs = clickhouse_proofs::run(&mut server).await;
+            (ok, report, controls, proofs)
+        }
+        other => bail!("unknown store {other}; {USAGE}"),
+    };
+    for proof in &proofs {
+        let verdict = if proof.passed { "PASS" } else { "FAIL" };
+        println!("{verdict:<10} {:<24} {}", proof.name, proof.detail);
+        ok &= proof.passed;
+    }
+
+    let unverified: Vec<&str> = report
+        .outcomes
+        .iter()
+        .filter(|o| o.verdict == Verdict::Unverified)
+        .map(|o| o.check)
+        .collect();
+    let document = json!({
+        "accepted": ok,
+        "all_checks_passed": report.passed(),
+        "unverified": unverified,
+        "adapter": report,
+        "controls": controls,
+        "proofs": proofs,
+    });
+    std::fs::write(&arguments.out, format!("{:#}\n", document))?;
     ensure!(
         ok,
-        "failed; Loki's data and log are in {}",
+        "failed; the store's data and log are in {}",
         directory.display()
     );
     std::fs::remove_dir_all(&directory)?;
-    println!("passed; report in {}", out.display());
+    println!(
+        "accepted{}; report in {}",
+        if unverified.is_empty() {
+            String::new()
+        } else {
+            format!(" with UNVERIFIED {}", unverified.join(", "))
+        },
+        arguments.out.display()
+    );
     Ok(())
 }
