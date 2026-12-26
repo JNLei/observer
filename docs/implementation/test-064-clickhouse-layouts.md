@@ -10,15 +10,18 @@ Relates to: TEST-064, spec §28.3, ADR-019, ADR-020, REQ-026.
 
 Every answer in every measured pass matched the generator, including after
 batches were written twice. Figures below are p99 after the full merge unless
-said; 4M figures are medians of three, 32M figures are single runs.
+said; 4M figures are medians of three, 32M figures are single runs. "Read" and
+"MB read" are the query log's uncompressed bytes, not disk traffic.
 
 **Finding a trace**
 
 - An absent trace, or another tenant's, is cheapest with the lookup (L1, L3,
   L4): it stops at the lookup, about 1.3 to 1.8 ms at both 4M and 32M, 0.01 MB.
   Under L2 the Bloom filter's false positives are read: about 4 ms at 4M and 8.5
-  to 12 ms at 32M, where some 22 of the large tenant's granules pass a 1%
-  filter. At 0.1% that falls to about 2.5 granules, for an index 40% larger.
+  to 12 ms at 32M, where on average some 22 granules pass a 1% filter for an
+  absent trace (a mean over queries from all tenants, not a count for the large
+  tenant alone). At 0.1% that falls to about 2.5 granules, for an index 40%
+  larger.
 - A present trace is the lookup's weak case. It holds only times, so the row
   query reads every service's range in them: about 35 granules at 4M and 40 at
   32M, against 6 and 24 to 25 under L2. L2 was faster at 4M (14 against 17 ms
@@ -53,12 +56,18 @@ filters.
   and gain nothing.
 - With the codec fixed, run ID and, for spans, the all-service queries are
   about 1.7 to 2.3 times slower, and the spans rows table is 18% larger.
-- **At 32M the gaps widened.** L3 ran with a 10 GiB memory limit, after failing
-  at the 4 GiB that L1 and L2 passed under. Against L1:
-  - newest 100: about 10 times slower (154 against 16 ms for logs, 144 against
-    14 ms for spans);
-  - spans, all-service errors: 1,142 against 69 ms, reading 700 against 151 MB
-    (309 ms as loaded, so the full merge made it much slower);
+- **At 32M, after the full merge, the gaps widened.** L3 ran with a 10 GiB
+  memory limit, after failing at the 4 GiB that L1 and L2 passed under. Against
+  L1:
+  - newest 100: about 10 times slower **only after a full merge** (154 against
+    16 ms for logs, 144 against 14 ms for spans). As loaded it was about 2.8
+    times slower for logs (148 against 52 ms) and 4.3 times for spans (144
+    against 34 ms), and a running system does not see the fully merged state;
+  - spans, all-service errors: median 260 against 55 ms (as loaded 160 against
+    52), reading 700 against 151 MB. The p99, 1,142 against 69 ms (309 against
+    74 as loaded), is a tail figure that is not steady: an independent review
+    got 463 ms from 300 queries and 1,333 ms from a repeat of 1,000 (its runs
+    are not in `test-064/`). The cause was not explained;
   - spans, p95 by operation: 281 against 69 ms; a present trace: 31 against 15
     ms; logs body substring: 155 against 78 ms;
   - run ID: 1.7 times slower for logs, 3.6 times for spans;
@@ -72,8 +81,12 @@ filters.
 same and p99 differs by at most about 6 ms. Queries bounded by time across services read
 fewer rows, the one-service queries slightly more, and bulk write amplification
 is lower (4.0 against 4.7 for logs, 4.0 against 5.0 for spans). The larger gap
-in the main set is mostly the codec. So L3's slower queries come from its
-order, not from its partitions.
+in the main set is mostly the codec. So **at 4M rows** L3's slower queries come
+from its order, not from its partitions. L4 was not run at 32M, so this is not
+shown there, and partitions may add some tail latency at that size: in the
+independent review's one L4 spans run at 32M (300 queries, not in `test-064/`),
+p99 was 34 ms for newest 100 and 156 ms for error buckets, against L1's
+published 14 and 100 ms. That is far less than L3's 144 ms for newest 100.
 
 **The cost of collapsing copies on read** falls on queries that would otherwise
 not read `payload`. At 32M under L1, logs: 24-hour error counts 170 ms and 190
@@ -81,9 +94,9 @@ MB with the collapse, 6 ms and 6 MB without; newest 100, 16 ms against 7 ms.
 Spans p95 by operation: 69 ms and 107 MB against 11 ms and 10 MB. Trace reads
 cost the same either way. The server keeps no batch deduplication (the P2 slice
 3 finding), so this is the price of exact answers over replayed batches with
-this schema. Run ID under L1 was *slower* without the collapse at 32M (logs 634
-against 106 ms; L3 797 against 176 ms); the server chose another plan, which was
-not investigated.
+this schema. Some queries were *slower* without the collapse at 32M: run ID in
+logs (L1 634 against 106 ms; L3 797 against 176 ms) and L3's logs body search
+(520 against 155 ms). Why was not investigated.
 
 **Compression is chosen by part size** (section 3). It changed rows-table size
 by up to 50% and p99 by tens of per cent between layouts that differ only in
@@ -128,8 +141,11 @@ cells are kept as an extra point.
 
 - Apple M4, 4 performance and 6 efficiency cores, 16 GB RAM, internal SSD
   (APFS), macOS 15.6 (24G84), on mains power, `caffeinate -i`. No other worker
-  was running. The load average of 7 to 10 during the runs is the experiment's
-  own. Free disk stayed above 100 GiB.
+  was running. `runs.txt` records the load average at the start of each run: for
+  timed cells it was mostly 5 to 10, the experiment's own, and between 2.6 and
+  14 with one exception. The midnight kill runs raised it to 28 to 48, and the
+  next timed cell (logs L4, codec fixed, repeat 1) started at 42; its results
+  agree with that cell's other repeats. Free disk stayed above 100 GiB.
 - ClickHouse 26.12.7.8, the repository's pinned macOS arm64 binary (SHA-256
   `dc713c366a0a25bd…`), one server process on 127.0.0.1, memory limit 4 GiB,
   query log and part log on. Client and server share the machine.
@@ -183,7 +199,9 @@ fields, and the protobuf of the record as `payload`.
   ID and run ID. The trace lookups were repeated with the trace index rebuilt at
   0.001.
 - **L3:** partitioned by day, `ORDER BY (tenant, service, operation, time, trace
-  ID)` (logs: severity in place of operation), with L1's lookup.
+  ID)` (logs: severity in place of operation), with L1's lookup. It also sets
+  `allow_nullable_key = 1`, which no other layout does: some of its order
+  columns are nullable.
 - **L4:** L1 partitioned by day. L3 differed materially from L1, and L3 changes
   two things at once.
 
@@ -216,7 +234,8 @@ answer compared with the answer computed from the generator, which also warmed
 the server; then, only if all were right, the same queries were run again,
 closed loop, and timed (and checked again). Latency is measured at the client,
 and includes the lookup query, the row query and decoding. Rows and bytes read
-come from the query log of the timed pass; granules from
+come from the query log of the timed pass (bytes are uncompressed bytes read,
+not disk traffic); granules from
 `EXPLAIN json = 1, indexes = 1` of the first 50 queries of the class.
 
 A state is **as loaded** (merges quiet for 10 s, then stopped) or **after a full
@@ -244,7 +263,8 @@ more over the duplicates.
 
 Medians. In the upper table of each pair, the range of the repeats is in
 brackets where they differ; in the p99 table the brackets hold the as-loaded p99.
-p99 is nearest rank of 1,000, so it is the eleventh-slowest query. Every table,
+p99 is nearest rank of 1,000, so it is the eleventh-slowest query. "MB read" is
+uncompressed bytes from the query log, not disk traffic. Every table,
 including p50, rows read, granules, sizes as loaded, the Bloom filter at 0.1%
 and the collapse cost, is in `test-064/tables.md`.
 
