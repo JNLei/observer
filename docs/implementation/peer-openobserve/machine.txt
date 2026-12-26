@@ -1,0 +1,16 @@
+2026-12-26T18:12:14Z
+ProductName:		macOS
+ProductVersion:		15.6
+BuildVersion:		24G84
+Apple M4
+hw.ncpu: 10
+hw.perflevel0.physicalcpu: 4
+hw.perflevel1.physicalcpu: 6
+hw.memsize: 17179869184
+Now drawing from 'AC Power'
+/dev/disk3s5   228Gi    94Gi   105Gi    48%    1.1M  1.1G    0%   /System/Volumes/Data
+commit ce07073413059f3043498be50ed6f604e2427211
+arguments
+dc713c366a0a25bd8681b4fba41ec4ab4bb5dadf1532e42523f972e326d10100  benchmarks/ingest/bin/clickhouse
+0f47073b4623108da65bb78516227dbce8e63868dfcd660e945feab97cbd9bae  benchmarks/ingest/bin/openobserve
+3fd4a48a3ff19478477b1d6290c1e479747c57a8086ec2ac11d9db80f3285054  benchmarks/ingest/results/p2-slice7/run-1/storage-peer.bin

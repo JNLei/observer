@@ -1,0 +1,314 @@
+{
+  "alive_at_end": true,
+  "arm": "openobserve-sync",
+  "disk_kib_at_end": 37180,
+  "load_average_before": "{ 2.70 2.41 2.34 }",
+  "logs": {
+    "burst": {
+      "accepted_records": 8000,
+      "all_searchable_seconds_from_first_send": 0.890582166,
+      "failed_requests": 0,
+      "first_failures": [],
+      "processes": {
+        "generator": {
+          "cpu_seconds": 0.13,
+          "peak_rss_mib": 383
+        },
+        "openobserve": {
+          "cpu_seconds": 0.73,
+          "peak_rss_mib": 463
+        }
+      },
+      "refused_requests_by_status": {},
+      "rejected_records_in_200": 0,
+      "reply_ms": {
+        "max": 41.81,
+        "n": 400,
+        "p50": 15.99,
+        "p95": 29.78,
+        "p99": 34.05
+      },
+      "schedule_lag_ms": {
+        "max": 856.85,
+        "n": 400,
+        "p50": 391.74,
+        "p95": 806.7,
+        "p99": 840.23
+      },
+      "searchable_at_end": [
+        19000,
+        19000
+      ],
+      "send_seconds": 0.873375916
+    },
+    "steady": {
+      "accepted_records": 30000,
+      "all_searchable_seconds_after_last_reply": 0.019640458,
+      "failed_requests": 0,
+      "first_failures": [],
+      "processes": {
+        "generator": {
+          "cpu_seconds": 1.36,
+          "peak_rss_mib": 383
+        },
+        "openobserve": {
+          "cpu_seconds": 5.07,
+          "peak_rss_mib": 427
+        }
+      },
+      "refused_requests_by_status": {},
+      "rejected_records_in_200": 0,
+      "reply_ms": {
+        "max": 67.57,
+        "n": 1500,
+        "p50": 6.09,
+        "p95": 7.92,
+        "p99": 8.14
+      },
+      "sampled_batches_not_found": 0,
+      "schedule_lag_ms": {
+        "max": 4.02,
+        "n": 1500,
+        "p50": 3.33,
+        "p95": 3.58,
+        "p99": 3.92
+      },
+      "search_ms_from_send": {
+        "max": 80.52,
+        "n": 60,
+        "p50": 15.73,
+        "p95": 17.42,
+        "p99": 80.52
+      },
+      "searchable_at_end": [
+        15000,
+        15000
+      ],
+      "send_seconds": 59.969336417
+    },
+    "verification": {
+      "accepted_but_missing": 0,
+      "cross_tenant_rows": 0,
+      "duplicate_rows": 0,
+      "fields_not_exact": {
+        "attr.arr": {
+          "retyped": 38000
+        },
+        "attr.bytes": {
+          "retyped": 38000
+        },
+        "event_name": {
+          "absent": 38000
+        },
+        "flags": {
+          "absent": 38000
+        },
+        "observed_time_unix_nano": {
+          "absent": 38000
+        },
+        "resource.schema_url": {
+          "absent": 38000
+        },
+        "time_unix_nano": {
+          "reduced_precision": 37940,
+          "retyped": 60
+        }
+      },
+      "records_with_a_changed_value": 0,
+      "records_with_an_absent_field": 38000,
+      "rows_returned": 38000,
+      "unexpected_rows": 0,
+      "unique_searchable_identical_types_and_precision": 0,
+      "unique_searchable_records": 38000,
+      "unique_searchable_with_every_field_present_and_unchanged": 0
+    }
+  },
+  "settings": [
+    [
+      "ZO_DATA_DIR",
+      "/private/var/folders/9m/0mk_16cs57n1mmzxbmd58j2w0000gn/T/obs-peer-6776/t2-2-openobserve-sync/data/"
+    ],
+    [
+      "ZO_ROOT_USER_EMAIL",
+      "peer@example.test"
+    ],
+    [
+      "ZO_HTTP_ADDR",
+      "127.0.0.1"
+    ],
+    [
+      "ZO_HTTP_PORT",
+      "51300"
+    ],
+    [
+      "ZO_GRPC_ADDR",
+      "127.0.0.1"
+    ],
+    [
+      "ZO_GRPC_PORT",
+      "51301"
+    ],
+    [
+      "ZO_TELEMETRY",
+      "false"
+    ],
+    [
+      "ZO_MMDB_DISABLE_DOWNLOAD",
+      "true"
+    ],
+    [
+      "ZO_WAL_FSYNC_DISABLED",
+      "false"
+    ]
+  ],
+  "traces": {
+    "burst": {
+      "accepted_records": 8000,
+      "all_searchable_seconds_from_first_send": 1.769225916,
+      "failed_requests": 0,
+      "first_failures": [],
+      "processes": {
+        "generator": {
+          "cpu_seconds": 0.16,
+          "peak_rss_mib": 376
+        },
+        "openobserve": {
+          "cpu_seconds": 1.13,
+          "peak_rss_mib": 894
+        }
+      },
+      "refused_requests_by_status": {},
+      "rejected_records_in_200": 0,
+      "reply_ms": {
+        "max": 82.24,
+        "n": 400,
+        "p50": 31.73,
+        "p95": 59.26,
+        "p99": 74.32
+      },
+      "schedule_lag_ms": {
+        "max": 1722.21,
+        "n": 400,
+        "p50": 863.47,
+        "p95": 1635.53,
+        "p99": 1699.54
+      },
+      "searchable_at_end": [
+        19000,
+        19000
+      ],
+      "send_seconds": 1.750212625
+    },
+    "steady": {
+      "accepted_records": 30000,
+      "all_searchable_seconds_after_last_reply": 0.016411084,
+      "failed_requests": 0,
+      "first_failures": [],
+      "processes": {
+        "generator": {
+          "cpu_seconds": 1.29,
+          "peak_rss_mib": 384
+        },
+        "openobserve": {
+          "cpu_seconds": 6.3,
+          "peak_rss_mib": 875
+        }
+      },
+      "refused_requests_by_status": {},
+      "rejected_records_in_200": 0,
+      "reply_ms": {
+        "max": 35.71,
+        "n": 1500,
+        "p50": 10.81,
+        "p95": 12.11,
+        "p99": 13.1
+      },
+      "sampled_batches_not_found": 0,
+      "schedule_lag_ms": {
+        "max": 6.42,
+        "n": 1500,
+        "p50": 2.9,
+        "p95": 3.23,
+        "p99": 3.27
+      },
+      "search_ms_from_send": {
+        "max": 42.25,
+        "n": 60,
+        "p50": 21.92,
+        "p95": 24.12,
+        "p99": 42.25
+      },
+      "searchable_at_end": [
+        15000,
+        15000
+      ],
+      "send_seconds": 59.976320042
+    },
+    "verification": {
+      "accepted_but_missing": 0,
+      "cross_tenant_rows": 0,
+      "duplicate_rows": 0,
+      "fields_not_exact": {
+        "attr.arr": {
+          "retyped": 38000
+        },
+        "attr.bool": {
+          "retyped": 38000
+        },
+        "attr.bytes": {
+          "changed": 37672,
+          "retyped": 328
+        },
+        "attr.double": {
+          "retyped": 38000
+        },
+        "attr.int": {
+          "retyped": 38000
+        },
+        "attr.map.k.bool": {
+          "retyped": 38000
+        },
+        "attr.map.k.int": {
+          "retyped": 38000
+        },
+        "bench.seq": {
+          "retyped": 38000
+        },
+        "duration": {
+          "reduced_precision": 38000
+        },
+        "events.evt.seq": {
+          "retyped": 38000
+        },
+        "flags": {
+          "changed": 38000
+        },
+        "kind": {
+          "retyped": 38000
+        },
+        "resource.schema_url": {
+          "absent": 38000
+        },
+        "scope.name": {
+          "absent": 38000
+        },
+        "scope.version": {
+          "absent": 38000
+        },
+        "span.depth": {
+          "retyped": 38000
+        },
+        "trace_state": {
+          "absent": 38000
+        }
+      },
+      "records_with_a_changed_value": 38000,
+      "records_with_an_absent_field": 38000,
+      "rows_returned": 38000,
+      "unexpected_rows": 0,
+      "unique_searchable_identical_types_and_precision": 0,
+      "unique_searchable_records": 38000,
+      "unique_searchable_with_every_field_present_and_unchanged": 0
+    }
+  }
+}
