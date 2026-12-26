@@ -461,9 +461,9 @@ drained: a batch already sent into the blocked sink is retried only after the
   as partial; the marker moves to P3.
 * The crash matrix and real-store visibility are not covered. The owner accepted
   TEST-058, 060 and query visibility without every crash combination and on a
-  test destination (ADR-024, g); a real store comes in P2. Whether the deferred
-  crash work is a P1 requirement is [open](#crash-and-failure-injection-coverage).
-  D1 (#28) stays open.
+  test destination (ADR-024, g); a real store comes in P2. P1 closes without the
+  [deferred crash work](#crash-and-failure-injection-coverage) (ADR-024, i),
+  which is not done. D1 (#28) stays open.
 
 ## Commit truth (TEST-056)
 
@@ -488,9 +488,9 @@ Recorded with no pass or fail line (ADR-024, d). One serial run on 2026-12-25,
 373 s, not repeated. These are short closed-loop bursts, **not sustained rates**,
 and support no capacity or parity claim.
 
-**Open, awaiting the owner:** the spec row says "sustained". Approval d waives
-the pass line only, so whether these short bursts satisfy TEST-057 is not
-decided.
+**P1 exit decision (owner, 2026-12-25, ADR-024, j):** these labelled bursts, of
+1.6 to 9.2 seconds, are accepted as P1 evidence for TEST-057. The spec row says
+"sustained": no sustained rate was measured, and that wording is not passed.
 
 **Configuration.** Source `b9b85913267eb0f84aab60ddadc183943ec19ae7` (no product
 code differs from `ccf5660`). Apple M4, 10 CPUs, 16 GiB, macOS 15.6, loopback,
@@ -625,9 +625,13 @@ and live cross-process mutants (S7g, S7h). The runner's remaining controls, sink
 routes and outage actions are also not done. Disk-full on a real filesystem, power loss and node loss are
 untested.
 
-**What the approvals cover:** only item g of ADR-024 accepts missing crash
-combinations, and only for TEST-058, TEST-060 and query visibility. No approval
-covers the rest of this matrix.
+**What the approvals cover:** item g of ADR-024 accepts missing crash
+combinations for TEST-058, TEST-060 and query visibility. No other test-specific
+approval covers the rest of this matrix, apart from item i below.
 
-**Open, awaiting the owner:** whether the deferred crash-image capture, full
-fault matrix and live cross-process mutants are P1 exit requirements.
+**P1 exit decision (owner, 2026-12-25, ADR-024, i):** P1 closes without
+crash-state (crash-image) capture, exhaustive failure combinations and
+cross-process faults. The three remain deferred and not done. The evidence above
+shows recovery at the listed kill and fault points only, not for every
+combination, not from captured crash images and not under the deferred
+cross-process faults.

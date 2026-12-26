@@ -61,9 +61,10 @@ provisional decision, not an owner approval. TEST-056 is met except the clause
 that moves with TEST-063, with the limit that no kill lands inside a sync call.
 TEST-057 is recorded as short bursts. The TEST-062 run passed, including nonzero
 dropped counts and absent optional fields; resource and scope dropped counts are
-not compared. Open for the owner: whether short bursts satisfy TEST-057 ("sustained"
-in the spec row), and whether the deferred crash-image capture, full fault matrix
-and live cross-process mutants are P1 exit requirements.
+not compared. The owner accepted the bursts as P1 evidence for TEST-057, without
+a sustained-rate or parity claim, and closed P1's crash coverage without
+crash-state capture, exhaustive failure combinations and cross-process faults
+(ADR-024, i and j). Those three are deferred, not done.
 
 Moved out of P1, still required:
 
