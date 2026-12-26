@@ -1,0 +1,174 @@
+//! Runs the real Loki for the suite: a child process over a private directory,
+//! and a relay in front of its socket that can lose a write's reply.
+
+use crate::contract::StoreError;
+use crate::loki::exchange;
+use crate::suite::Harness;
+use anyhow::{bail, ensure, Context, Result};
+use bytes::Bytes;
+use http_body_util::Full;
+use hyper::Request;
+use std::fs::{DirBuilder, OpenOptions};
+use std::net::TcpListener;
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::task::JoinSet;
+use tokio::time::{sleep, Instant};
+
+const READY_WAIT: Duration = Duration::from_secs(75);
+
+pub struct LokiHarness {
+    binary: PathBuf,
+    config: PathBuf,
+    directory: PathBuf,
+    grpc_port: u16,
+    child: Option<Child>,
+    lose_reply: Arc<AtomicBool>,
+    _relay: JoinSet<()>,
+}
+
+/// Forward one connection. When armed and the request is a push, let Loki answer
+/// it and then hang up without passing the answer on.
+async fn relay(mut client: UnixStream, target: PathBuf, lose_reply: Arc<AtomicBool>) {
+    let Ok(mut store) = UnixStream::connect(target).await else {
+        return;
+    };
+    let mut first = vec![0; 64 * 1024];
+    let Ok(read) = client.read(&mut first).await else {
+        return;
+    };
+    let lose = first[..read].starts_with(b"POST ") && lose_reply.swap(false, Ordering::SeqCst);
+    if store.write_all(&first[..read]).await.is_err() {
+        return;
+    }
+    if !lose {
+        let _ = tokio::io::copy_bidirectional(&mut client, &mut store).await;
+        return;
+    }
+    let (mut request, _client) = client.split();
+    let (mut answer, mut upstream) = store.split();
+    let mut reply = [0; 512];
+    tokio::select! {
+        _ = answer.read(&mut reply) => {}
+        _ = async {
+            let _ = tokio::io::copy(&mut request, &mut upstream).await;
+            std::future::pending::<()>().await
+        } => {}
+    }
+}
+
+impl LokiHarness {
+    /// Start Loki in `directory`, which must be new and short enough for a Unix
+    /// socket path.
+    pub async fn start(binary: &Path, config: &Path, directory: &Path) -> Result<Self> {
+        // Loki takes the tenant from a header, so only this user may reach it.
+        DirBuilder::new()
+            .mode(0o700)
+            .create(directory)
+            .with_context(|| format!("creating {}", directory.display()))?;
+        let grpc_port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+        let lose_reply = Arc::new(AtomicBool::new(false));
+        let listener = UnixListener::bind(directory.join("relay"))?;
+        let mut tasks = JoinSet::new();
+        let target = directory.join("loki-http:0");
+        let armed = lose_reply.clone();
+        tasks.spawn(async move {
+            let mut connections = JoinSet::new();
+            while let Ok((client, _)) = listener.accept().await {
+                while connections.try_join_next().is_some() {}
+                connections.spawn(relay(client, target.clone(), armed.clone()));
+            }
+        });
+        let mut harness = LokiHarness {
+            binary: binary.canonicalize()?,
+            config: config.canonicalize()?,
+            directory: directory.to_owned(),
+            grpc_port,
+            child: None,
+            lose_reply,
+            _relay: tasks,
+        };
+        harness.spawn().await?;
+        Ok(harness)
+    }
+
+    /// The socket the adapter connects to.
+    pub fn socket(&self) -> PathBuf {
+        self.directory.join("relay")
+    }
+
+    async fn spawn(&mut self) -> Result<()> {
+        let socket = self.directory.join("loki-http:0");
+        if socket.exists() {
+            std::fs::remove_file(&socket)?;
+        }
+        let log = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.directory.join("loki.log"))?;
+        let child = Command::new(&self.binary)
+            .arg("-config.expand-env=true")
+            .arg(format!("-config.file={}", self.config.display()))
+            .current_dir(&self.directory)
+            .env_clear()
+            .env("TRIAL_DIR", &self.directory)
+            .env("LOKI_GRPC_PORT", self.grpc_port.to_string())
+            .env("GOMAXPROCS", "2")
+            .stdin(Stdio::null())
+            .stdout(log.try_clone()?)
+            .stderr(log)
+            .spawn()
+            .context("starting loki")?;
+        self.child = Some(child);
+        let deadline = Instant::now() + READY_WAIT;
+        loop {
+            let request = Request::builder()
+                .uri("/ready")
+                .header("host", "localhost")
+                .body(Full::<Bytes>::default())?;
+            match exchange(&socket, request).await {
+                Ok((200, _)) => return Ok(()),
+                Ok(_) | Err(StoreError::Unavailable(_) | StoreError::Indeterminate(_)) => {}
+                Err(error) => return Err(error.into()),
+            }
+            if let Some(status) = self.child.as_mut().and_then(|c| c.try_wait().transpose()) {
+                bail!("loki exited: {status:?}; see {}", self.directory.display());
+            }
+            ensure!(Instant::now() < deadline, "loki was not ready in time");
+            sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    fn kill(&mut self) -> Result<()> {
+        if let Some(mut child) = self.child.take() {
+            child.kill()?;
+            child.wait()?;
+        }
+        Ok(())
+    }
+}
+
+impl Harness for LokiHarness {
+    /// SIGKILL, then a new process over the same directory.
+    async fn restart(&mut self) -> Result<()> {
+        ensure!(self.child.is_some(), "loki is not running");
+        self.kill()?;
+        self.spawn().await
+    }
+
+    fn set_reply_loss(&mut self, on: bool) {
+        self.lose_reply.store(on, Ordering::SeqCst);
+    }
+}
+
+impl Drop for LokiHarness {
+    fn drop(&mut self) {
+        let _ = self.kill();
+    }
+}
