@@ -1,9 +1,15 @@
 # P1 evidence
 
-Two parts: the direct Collector comparison (TEST-059), and the
-[outage, isolation and duplicate scenarios](#outage-isolation-and-duplicates).
-Neither marks P1 complete: eight exit-criterion changes and the keep-or-drop
-decision on the owned log are still the owner's.
+The direct Collector comparison (TEST-059), the
+[outage, isolation and duplicate scenarios](#outage-isolation-and-duplicates),
+and records for [commit truth](#commit-truth-test-056),
+[throughput](#throughput-by-batch-size-and-tenant-count-test-057),
+[fidelity](#fidelity-for-logs-and-spans-test-062) and
+[crash coverage](#crash-and-failure-injection-coverage).
+Neither marks P1 complete. The owner approved changes to the P1 exit criteria on
+2026-12-25, and the project manager decided, provisionally and not as an owner
+approval, to keep the owned log. Both are recorded, with their limits, in
+[ADR-024](../adr/ADR-024-p1-exit-criteria.md).
 
 ## Direct Collector against Observer (TEST-059)
 
@@ -451,6 +457,181 @@ drained: a batch already sent into the blocked sink is retried only after the
   hang a request, so it adds little to the in-process TEST-066 evidence, and the
   shipped default still frees a slot on timeout.
 * TEST-061 is partial: `possible_retry` and its experiment do not exist, and
-  identical genuine logs were not part of these scenarios.
-* The crash matrix and real-store visibility are not covered. D1 (#28) stays
-  open.
+  identical genuine logs were not part of these scenarios. The owner accepted it
+  as partial; the marker moves to P3.
+* The crash matrix and real-store visibility are not covered. The owner accepted
+  TEST-058, 060 and query visibility without every crash combination and on a
+  test destination (ADR-024, g); a real store comes in P2. P1 closes without the
+  [deferred crash work](#crash-and-failure-injection-coverage) (ADR-024, i),
+  which is not done. D1 (#28) stays open.
+
+## Commit truth (TEST-056)
+
+Recorded 2026-12-25. All of these run in `scripts/check.sh`.
+
+| Evidence | What it shows |
+| --- | --- |
+| `backend/ingest-log/tests/crash.rs`, `sigkill_crash_recovery` (`failpoints`) | 200 SIGKILLs, 40 seeds at each of five pause points: before insert, after insert, before commit, after commit before the reply, and during checkpoint. Every acknowledged position is recovered byte-exact and no partial request is visible |
+| `backend/ingest-log/tests/fault.rs` (`failpoints`) | Injected commit and sync errors: no success is returned, and after a sync error the batch can be durable but unacknowledged |
+| `backend/observe/tests/durability.rs` | HTTP 200, then SIGKILL, then reopen recovers the logs and spans batches byte-exact; empty or rejected requests commit nothing |
+
+**Moved clause:** the kill between a detached payload write and the referencing
+commit, and dangling payload references, move with TEST-063 (ADR-024, a).
+Detached payloads are not implemented.
+
+**Limits:** the kills are pause points, not interruption inside a sync call; the
+receiver-side test kills only after the 200; power and disk loss are untested.
+
+## Throughput by batch size and tenant count (TEST-057)
+
+Recorded with no pass or fail line (ADR-024, d). One serial run on 2026-12-25,
+373 s, not repeated. These are short closed-loop bursts, **not sustained rates**,
+and support no capacity or parity claim.
+
+**P1 exit decision (owner, 2026-12-25, ADR-024, j):** these labelled bursts, of
+1.6 to 9.2 seconds, are accepted as P1 evidence for TEST-057. The spec row says
+"sustained": no sustained rate was measured, and that wording is not passed.
+
+**Configuration.** Source `b9b85913267eb0f84aab60ddadc183943ec19ae7` (no product
+code differs from `ccf5660`). Apple M4, 10 CPUs, 16 GiB, macOS 15.6, loopback,
+load average 1.8 to 2.5. Rust 1.100.0 release builds, Python 3.9.6.
+`observer-observe` SHA-256 `2db013d8eb8c3f6bd03577464643956ef38584a752c571f7ecba0300c283c7e1`,
+`p1-bench` `15456275928833ccde9ee946854e92fac4236c8d760ba33fe1a266defd43ca17`.
+Default limits, redaction on, full capture, identity stamps, synthetic span
+window, synthetic SQLite sink, seed 42, `--plain-body=true`, gzip. Four requests
+in flight in total, split evenly over the tenants. 2,000 records at batch 1,
+otherwise 8,000, divided over the tenants; one signal per cell.
+
+**How to run it.** `benchmarks/ingest/p1/matrix.py` chooses the batch size and
+tenant names (by setting `compare.TENANTS`) and calls the committed binaries and
+`compare.py` functions:
+
+```sh
+cargo build --release --locked -p p1-bench -p observer-observe
+OUT=$(mktemp -d "$PWD/benchmarks/ingest/results/t057.XXXXXX")
+cc -dynamiclib -O2 -Wall -Werror -o "$OUT/synccount.dylib" benchmarks/ingest/p1/synccount.c
+python3 -I benchmarks/ingest/p1/matrix.py "$PWD" "$OUT"
+```
+
+The full-sync column is not in `result.json`: it is the first native-endian
+64-bit integer of each cell's `syncs.bin`. Those files were not kept with the
+result, so the column below cannot be checked against the original run.
+
+The table was measured with the driver before it was committed (SHA-256
+`27752cb257bc305dd3352a8aa531957a8a8a443edeac95fd428904ee95ca7915`). The
+committed file differs only in its docstring. The run was not repeated, and
+`p1-bench` has since gained the opt-in sparse corpus, which this matrix does not
+use. The measured `result.json`, SHA-256
+`539a49d8e0932819705566fa6854083e325124818ef9d9a2cac8a75cf4db682f`, is kept
+git-ignored in `benchmarks/ingest/results/t057.szxbOW/`.
+
+Rates count acknowledged records from first send to last reply; MB/s is
+uncompressed OTLP protobuf. Full syncs are for the whole Observer process,
+including setup, settlement and maintenance.
+
+| signal | batch | tenants | requests | records/s | MB/s | ACK p50/p95/p99/max, ms | burst, s | full syncs |
+|---|---|---|---|---|---|---|---|---|
+| logs | 1 | 1 | 2000 | 264 | 0.77 | 14.2/16.6/18.2/38.5 | 7.59 | 2538 |
+| logs | 1 | 2 | 2000 | 241 | 0.71 | 14.8/23.5/29.6/47.8 | 8.29 | 2557 |
+| logs | 1 | 4 | 2000 | 222 | 0.65 | 15.8/26.7/35.2/55.4 | 9.02 | 2554 |
+| logs | 20 | 1 | 400 | 4,254 | 11.98 | 16.9/22.0/60.4/63.6 | 1.88 | 535 |
+| logs | 20 | 2 | 400 | 3,678 | 10.36 | 19.5/31.9/62.0/63.9 | 2.17 | 541 |
+| logs | 20 | 4 | 400 | 3,492 | 9.84 | 19.8/29.4/65.5/74.6 | 2.29 | 540 |
+| logs | 100 | 1 | 80 | refused, all 413 | - | - | - | 14 |
+| logs | 100 | 2 | 80 | refused, all 413 | - | - | - | 14 |
+| logs | 100 | 4 | 80 | refused, all 413 | - | - | - | 14 |
+| traces | 1 | 1 | 2000 | 270 | 0.21 | 13.8/16.5/21.2/36.6 | 7.41 | 2536 |
+| traces | 1 | 2 | 2000 | 245 | 0.19 | 14.7/23.5/27.7/41.7 | 8.18 | 2549 |
+| traces | 1 | 4 | 2000 | 217 | 0.17 | 15.8/27.9/36.0/45.2 | 9.22 | 2551 |
+| traces | 10 | 1 | 800 | 2,622 | 1.75 | 14.5/17.5/19.2/41.6 | 3.05 | 1029 |
+| traces | 10 | 2 | 800 | 2,248 | 1.50 | 15.7/26.6/29.4/50.7 | 3.56 | 1046 |
+| traces | 10 | 4 | 800 | 2,056 | 1.37 | 16.6/29.2/37.3/43.3 | 3.89 | 1048 |
+| traces | 20 | 1 | 400 | 5,005 | 3.30 | 15.3/18.7/21.5/39.7 | 1.6 | 520 |
+| traces | 20 | 2 | 400 | 4,276 | 2.82 | 16.1/28.1/31.1/46.5 | 1.87 | 531 |
+| traces | 20 | 4 | 400 | 4,033 | 2.65 | 16.8/28.3/39.4/56.8 | 1.98 | 527 |
+
+Every accepted cell drained to the sink and reconciled with no findings. Log
+batches of 100 were refused with 413 under the default decode limits, so no rate
+exists for them. A 413 cell commits nothing and shows 14 full syncs, the setup
+baseline.
+
+**Not covered:** sustained load with a stable backlog, more than four tenants,
+mixed signals, compaction, repeats, and Linux.
+
+## Fidelity for logs and spans (TEST-062)
+
+One run of `scripts/bench-b.sh` on 2026-12-25 at
+`dd5ee08102af1041ef77cf93c5be1cfdc30e1928` (clean tree, seed 42, 100 records per
+tenant and signal, batches of 20; no file under `backend/` differs from
+`ccf5660`): exit 0. `observer-observe` SHA-256
+`2db013d8eb8c3f6bd03577464643956ef38584a752c571f7ecba0300c283c7e1`, `p1-bench`
+`2b2e336a27233f343de85d0fcd36f9288f93537a3807a910f49f90a82ed4a9c9`,
+`result.json` `0eeef76eb13cd37c48fb6ed4a086a9b5e10904e9677e82306eeedc18c37adff4`
+(`benchmarks/ingest/results/b.mNrAbQ/`, git-ignored).
+
+The logs, spans and mixed trials delivered 200, 200 and 400 records, the
+sparse-field trial 400 and the blocked-sink trial 100, each compared field by
+field with the generated record and clean. The revoke trial passed by
+withholding the revoked tenant's 100 records.
+
+The base fixture covers string, boolean, integer, double, bytes, array and map
+values, trace and span IDs, 32-bit flags, events including exceptions, links,
+status, trace state and parents. The sparse-field trial (`--sparse-fields=true`)
+adds:
+
+* nonzero dropped attribute counts on logs, spans, events and links, and nonzero
+  dropped event and link counts;
+* logs with no body, severity or event name, and logs with no trace or span ID,
+  flags or observed time;
+* spans with no status or trace state, and spans with no events, links or flags.
+
+**Negative control.** The same trial edits ten records in a copy of the sink
+database, losing a nonzero count or inventing an absent value, and requires the
+reconciler to flag exactly those ten. It did. A unit test
+(`a_lost_or_invented_sparse_field_is_corruption`) repeats the check in
+`scripts/check.sh`; `bench-b.sh` itself is not part of that script.
+
+**Not covered:**
+
+* Resource and scope dropped counts, and absent resource or scope: the fixture
+  sends neither variation and the comparison omits those counts.
+* Proto3 scalar fields that are unset cannot be told from zero values.
+* Redaction was off (`OBSERVE_NO_REDACT`), so this is full-capture fidelity.
+* Metric buckets, resets and exemplars, which are P4.
+
+## Crash and failure-injection coverage
+
+For the restart and recovery paths in #16. Recorded from existing tests.
+
+**Covered in-process or with owned child processes** (in `scripts/check.sh`):
+
+* ingest log: the SIGKILLs above, plus seeded kills during out-of-order
+  settlement and attempt-intent writes (`crash.rs`), crash during schema
+  migration (`migration.rs`), and injected commit and sync faults (`fault.rs`);
+* consumer: real kills after intent before send, after send, after commit before
+  settle, and during reconciliation, plus sink restart and settle faults
+  (`attempt_restart.rs`); outage, revocation and restart replay (`consumer.rs`).
+
+**Covered across processes, with the real Observer binary:**
+
+* in `scripts/check.sh`: SIGKILL mid-drain with a sparse backlog
+  (`d2_intra_tenant_sparse_sigkill_reopens_and_reconciles` in `consumer.rs`) and
+  SIGKILL after the 200 (`durability.rs`);
+* outside it: SIGKILL with the sink blocked (`bench-b.sh`, `bench-compare.sh`).
+
+**Deferred, not run:** the scenario runner's SIGKILL, sink-restart and failpoint
+trials with crash-image capture (S7d2), and the closeout plan's full fault matrix
+and live cross-process mutants (S7g, S7h). The runner's remaining controls, sink
+routes and outage actions are also not done. Disk-full on a real filesystem, power loss and node loss are
+untested.
+
+**What the approvals cover:** item g of ADR-024 accepts missing crash
+combinations for TEST-058, TEST-060 and query visibility. No other test-specific
+approval covers the rest of this matrix, apart from item i below.
+
+**P1 exit decision (owner, 2026-12-25, ADR-024, i):** P1 closes without
+crash-state (crash-image) capture, exhaustive failure combinations and
+cross-process faults. The three remain deferred and not done. The evidence above
+shows recovery at the listed kill and fault points only, not for every
+combination, not from captured crash images and not under the deferred
+cross-process faults.

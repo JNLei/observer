@@ -10,6 +10,9 @@ Trials:
   1. smoke (fidelity): two tenants x {logs, traces, mixed}, full capture, no
      redaction, synthetic span window. Verifies typed fidelity, scope, parentage
      and duplicate detection via a clean reconcile.
+  1b. sparse fields: the same for both signals with nonzero dropped counts and
+     absent optional fields, then a negative control that edits a copy of the
+     sink database and requires the reconcile to flag exactly those records.
   2. blocked-sink: block the sink, ingest (local ACK), SIGKILL the observe
      child, restart it offline, unblock, drain, reconcile clean.
   3. revoke-while-blocked: block the sink, ingest, revoke the credential, then
@@ -34,6 +37,50 @@ import time
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
+
+# (signal, seq, path under the stored record, value sent, wrong value). Each
+# edits tenant a's copy: nonzero counts are lost, absent values are invented.
+SPARSE_EDITS = (
+    ("logs", 1, ("dropped_attributes_count",), 3, 0),
+    ("logs", 2, ("body",), {"empty": True}, {"stringValue": ""}),
+    ("logs", 3, ("observed_time_unix_nano",), 0, 1),
+    ("logs", 4, ("dropped_attributes_count",), 0, 1),
+    ("traces", 1, ("dropped_events_count",), 2, 0),
+    ("traces", 2, ("status",), None, {"message": "", "code": 0}),
+    ("traces", 5, ("events", 0, "dropped_attributes_count"), 4, 0),
+    ("traces", 9, ("links", 0, "dropped_attributes_count"), 5, 0),
+    ("traces", 13, ("dropped_links_count",), 1, 0),
+    ("traces", 17, ("dropped_attributes_count",), 3, 0),
+)
+
+
+def plant_sparse_errors(sink_db, copy):
+    """Copy the sink database and apply SPARSE_EDITS. Returns the edited keys."""
+    source, target = sqlite3.connect(str(sink_db)), sqlite3.connect(str(copy))
+    keys = []
+    try:
+        source.backup(target)
+        for sig, seq, path, sent, wrong in SPARSE_EDITS:
+            where = ("a", sig, seq)
+            rows = target.execute("SELECT content FROM deliveries"
+                                  " WHERE tenant=? AND signal=? AND seq=?", where).fetchall()
+            assert len(rows) == 1, f"one delivery of {where}"
+            content = json.loads(rows[0][0])
+            node = content["record"]
+            for step in path[:-1]:
+                node = node[step]
+            assert node[path[-1]] == sent, f"{where} {path}: {node[path[-1]]!r}"
+            node[path[-1]] = wrong
+            target.execute("UPDATE deliveries SET content=?"
+                           " WHERE tenant=? AND signal=? AND seq=?",
+                           (json.dumps(content),) + where)
+            keys.append(f"a/{sig}/{seq}")
+        target.commit()
+    finally:
+        source.close()
+        target.close()
+    return sorted(keys)
+
 
 # Any of these findings is a hard (non-clean) verdict.
 HARD_FINDINGS = ("acked_missing", "acked_discarded", "rejected_present",
@@ -218,18 +265,19 @@ class ArmB:
 
     # -- generator + reconcile ----------------------------------------------
 
-    def run_gen(self, run_id, seed, tenant, signal, records, batch, port, ledger, token):
+    def run_gen(self, run_id, seed, tenant, signal, records, batch, port, ledger, token,
+                corpus=()):
         argv = [self.p1, "gen", "--run", run_id, "--seed", str(seed), "--arm", "b",
                 "--tenant", tenant, "--signal", signal, "--records", str(records),
                 "--batch", str(batch), "--endpoint", f"http://127.0.0.1:{port}",
                 "--ledger", str(ledger), "--concurrency", "4", "--gzip=true",
-                "--token", token]
+                "--token", token, *corpus]
         subprocess.run(argv, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                        timeout=300)
 
-    def reconcile(self, seed, run_id, ledgers, sink_db, out, arm="b-stamped"):
+    def reconcile(self, seed, run_id, ledgers, sink_db, out, arm="b-stamped", corpus=()):
         argv = [self.p1, "reconcile", "--seed", str(seed), "--arm", arm, "--run", run_id,
-                "--db", str(sink_db), "--output", str(out)]
+                "--db", str(sink_db), "--output", str(out), *corpus]
         for l in ledgers:
             argv += ["--ledger", str(l)]
         subprocess.run(argv, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -284,8 +332,9 @@ def run(args):
         print(f"{name}: ok={run.get('ok')} clean={run.get('clean', 'n/a')}", flush=True)
 
     # --- 1. smoke (fidelity) ------------------------------------------------
-    for signals in (["logs"], ["traces"], ["logs", "traces"]):
-        name = "mixed" if len(signals) == 2 else signals[0]
+    for name, signals, corpus in (("logs", ["logs"], ()), ("traces", ["traces"], ()),
+                                  ("mixed", ["logs", "traces"], ()),
+                                  ("sparse", ["logs", "traces"], ("--sparse-fields=true",))):
         trial_dir = Path(tempfile.mkdtemp(prefix=f"p1b-{name}-", dir=out_dir))
         run_id = f"b-{args.seed}-{secrets.token_hex(4)}"
         state_dir = trial_dir / "state"
@@ -293,7 +342,7 @@ def run(args):
         ports = free_ports(2)  # observe, sink; + control
         obs_port, sink_port = ports
         ctrl_port = free_ports(1)[0]
-        run = {"trial": "smoke", "signals": signals, "run_id": run_id, "dir": str(trial_dir)}
+        run = {"trial": "sparse-fields" if corpus else "smoke", "signals": signals, "run_id": run_id, "dir": str(trial_dir)}
         sink = observe = None
         ledgers = []
         try:
@@ -309,15 +358,23 @@ def run(args):
                 for sig in signals:
                     ledger = trial_dir / f"ledger-{t}-{sig}.jsonl"
                     ab.run_gen(run_id, args.seed, t, sig, args.records, args.batch,
-                               obs_port, ledger, creds[t][0])
+                               obs_port, ledger, creds[t][0], corpus=corpus)
                     ledgers.append(ledger)
             expected = args.records * 2 * len(signals)
             counts = ab.drain(ctrl_port, expected)
             verdict = ab.reconcile(args.seed, run_id, ledgers, sink_db,
-                                   trial_dir / "verdict.json")
+                                   trial_dir / "verdict.json", corpus=corpus)
             clean = ab.clean(verdict)
             ok = clean and verdict["unique_delivered_count"] == expected \
                 and verdict["ledger_outcomes"].get("success", 0) > 0
+            if corpus:
+                copy = trial_dir / "sink-planted.db"
+                planted = plant_sparse_errors(sink_db, copy)
+                caught = ab.reconcile(args.seed, run_id, ledgers, copy,
+                                      trial_dir / "verdict-planted.json",
+                                      corpus=corpus)["corrupt"]
+                run.update(planted=planted, planted_flagged=sorted(caught))
+                ok = ok and sorted(caught) == planted
             run.update(ok=ok, clean=clean, verdict=verdict, sink_counts=counts)
             if not ok:
                 failed = True
