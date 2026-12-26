@@ -7,6 +7,7 @@ import tarfile
 import tempfile
 import unittest
 from unittest import mock
+import zipfile
 
 PATH = Path(__file__).resolve().parents[1] / "otlp/fetch_tools.py"
 spec = importlib.util.spec_from_file_location("fetch_tools", PATH)
@@ -143,6 +144,61 @@ class VictoriaTracesPin(unittest.TestCase):
                 _, left, error = self.install(**wrong)
                 self.assertEqual(left, [])
                 self.assertIn(message, error)
+
+
+class OpenObservePin(unittest.TestCase):
+    """Offline: the artifact download is faked. Nothing here is executed."""
+
+    def install(self, tampered=None):
+        """Run the installer with one layer altered; return what was left."""
+        def packed(name, data):
+            buffer = io.BytesIO()
+            if name.endswith(".zip"):
+                with zipfile.ZipFile(buffer, "w") as bundle:
+                    bundle.writestr(fetch_tools.OPENOBSERVE_TAR, data)
+            else:
+                with tarfile.open(fileobj=buffer, mode="w:gz") as bundle:
+                    info = tarfile.TarInfo(name)
+                    info.size = len(data)
+                    bundle.addfile(info, io.BytesIO(data))
+            return buffer.getvalue()
+
+        tarball = packed("openobserve", b"server")
+        artifact = packed("artifact.zip", tarball)
+        digests = {
+            "OPENOBSERVE_SHA256": artifact,
+            "OPENOBSERVE_TAR_SHA256": tarball,
+            "OPENOBSERVE_EXEC_SHA256": b"server",
+        }
+        digests = {name: hashlib.sha256(data).hexdigest() for name, data in digests.items()}
+        if tampered:
+            digests[tampered] = "0" * 64
+
+        def fetch(api_path, output):
+            self.assertEqual(api_path, fetch_tools.OPENOBSERVE_ARTIFACT)
+            output.write(artifact)
+
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.multiple(fetch_tools, BIN=Path(d), fetch_artifact=fetch, **digests), \
+                contextlib.redirect_stdout(io.StringIO()):
+            try:
+                fetch_tools.install_openobserve()
+                error = None
+            except ValueError as raised:
+                error = str(raised)
+            left = sorted(p.name for p in Path(d).iterdir())
+        return left, error
+
+    def test_a_verified_artifact_is_installed(self):
+        self.assertEqual(self.install(), (["openobserve", "openobserve.sha256"], None))
+
+    def test_a_mismatch_at_any_layer_installs_nothing(self):
+        for name in ("OPENOBSERVE_SHA256", "OPENOBSERVE_TAR_SHA256",
+                     "OPENOBSERVE_EXEC_SHA256"):
+            with self.subTest(name):
+                left, error = self.install(tampered=name)
+                self.assertEqual(left, [])
+                self.assertIn("digest mismatch", error)
 
 
 if __name__ == "__main__":
