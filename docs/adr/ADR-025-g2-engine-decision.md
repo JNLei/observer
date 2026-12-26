@@ -24,27 +24,45 @@ The evidence, its limits and the options are in the
 
 ## Proposed decision
 
-Select no engine yet. Keep the adapter contract, and treat every store as a
-trial candidate. This records the present state and needs the owner's answer;
-it supersedes nothing.
+Answer **select none** to each of G2-L, G2-S and G2-M, the same default as the
+[evidence pack](../implementation/p2-g2-evidence.md#choices-for-the-owner).
+Accepting this defers the engine choice and supersedes nothing. **G2 stays
+open**: it does not meet the P2 exit "G2 decided by the owner and recorded in an
+ADR", and P2 does not complete under the current scope.
 
-## Owner choices
+For metrics, G2 is a P2 exit (spec §31.2, §31.3) while metrics evidence is
+planned in P4, so waiting keeps G2 and P2 open until then, unless evidence is
+gathered earlier or the owner approves a change to the exit. Spec §30.2 and
+[ADR-022](ADR-022-peer-matching-gate.md) place the metrics peer choice at G2,
+separate from the later G4 gate before a scored run. Any move or split is a
+proposal needing owner approval; this ADR makes none and changes no exit
+criterion.
 
-Numbers refer to
+## Owner answers
+
+IDs, options and defaults are in
 [Choices for the owner](../implementation/p2-g2-evidence.md#choices-for-the-owner).
 All are unanswered.
 
-| # | Question | Owner's answer |
+### Engine decisions (G2)
+
+| ID | Signal | Owner's answer |
 | --- | --- | --- |
-| 1 | Logs engine | — |
-| 2 | Spans engine | — |
-| 3 | Metrics engine | — |
-| 4 | Metrics peer for P4 | — |
-| 5 | Durability bar before a selection | — |
-| 6 | Qualified TEST-011 for the P2 exit | — |
-| 7 | Next ClickHouse layout evidence | — |
-| 8 | License review scope | — |
-| 9 | OpenObserve peer pin | — |
+| G2-L | Logs | — |
+| G2-S | Spans | — |
+| G2-M | Metrics | — |
+
+### Follow-ups (none decides an engine)
+
+| ID | Question | Owner's answer |
+| --- | --- | --- |
+| F1 | Metrics within the P2 exit (process) | — |
+| F2 | When the metrics peer is named (peer) | — |
+| F3 | OpenObserve artifact expiry (peer) | — |
+| F4 | Durability bar before a selection (evidence) | — |
+| F5 | Next ClickHouse layout evidence (evidence) | — |
+| F6 | Qualified TEST-011 for the P2 exit (process) | — |
+| F7 | License review scope (license) | — |
 
 ## Consequences while open
 

@@ -62,7 +62,8 @@ Risks and limits:
   rollup, would count replays twice. One server process serves both signals, so
   memory, merges and disk are shared although databases, pools and users are
   separate. Tenant separation is the adapter's; a reader user can read every
-  tenant of its signal.
+  tenant of its signal. Collapsing replays on read adds query cost (see
+  TEST-064 below).
 - **Loki scope:** logs only. Unpromoted attributes cannot be searched in this
   layout; a line over 256 KiB (about 190 KB of record) is refused while the
   rest of its batch is stored; a page over about 16 MiB fails
@@ -121,7 +122,7 @@ severity before time, plus the lookup.
 | **Server memory cap** | **4 GiB** | **4 GiB** | **10 GiB (failed at 4 GiB)** |
 | Newest 100 of a service | 16 / 14 | 17 / 12 | 154 / 144 |
 | 24 h error counts by bucket | 170 / 100 | 168 / 101 | 18 / 126 |
-| Present trace | 16 / 15 | 21 / 19 | 21 / 31 |
+| Present trace | 15 / 15 | 21 / 19 | 21 / 31 |
 | Absent trace | 1.8 / 1.7 | 11.8 / 12.1 | 1.7 / 1.5 |
 | Run ID over 7 days | 106 / 99 | 46 / 41 | 176 / 360 |
 | All-service errors, 1 h | 81 / 69 | 81 / 69 | 77 / 1,142 (unsteady tail) |
@@ -133,7 +134,15 @@ severity before time, plus the lookup.
 
 - **The memory caps are unmatched.** L3's 32M figures are not comparable with
   L1 and L2 on equal resources, and no layout's minimum memory was measured.
-- L4 (L1 with daily partitions) ran only at 4M rows.
+- L4 (L1 with daily partitions) has published results only at 4M rows. [T]
+  also cites one unpublished independent-review run of L4 spans at 32M (300
+  queries, not in `test-064/`); it is not used here.
+- The table omits bytes scanned, one of TEST-064's named measures. [T §5] has
+  it as uncompressed bytes from the query log, not disk traffic.
+- Every timed query collapses replayed copies on read, which has a cost. Under
+  L1 at 32M, logs 24 h error counts took 170 ms with the collapse and 6 ms
+  without; newest 100 took 16 and 7 ms; spans p95 by operation 69 and 11 ms
+  [T §1].
 - The full report adds: L3's newest-100 gap is smaller as loaded (about 2.8 to
   4.3 times L1) than after the full merge; compression depends on part size.
 - No cold reads, concurrent ingest, late data, deletion or retention.
@@ -215,19 +224,50 @@ a metrics peer to be chosen at G2; this pack gives no basis for that choice.
 | TEST-038 (Rust/Go gate) | **NOT RUN; a separate, unresolved P2 exit** that no G2 choice closes |
 | TEST-067 | NOT RUN; G4 precedes the first scored peer run |
 | M3 authorization | **required before production integration**; all adapters are trial code |
+| Owned ingest log | kept provisionally by the project manager, not the owner ([ADR-024](../adr/ADR-024-p1-exit-criteria.md) Part 2), to be revisited when a real store exists in P2; not revisited here. ADR-017 stays PROPOSED; G1a and G1b stay open |
 
 ## Choices for the owner
 
-Each default is a process recommendation. None picks an engine.
+All are unanswered. Engine decisions come first; the follow-ups below them are
+separate and none of them decides an engine.
 
-| # | Question | Options | Recommended default and why |
+### Engine decisions (G2)
+
+Choose exactly one option per signal. The recommended default is **select none**
+for all three.
+
+| ID | Signal | Options (exactly one) | Recommended default and why |
 | --- | --- | --- | --- |
-| 1 | Logs engine | (a) keep open and name further evidence; (b) keep ClickHouse and/or Loki, or add OpenObserve, as trial candidates only; (c) select one now, accepting the gaps above | (a): no license review, durability unverified or absent, no matched comparison |
-| 2 | Spans engine | (a) keep open; (b) keep ClickHouse and/or VictoriaTraces as trial candidates only; (c) select one now, accepting the gaps | (a): same gaps, and VictoriaTraces has no viable durable write path shown |
-| 3 | Metrics engine | (a) defer to P4 evidence; (b) name candidates to prototype now; (c) select now | (a) or (b): there is no evidence, so (c) is unsupported |
-| 4 | Metrics peer for P4 | (a) decide with G4; (b) name it now | (a): it must be pinned before a scored run, not before |
-| 5 | Durability bar before a selection | (a) require demonstrated sync-before-ack and a declared failure scope; (b) accept "configured, unverified" with the scope written down | (a): no store's power-loss behaviour is known |
-| 6 | Does qualified TEST-011 satisfy the P2 exit? | (a) no; (b) yes for logs only; (c) yes for logs and spans, recording the barrier and durability limits | (a) until a non-trial spans write path or another spans adapter passes, and the meaning of TEST-011 is settled |
-| 7 | Next ClickHouse layout evidence, if it stays a candidate | (a) put L1 and L2, each with and without daily partitions, in the adapter and run suite, recovery and matched-memory timings; (b) a narrower set; (c) none yet | (a): joins the layout and adapter evidence; retention needs decide whether partitions matter |
-| 8 | License review | (a) record Loki and VictoriaTraces licenses and review all candidates before any selection; (b) review only a shortlist | (a): G2 names license review, and two licenses are unrecorded |
-| 9 | OpenObserve peer pin | (a) keep a verified copy before 2027-03-23; (b) re-pin later at G4 | (b) is enough if this run need not be reproduced; otherwise (a) |
+| G2-L | Logs | select none now; select ClickHouse; select Loki; select OpenObserve (no adapter evidence) | **select none**: no license review, durability unverified or absent, no matched comparison |
+| G2-S | Spans | select none now; select ClickHouse; select VictoriaTraces; select OpenObserve (no adapter evidence) | **select none**: same gaps, and VictoriaTraces has no viable durable write path shown |
+| G2-M | Metrics | select none now; select an existing Prometheus-compatible engine (to be named); select a columnar store | **select none**: there is no evidence |
+
+Selecting an engine now would accept the gaps in this pack. ADR-020's candidates
+remain trial candidates under any "select none".
+
+### What "select none" means
+
+- **It defers the decision. G2 stays open.** It does not satisfy issue #18's
+  exit "G2 decided by the owner and recorded in an ADR", so under the current
+  scope P2 does not complete.
+- **Metrics has a timing consequence.** G2 covers log, span *and* metric engines
+  (spec §31.3) and is a P2 exit (§31.2). Metrics evidence (TEST-045, TEST-062
+  metrics) is planned in P4. Waiting for it therefore keeps G2 and P2 from
+  closing before P4, unless metrics evidence is gathered earlier or the owner
+  approves a change to the exit (F1).
+
+### Follow-ups
+
+F1 and F2 include possible changes to phase scope or exits. Any move or split is
+a **proposal needing owner approval**. This patch supersedes nothing and changes
+no exit criterion.
+
+| ID | Kind | Question | Options | Recommended default and why |
+| --- | --- | --- | --- | --- |
+| F1 | Process | How to handle metrics within the P2 exit? | (a) leave scope as is, so G2 and P2 wait; (b) gather metrics evidence in P2; (c) propose splitting G2 by signal or moving metrics out of the P2 exit | (a) until the owner approves (b) or (c): it changes nothing, at the cost above |
+| F2 | Peer | When is the metrics peer named? Spec §30.2 and [ADR-022](../adr/ADR-022-peer-matching-gate.md) place the choice at G2; G4 is the later gate for pinned versions, machine and latency objectives before a scored run | (a) keep it at G2; (b) name it now, ahead of G2; (c) propose moving it to G4 | (a): follows the spec; unnamed while G2-M is open. No basis for a name today |
+| F3 | Peer | OpenObserve artifact expiry (2027-03-23) | (a) keep a verified copy; (b) re-pin at G4 | (b) if this run need not be reproduced, otherwise (a) |
+| F4 | Evidence | Durability bar before a selection | (a) require demonstrated sync-before-ack and a declared failure scope; (b) accept "configured, unverified" with the scope written down | (a): no store's power-loss behaviour is known |
+| F5 | Evidence | Next ClickHouse layout evidence | (a) put L1 and L2, each with and without daily partitions, in the adapter and run suite, recovery and matched-memory timings; (b) a narrower set; (c) none yet | (a): joins the layout and adapter evidence; retention needs decide whether partitions matter |
+| F6 | Process | Does qualified TEST-011 satisfy the P2 exit? | (a) no; (b) yes for logs only; (c) yes for logs and spans, recording the barrier and durability limits | (a) until a non-trial spans write path or another spans adapter passes, and the meaning of TEST-011 is settled |
+| F7 | License | Scope of the license review | (a) record Loki and VictoriaTraces licenses and review all candidates before any selection; (b) review only a shortlist | (a): G2 names license review, and two licenses are unrecorded |
