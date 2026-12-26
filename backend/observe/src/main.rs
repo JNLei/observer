@@ -5,13 +5,13 @@
 //! intake loop, and `recover-owner` re-publishes a fresh bootstrap token for
 //! local owner recovery. Bind is loopback-only.
 
-use std::{
-    env, fs::OpenOptions, net::SocketAddr, os::unix::fs::OpenOptionsExt, path::PathBuf, sync::Arc,
-};
+use std::{env, net::SocketAddr, path::PathBuf, sync::Arc};
 
 use observer_observe::{
-    authority::Authority, build_runtime, capture::RedactionConfig, consumer, ingest, Config, Error,
-    Result, VisibilityContract,
+    authority::{lock_server, Authority},
+    build_runtime,
+    capture::RedactionConfig,
+    consumer, ingest, Config, Error, Result, VisibilityContract,
 };
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -39,13 +39,7 @@ fn run() -> Result<()> {
     }
     // Single-server instance lock: the ingest logs also take an exclusive
     // process lock per signal, but a second server must be refused early.
-    let lock = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(dir.join("server.lock"))?;
-    lock.try_lock().map_err(|_| Error::Internal)?;
+    let _lock = lock_server(&dir)?;
 
     let addr: SocketAddr = env::var("OBSERVE_LISTEN")
         .unwrap_or_else(|_| "127.0.0.1:4318".into())

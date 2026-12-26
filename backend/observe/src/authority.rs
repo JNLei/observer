@@ -18,6 +18,11 @@
 //! Numeric tenant keys scope the ingest logs and never change. A principal is
 //! an installation-wide human (so far only the first owner) or a service
 //! account belonging to one tenant; every credential acts for a service account.
+//!
+//! Decisions: each needs an explicit grant binding principal, tenant, action and
+//! resource, read together with the current credential and principal state in one
+//! statement or transaction. Nothing is cached and there is no owner bypass. A
+//! credential's P1 permissions only narrow what its principal was granted.
 
 use crate::{now_ns, Error, Result};
 use hyper::header::{HeaderMap, AUTHORIZATION};
@@ -32,7 +37,7 @@ use std::{
     io::Write,
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
 
@@ -95,13 +100,71 @@ pub enum Capture {
     Full,
 }
 
-/// Ingest permission. Query actions are deferred to I4/I6.
+/// Ingest permission a credential is issued with (P1 API).
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq, Debug)]
 #[serde(rename_all = "snake_case")]
 pub enum Action {
     IngestLogs,
     IngestSpans,
 }
+
+/// Everything a grant can allow. Each is one `action` on one kind of `resource`,
+/// bound to one tenant except [`Permission::CreateTenant`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Permission {
+    IngestLogs,
+    IngestSpans,
+    ReadStatus,
+    CreateTenant,
+    IssueCredential,
+    RevokeCredential,
+}
+
+impl Permission {
+    /// `(action, resource)` as stored in `grants`.
+    fn parts(self) -> (&'static str, &'static str) {
+        match self {
+            Self::IngestLogs => ("ingest", "logs"),
+            Self::IngestSpans => ("ingest", "spans"),
+            Self::ReadStatus => ("read", "status"),
+            Self::CreateTenant => ("create", "tenants"),
+            Self::IssueCredential => ("issue", "credentials"),
+            Self::RevokeCredential => ("revoke", "credentials"),
+        }
+    }
+
+    /// SQL: whether [`ACTIVE_CREDENTIAL`] row `c` may use this permission, i.e.
+    /// its principal holds the grant and the credential's own scope includes it.
+    /// P1 let every credential read its tenant's status, and none manage.
+    fn allowed_sql(self) -> String {
+        let scope = match self {
+            Self::IngestLogs => "c.ingest_logs",
+            Self::IngestSpans => "c.ingest_spans",
+            Self::ReadStatus => "1",
+            Self::CreateTenant | Self::IssueCredential | Self::RevokeCredential => "0",
+        };
+        let (action, resource) = self.parts();
+        format!(
+            "({scope} AND EXISTS(SELECT 1 FROM grants g WHERE g.principal_id=p.id
+                AND g.tenant_id=t.id AND g.action='{action}' AND g.resource='{resource}'))"
+        )
+    }
+}
+
+impl From<Action> for Permission {
+    fn from(action: Action) -> Self {
+        match action {
+            Action::IngestLogs => Self::IngestLogs,
+            Action::IngestSpans => Self::IngestSpans,
+        }
+    }
+}
+
+/// SQL: credentials that may act at all. Neither the credential nor its service
+/// account is withdrawn, and both belong to the same tenant.
+const ACTIVE_CREDENTIAL: &str = "credentials c JOIN tenants t ON t.id=c.tenant_id
+    JOIN principals p ON p.id=c.principal_id AND p.tenant_id=c.tenant_id
+        AND p.kind='service_account' AND p.disabled_at IS NULL AND c.revoked_ns IS NULL";
 
 /// Resolved, trusted grant produced only by [`Authority::authorize`].
 #[derive(Clone, Debug)]
@@ -141,7 +204,7 @@ pub struct Credential {
     pub principal: String,
 }
 
-/// Format 0 (P1). [`UPGRADE`] is always applied on top.
+/// Format 0 (P1). [`UPGRADE_1`] and [`UPGRADE_2`] are always applied on top.
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (
     slot INTEGER PRIMARY KEY CHECK(slot=1),
@@ -168,11 +231,11 @@ CREATE TABLE IF NOT EXISTS credentials (
 "#;
 
 /// Authority format, in `PRAGMA user_version`. A newer one is refused.
-const FORMAT: i64 = 1;
+const FORMAT: i64 = 2;
 
-/// Format 0 to 1. The new columns stay nullable so that an older binary can
-/// still write after a rollback; [`BACKFILL`] then completes its rows.
-const UPGRADE: &str = r#"
+/// Format 0 to 1: identities. A P1 binary could still write to format 1, so its
+/// rows may lack them until [`BACKFILL`].
+const UPGRADE_1: &str = r#"
 CREATE TABLE principals (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     public_id TEXT NOT NULL UNIQUE,
@@ -191,12 +254,6 @@ ALTER TABLE credentials ADD COLUMN principal_id INTEGER REFERENCES principals(id
 PRAGMA user_version=1;
 "#;
 
-/// Whether any row still lacks its format 1 identity.
-const INCOMPLETE: &str = "SELECT EXISTS(SELECT 1 FROM tenants WHERE public_id IS NULL)
-    OR EXISTS(SELECT 1 FROM credentials WHERE principal_id IS NULL)
-    OR (EXISTS(SELECT 1 FROM meta WHERE owner IS NOT NULL)
-        AND NOT EXISTS(SELECT 1 FROM principals WHERE first_owner=1))";
-
 /// Give every row lacking one its identity, leaving existing ones alone.
 /// Credentials of one tenant with the same `service` share a service account.
 const BACKFILL: &str = r#"
@@ -214,20 +271,103 @@ INSERT INTO principals(public_id,kind,name,first_owner)
     ON CONFLICT(first_owner) WHERE first_owner=1 DO NOTHING;
 "#;
 
+/// Format 1 to 2: grants and policy revisions.
+///
+/// Older binaries do not enforce either, so two columns they need are renamed:
+/// their `serve` and `recover-owner` then fail instead of ignoring the policy.
+///
+/// Triggers advance a tenant's `policy_version` in the same transaction as any
+/// change that can affect its ingest or status decisions, whoever makes it, and
+/// refuse to move it back. `capture_revision` is the revision that last changed
+/// the capture policy: anything prepared earlier must not be committed.
+const UPGRADE_2: &str = r#"
+ALTER TABLE credentials RENAME COLUMN revoked_at TO revoked_ns;
+ALTER TABLE meta RENAME COLUMN owner TO owner_digest;
+ALTER TABLE principals ADD COLUMN disabled_at INTEGER;
+ALTER TABLE tenants ADD COLUMN capture_revision INTEGER NOT NULL DEFAULT 1;
+CREATE TABLE grants (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    principal_id INTEGER NOT NULL REFERENCES principals(id),
+    tenant_id INTEGER REFERENCES tenants(id),
+    action TEXT NOT NULL,
+    resource TEXT NOT NULL,
+    CHECK(action||':'||resource IN ('ingest:logs','ingest:spans','read:status',
+        'create:tenants','issue:credentials','revoke:credentials')),
+    CHECK((tenant_id IS NULL) = (resource='tenants'))
+);
+CREATE UNIQUE INDEX grants_binding
+    ON grants(principal_id, COALESCE(tenant_id,0), action, resource);
+INSERT INTO grants(principal_id,tenant_id,action,resource)
+    SELECT principal_id,tenant_id,'ingest','logs' FROM credentials
+        WHERE ingest_logs=1 AND revoked_ns IS NULL
+    UNION SELECT principal_id,tenant_id,'ingest','spans' FROM credentials
+        WHERE ingest_spans=1 AND revoked_ns IS NULL
+    UNION SELECT principal_id,tenant_id,'read','status' FROM credentials
+        WHERE revoked_ns IS NULL;
+
+CREATE TRIGGER policy_monotonic BEFORE UPDATE OF policy_version ON tenants
+    WHEN NEW.policy_version < OLD.policy_version
+    BEGIN SELECT RAISE(ABORT,'policy revision moved back'); END;
+CREATE TRIGGER policy_capture AFTER UPDATE OF capture ON tenants
+    WHEN NEW.capture <> OLD.capture
+    BEGIN UPDATE tenants SET policy_version=policy_version+1,
+        capture_revision=policy_version+1 WHERE id=NEW.id; END;
+CREATE TRIGGER policy_credential_new AFTER INSERT ON credentials
+    BEGIN UPDATE tenants SET policy_version=policy_version+1 WHERE id=NEW.tenant_id; END;
+CREATE TRIGGER policy_credential AFTER UPDATE ON credentials
+    BEGIN UPDATE tenants SET policy_version=policy_version+1 WHERE id=NEW.tenant_id; END;
+CREATE TRIGGER policy_principal AFTER UPDATE ON principals WHEN NEW.tenant_id IS NOT NULL
+    BEGIN UPDATE tenants SET policy_version=policy_version+1 WHERE id=NEW.tenant_id; END;
+CREATE TRIGGER policy_grant_new AFTER INSERT ON grants WHEN NEW.tenant_id IS NOT NULL
+    BEGIN UPDATE tenants SET policy_version=policy_version+1 WHERE id=NEW.tenant_id; END;
+CREATE TRIGGER policy_grant_gone AFTER DELETE ON grants WHEN OLD.tenant_id IS NOT NULL
+    BEGIN UPDATE tenants SET policy_version=policy_version+1 WHERE id=OLD.tenant_id; END;
+CREATE TRIGGER grants_immutable BEFORE UPDATE ON grants
+    BEGIN SELECT RAISE(ABORT,'grants are added or removed, not changed'); END;
+PRAGMA user_version=2;
+"#;
+
+/// The first owner's grants, bound to every existing tenant one by one. Used
+/// once, when that principal is created or upgraded; later tenants add theirs.
+const OWNER_GRANTS: &str = r#"
+INSERT INTO grants(principal_id,tenant_id,action,resource)
+    SELECT id,NULL,'create','tenants' FROM principals WHERE first_owner=1
+    UNION ALL SELECT p.id,t.id,a.action,'credentials'
+        FROM principals p, tenants t, (SELECT 'issue' AS action UNION ALL SELECT 'revoke') a
+        WHERE p.first_owner=1;
+"#;
+
 fn format(db: &Connection) -> Result<i64> {
     Ok(db.query_row("PRAGMA user_version", [], |r| r.get(0))?)
 }
 
-/// Bring the authority to [`FORMAT`] inside the caller's transaction. Safe to
-/// repeat: existing identities are never replaced.
+/// Bring the authority to [`FORMAT`] inside the caller's transaction.
 fn upgrade(tx: &Transaction<'_>) -> Result<()> {
-    match format(tx)? {
-        0 => tx.execute_batch(UPGRADE)?,
-        FORMAT => (),
-        _ => return Err(Error::Internal),
+    let from = format(tx)?;
+    if !(0..=FORMAT).contains(&from) {
+        return Err(Error::Internal);
     }
-    tx.execute_batch(BACKFILL)?;
+    if from < 1 {
+        tx.execute_batch(UPGRADE_1)?;
+    }
+    if from < 2 {
+        tx.execute_batch(BACKFILL)?;
+        tx.execute_batch(UPGRADE_2)?;
+        tx.execute_batch(OWNER_GRANTS)?;
+    }
     Ok(())
+}
+
+/// Take the lock that every server holds while it uses `dir`.
+pub fn lock_server(dir: &Path) -> Result<File> {
+    let lock = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(dir.join("server.lock"))?;
+    lock.try_lock().map_err(|_| Error::Internal)?;
+    Ok(lock)
 }
 
 pub struct Authority(Mutex<Connection>);
@@ -390,6 +530,9 @@ impl Authority {
     /// batches: an empty authority file is a lost authority, not a clean one.
     pub fn provision(&self, dir: &Path, recover: bool) -> Result<()> {
         let db = self.db()?;
+        if recover {
+            Self::upgrade_offline(&db, dir)?;
+        }
         // Recovery runs beside a live server: do the slow file work before
         // locking, and lock before replacing the published ticket.
         let prepared = if recover {
@@ -410,7 +553,7 @@ impl Authority {
             .map_err(|_| Error::Internal)?;
         if exists && !recover {
             drop(tx);
-            return Self::ensure_current(&db);
+            return Self::upgrade_offline(&db, dir);
         }
         upgrade(&tx)?;
         if !exists {
@@ -429,8 +572,8 @@ impl Authority {
             None => Ticket::write(dir)?,
         };
         tx.execute(
-            "INSERT INTO meta(slot,ticket,owner) VALUES(1,?1,NULL)
-             ON CONFLICT(slot) DO UPDATE SET ticket=excluded.ticket,owner=NULL",
+            "INSERT INTO meta(slot,ticket,owner_digest) VALUES(1,?1,NULL)
+             ON CONFLICT(slot) DO UPDATE SET ticket=excluded.ticket,owner_digest=NULL",
             [Key::from_secret(ticket.token.as_bytes()).0.as_slice()],
         )
         .map_err(|_| Error::Internal)?;
@@ -440,21 +583,35 @@ impl Authority {
         Ok(())
     }
 
-    /// Upgrade an authority written by an older binary. A current one is only
-    /// read, so ordinary restarts take no write lock.
+    /// Upgrade an authority written by an older binary, or refuse one written by
+    /// a newer. The caller must hold [`lock_server`]: an older server could not
+    /// go on using the authority. A current one is only read.
     pub(crate) fn upgrade(&self) -> Result<()> {
-        let db = self.db()?;
-        Self::ensure_current(&db)
+        Self::upgrade_locked(&*self.db()?)
     }
 
-    fn ensure_current(db: &Connection) -> Result<()> {
-        if format(db)? == FORMAT && !db.query_row(INCOMPLETE, [], |r| r.get(0))? {
+    fn upgrade_locked(db: &Connection) -> Result<()> {
+        if format(db)? == FORMAT {
             return Ok(());
         }
         let tx = begin_exclusive(db)?;
         upgrade(&tx)?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// [`Self::upgrade`] for the operator commands: refused while a server is
+    /// running, but waits for another command that is upgrading.
+    fn upgrade_offline(db: &Connection, dir: &Path) -> Result<()> {
+        let deadline = Instant::now() + OPERATOR_WAIT;
+        while format(db)? < FORMAT {
+            match lock_server(dir) {
+                Ok(_lock) => return Self::upgrade_locked(db),
+                Err(e) if Instant::now() >= deadline => return Err(e),
+                Err(_) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+        Self::upgrade_locked(db)
     }
 
     /// Consume the bootstrap ticket and mint the owner credential. The first
@@ -465,7 +622,7 @@ impl Authority {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let count = tx
             .execute(
-                "UPDATE meta SET ticket=NULL,owner=?1 WHERE slot=1 AND ticket=?2",
+                "UPDATE meta SET ticket=NULL,owner_digest=?1 WHERE slot=1 AND ticket=?2",
                 params![
                     Key::from_secret(token.as_bytes()).0.as_slice(),
                     key.0.as_slice()
@@ -475,11 +632,14 @@ impl Authority {
         if count != 1 {
             return Err(Error::Unauthenticated);
         }
-        tx.execute(
+        let created = tx.execute(
             "INSERT INTO principals(public_id,kind,name,first_owner) VALUES(?1,'human','owner',1)
              ON CONFLICT(first_owner) WHERE first_owner=1 DO NOTHING",
             [random_hex::<16>()?],
         )?;
+        if created == 1 {
+            tx.execute_batch(OWNER_GRANTS)?;
+        }
         let principal = tx.query_row(
             "SELECT public_id FROM principals WHERE first_owner=1",
             [],
@@ -493,24 +653,50 @@ impl Authority {
         })
     }
 
-    fn require_owner(db: &Connection, key: &Key) -> Result<()> {
-        let owner: bool = db
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM meta WHERE owner=?1)",
-                [key.0.as_slice()],
-                |r| r.get(0),
-            )
-            .map_err(|_| Error::Internal)?;
-        if owner {
-            Ok(())
-        } else {
-            Err(Error::Denied)
-        }
+    /// The principal behind an owner token, if it may act. This identifies the
+    /// caller only: what it may do comes from its grants.
+    fn manager(db: &Connection, key: &Key) -> Result<i64> {
+        db.query_row(
+            "SELECT p.id FROM meta m JOIN principals p ON p.first_owner=1
+             WHERE m.owner_digest=?1 AND p.disabled_at IS NULL",
+            [key.0.as_slice()],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or(Error::Denied)
     }
 
-    pub fn owner(&self, key: &Key) -> Result<()> {
-        let db = self.db()?;
-        Self::require_owner(&db, key)
+    fn granted(
+        db: &Connection,
+        principal: i64,
+        tenant: Option<i64>,
+        permission: Permission,
+    ) -> Result<bool> {
+        let (action, resource) = permission.parts();
+        Ok(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM grants WHERE principal_id=?1 AND tenant_id IS ?2
+                AND action=?3 AND resource=?4)",
+            params![principal, tenant, action, resource],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// The tenant called `name`, if `principal` holds `permission` on it. A
+    /// tenant it does not hold it on looks exactly like one that does not exist.
+    fn managed_tenant(
+        db: &Connection,
+        principal: i64,
+        name: &str,
+        permission: Permission,
+    ) -> Result<i64> {
+        let tenant = db
+            .query_row("SELECT id FROM tenants WHERE name=?1", [name], |r| r.get(0))
+            .optional()?
+            .ok_or(Error::Missing)?;
+        if !Self::granted(db, principal, Some(tenant), permission)? {
+            return Err(Error::Missing);
+        }
+        Ok(tenant)
     }
 
     /// Create a tenant and return its opaque public id.
@@ -519,7 +705,10 @@ impl Authority {
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| Error::Internal)?;
-        Self::require_owner(&tx, key)?;
+        let manager = Self::manager(&tx, key)?;
+        if !Self::granted(&tx, manager, None, Permission::CreateTenant)? {
+            return Err(Error::Denied);
+        }
         if !name_ok(&spec.tenant) {
             return Err(Error::Invalid);
         }
@@ -534,18 +723,36 @@ impl Authority {
         if changed == 0 {
             return Err(Error::Conflict);
         }
+        // The creator manages the tenant through grants like any other.
+        let tenant = tx.last_insert_rowid();
+        for permission in [Permission::IssueCredential, Permission::RevokeCredential] {
+            Self::grant(&tx, manager, tenant, permission)?;
+        }
         tx.commit().map_err(|_| Error::Internal)?;
         Ok(id)
     }
 
+    /// Bind `permission` on `tenant` to `principal`, if it is not already.
+    fn grant(db: &Connection, principal: i64, tenant: i64, permission: Permission) -> Result<()> {
+        let (action, resource) = permission.parts();
+        db.execute(
+            "INSERT INTO grants(principal_id,tenant_id,action,resource)
+             VALUES(?1,?2,?3,?4) ON CONFLICT DO NOTHING",
+            params![principal, tenant, action, resource],
+        )?;
+        Ok(())
+    }
+
     /// Issue a credential for the tenant's service account named `service`,
-    /// creating that principal on first use.
+    /// creating that principal on first use. The requested permissions are granted
+    /// to the principal and are also the credential's own scope, so they never
+    /// extend another credential of the same service.
     pub fn issue(&self, key: &Key, tenant: &str, spec: CredentialConfig) -> Result<Credential> {
         let mut db = self.db()?;
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| Error::Internal)?;
-        Self::require_owner(&tx, key)?;
+        let manager = Self::manager(&tx, key)?;
         if !name_ok(&spec.service)
             || spec.permissions.is_empty()
             || spec.permissions.len() > 2
@@ -553,29 +760,30 @@ impl Authority {
         {
             return Err(Error::Invalid);
         }
-        let (tenant_id, policy_version): (i64, i64) = tx
-            .query_row(
-                "SELECT id,policy_version FROM tenants WHERE name=?1",
-                [tenant],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?
-            .ok_or(Error::Missing)?;
+        let tenant_id = Self::managed_tenant(&tx, manager, tenant, Permission::IssueCredential)?;
         tx.execute(
             "INSERT INTO principals(public_id,kind,tenant_id,name)
              VALUES(?1,'service_account',?2,?3) ON CONFLICT(tenant_id,name) DO NOTHING",
             params![random_hex::<16>()?, tenant_id, spec.service],
         )?;
-        let (principal_id, principal): (i64, String) = tx.query_row(
-            "SELECT id,public_id FROM principals WHERE tenant_id=?1 AND name=?2",
+        let (principal_id, principal, disabled): (i64, String, bool) = tx.query_row(
+            "SELECT id,public_id,disabled_at IS NOT NULL FROM principals
+             WHERE tenant_id=?1 AND name=?2",
             params![tenant_id, spec.service],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
+        if disabled {
+            return Err(Error::Conflict);
+        }
+        for action in &spec.permissions {
+            Self::grant(&tx, principal_id, tenant_id, (*action).into())?;
+        }
+        Self::grant(&tx, principal_id, tenant_id, Permission::ReadStatus)?;
         let id = random_hex::<16>()?;
         let token = random_hex::<32>()?;
         tx.execute(
             "INSERT INTO credentials(public_id,digest,tenant_id,service,ingest_logs,ingest_spans,policy_version,principal_id)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+             SELECT ?1,?2,id,?4,?5,?6,policy_version,?7 FROM tenants WHERE id=?3",
             params![
                 id,
                 Key::from_secret(token.as_bytes()).0.as_slice(),
@@ -583,7 +791,6 @@ impl Authority {
                 spec.service,
                 spec.permissions.contains(&Action::IngestLogs),
                 spec.permissions.contains(&Action::IngestSpans),
-                policy_version,
                 principal_id
             ],
         )?;
@@ -596,7 +803,7 @@ impl Authority {
     }
 
     /// Resolve a tenant name and public credential id to their numeric
-    /// ingest-log keys. Used by revocation to target the right rows.
+    /// ingest-log keys. Makes no decision: never expose its result to a caller.
     pub fn resolve(&self, tenant: &str, public_id: &str) -> Result<(u64, u64)> {
         let db = self.db()?;
         db.query_row(
@@ -616,49 +823,46 @@ impl Authority {
         .ok_or(Error::Missing)
     }
 
-    /// Revoke a credential. Durable: sets `revoked_at` (never deletes the row),
-    /// so already-committed batches stay attributable. The caller then marks
-    /// the credential's committed batches with a position-free authority hold
+    /// Revoke a credential and return its `(tenant, credential)` ingest-log keys.
+    /// Durable: sets `revoked_ns` (never deletes the row), so already-committed
+    /// batches stay attributable. The caller then marks the credential's
+    /// committed batches with a position-free authority hold
     /// (`SqliteLog::hold_authority`) so they are preserved but never delivered.
-    pub fn revoke(&self, key: &Key, tenant: &str, id: &str) -> Result<()> {
+    pub fn revoke(&self, key: &Key, tenant: &str, id: &str) -> Result<(u64, u64)> {
         let mut db = self.db()?;
-        let tx = db
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|_| Error::Internal)?;
-        Self::require_owner(&tx, key)?;
-        // Idempotent: only set `revoked_at` once, so a retried revoke (e.g. a
-        // crash between revoke and hold) never overwrites the original
-        // revocation time and a missing credential still errors.
-        let exists: bool = tx
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let manager = Self::manager(&tx, key)?;
+        let tenant_id = Self::managed_tenant(&tx, manager, tenant, Permission::RevokeCredential)?;
+        let credential: i64 = tx
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM credentials
-                    WHERE public_id=?2 AND tenant_id=(SELECT id FROM tenants WHERE name=?1))",
-                params![tenant, id],
+                "SELECT id FROM credentials WHERE public_id=?1 AND tenant_id=?2",
+                params![id, tenant_id],
                 |r| r.get(0),
             )
-            .map_err(|_| Error::Internal)?;
-        if !exists {
-            return Err(Error::Missing);
-        }
+            .optional()?
+            .ok_or(Error::Missing)?;
+        // Idempotent: only set `revoked_ns` once, so a retried revoke (e.g. a
+        // crash between revoke and hold) never overwrites the original
+        // revocation time.
         tx.execute(
-            "UPDATE credentials SET revoked_at=?3 WHERE public_id=?2
-                AND tenant_id=(SELECT id FROM tenants WHERE name=?1)
-                AND revoked_at IS NULL",
-            params![tenant, id, now_ns()],
-        )
-        .map_err(|_| Error::Internal)?;
-        tx.commit().map_err(|_| Error::Internal)?;
-        Ok(())
+            "UPDATE credentials SET revoked_ns=?2 WHERE id=?1 AND revoked_ns IS NULL",
+            params![credential, now_ns()],
+        )?;
+        tx.commit()?;
+        Ok((tenant_id as u64, credential as u64))
     }
 
     /// Recheck a committed batch's credential before dispatch (I3b sink
     /// consumer). The consumer has only the numeric ids stored on the batch,
     /// not a bearer, so this returns whether that credential is still active
-    /// (present and not revoked). Never trusts anything client-supplied.
+    /// (present, not revoked, and its principal not disabled). A grant removed
+    /// after the commit does not matter: the batch was accepted under it.
     pub fn credential_active(&self, tenant: u64, credential: u64) -> Result<bool> {
         let db = self.db()?;
         db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM credentials WHERE id=?1 AND tenant_id=?2 AND revoked_at IS NULL)",
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM {ACTIVE_CREDENTIAL} WHERE c.id=?1 AND c.tenant_id=?2)"
+            ),
             params![credential as i64, tenant as i64],
             |r| r.get(0),
         )
@@ -680,12 +884,15 @@ impl Authority {
         .ok_or(Error::Missing)
     }
 
-    /// All revoked credentials as `(tenant_id, credential_id)` pairs, for
-    /// hold reconciliation on reopen.
-    pub fn revoked_credentials(&self) -> Result<Vec<(u64, u64)>> {
+    /// All credentials that are not active (see [`Self::credential_active`]) as
+    /// `(tenant_id, credential_id)` pairs, for hold reconciliation on reopen.
+    pub fn inactive_credentials(&self) -> Result<Vec<(u64, u64)>> {
         let db = self.db()?;
         let mut stmt = db
-            .prepare("SELECT tenant_id, id FROM credentials WHERE revoked_at IS NOT NULL")
+            .prepare(&format!(
+                "SELECT tenant_id, id FROM credentials
+                 WHERE id NOT IN (SELECT c.id FROM {ACTIVE_CREDENTIAL})"
+            ))
             .map_err(|_| Error::Internal)?;
         let rows = stmt
             .query_map([], |r| {
@@ -696,18 +903,31 @@ impl Authority {
             .map_err(|_| Error::Internal)
     }
 
-    /// Authorize an ingest action and produce the trusted grant. Default-deny:
-    /// unknown digest, revoked credential, a principal that is not a service
-    /// account of the same tenant, or a missing action all fail.
+    /// Authorize an ingest action and produce the trusted grant.
     pub fn authorize(&self, key: &Key, action: Action) -> Result<Grant> {
+        self.decide(key, action.into())
+    }
+
+    /// Authorize the status read (C15). The tenant comes only from this grant,
+    /// never from a request parameter, so a credential can only ever read its
+    /// own tenant's status. There is no owner or admin exception.
+    pub fn authorize_status(&self, key: &Key) -> Result<Grant> {
+        self.decide(key, Permission::ReadStatus)
+    }
+
+    /// Decide for a credential on its own tenant. Default-deny: an unknown or
+    /// inactive credential is unauthenticated, a missing grant or scope denied,
+    /// and an authority that cannot be read refuses the request.
+    fn decide(&self, key: &Key, permission: Permission) -> Result<Grant> {
         let db = self.db()?;
-        let (grant, ingest_logs, ingest_spans) = db
+        let (grant, allowed) = db
             .query_row(
-                "SELECT c.id AS credential_id, c.public_id, c.tenant_id AS tenant_id,
-                        c.service, t.capture, t.policy_version, c.ingest_logs, c.ingest_spans
-                 FROM credentials c JOIN tenants t ON t.id = c.tenant_id
-                 JOIN principals p ON p.id = c.principal_id AND p.tenant_id = c.tenant_id
-                 WHERE c.digest = ?1 AND c.revoked_at IS NULL",
+                &format!(
+                    "SELECT c.id AS credential_id, c.public_id, c.tenant_id AS tenant_id,
+                            c.service, t.capture, t.policy_version, {} AS allowed
+                     FROM {ACTIVE_CREDENTIAL} WHERE c.digest = ?1",
+                    permission.allowed_sql()
+                ),
                 [key.0.as_slice()],
                 |row| {
                     Ok((
@@ -723,76 +943,55 @@ impl Authority {
                             },
                             policy_version: row.get::<_, i64>("policy_version")? as u64,
                         },
-                        row.get::<_, bool>("ingest_logs")?,
-                        row.get::<_, bool>("ingest_spans")?,
+                        row.get::<_, bool>("allowed")?,
                     ))
                 },
             )
             .optional()
-            .map_err(|_| Error::Internal)?
+            // Retryable: the authority may only be busy.
+            .map_err(|_| Error::Unavailable)?
             .ok_or(Error::Unauthenticated)?;
-        let permitted = match action {
-            Action::IngestLogs => ingest_logs,
-            Action::IngestSpans => ingest_spans,
-        };
-        if !permitted {
+        if !allowed {
             return Err(Error::Denied);
         }
         Ok(grant)
     }
-
-    /// Authorize the status read for any **active** credential (C15). The
-    /// tenant comes only from this grant, never from a request parameter, so a
-    /// credential can only ever read its own tenant's status. Default-deny:
-    /// unknown digest, revoked credential, malformed key or any cross-tenant
-    /// selector all fail. There is no owner or admin exception.
-    pub fn authorize_status(&self, key: &Key) -> Result<Grant> {
-        let db = self.db()?;
-        db.query_row(
-            "SELECT c.id AS credential_id, c.public_id, c.tenant_id AS tenant_id,
-                    c.service, t.capture, t.policy_version
-             FROM credentials c JOIN tenants t ON t.id = c.tenant_id
-             JOIN principals p ON p.id = c.principal_id AND p.tenant_id = c.tenant_id
-             WHERE c.digest = ?1 AND c.revoked_at IS NULL",
-            [key.0.as_slice()],
-            |row| {
-                Ok(Grant {
-                    credential_id: row.get::<_, i64>("credential_id")? as u64,
-                    tenant_id: row.get::<_, i64>("tenant_id")? as u64,
-                    public_id: row.get("public_id")?,
-                    service: row.get("service")?,
-                    capture: if row.get::<_, bool>("capture")? {
-                        Capture::Full
-                    } else {
-                        Capture::MetadataOnly
-                    },
-                    policy_version: row.get::<_, i64>("policy_version")? as u64,
-                })
-            },
-        )
-        .optional()
-        .map_err(|_| Error::Internal)?
-        .ok_or(Error::Unauthenticated)
-    }
 }
 
-/// Pre-commit revocation recheck (I2 seam). Called by the log writer inside
-/// its group transaction, immediately before COMMIT, while it holds the shared
-/// commit barrier. Lock order is barrier -> authority everywhere, so this can
-/// never deadlock with [`Authority::revoke`]'s authority -> barrier order.
-impl observer_ingest_log::CommitGuard for Authority {
+/// Pre-commit authorization recheck (I2 seam) for one signal's log. Called by
+/// the log writer inside its group transaction, immediately before COMMIT, while
+/// it holds the shared commit barrier. Lock order is barrier -> authority
+/// everywhere, so this can never deadlock with [`Authority::revoke`]'s
+/// authority -> barrier order.
+///
+/// It repeats the whole decision on current state instead of comparing
+/// revisions, so an unrelated policy change does not refuse the batch. Only the
+/// capture policy cannot be repeated, because it already shaped the payload: a
+/// batch prepared before that last changed is refused.
+pub(crate) struct CommitCheck {
+    pub authority: Arc<Authority>,
+    pub action: Action,
+}
+
+impl observer_ingest_log::CommitGuard for CommitCheck {
     fn allow(
         &self,
         tenant: observer_ingest_log::TenantId,
         credential: observer_ingest_log::CredentialId,
+        policy_version: u64,
     ) -> observer_ingest_log::Result<bool> {
         use observer_ingest_log::{Error as LogError, ErrorKind};
         let db = self
+            .authority
             .db()
             .map_err(|_| LogError::new(ErrorKind::Io, "authority lock poisoned"))?;
         db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM credentials WHERE id=?1 AND tenant_id=?2 AND revoked_at IS NULL)",
-            params![credential as i64, tenant as i64],
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM {ACTIVE_CREDENTIAL} WHERE c.id=?1 AND c.tenant_id=?2
+                    AND {} AND ?3 BETWEEN t.capture_revision AND t.policy_version)",
+                Permission::from(self.action).allowed_sql()
+            ),
+            params![credential as i64, tenant as i64, policy_version as i64],
             |r| r.get(0),
         )
         .map_err(|e| LogError::new(ErrorKind::Io, format!("authority recheck: {e}")))

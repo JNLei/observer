@@ -192,7 +192,9 @@ no default credential, and no UI or hosted service is involved.
 
 **Recovery.** If the owner token is lost (including a `201` that never arrived),
 or the ticket is lost, run `observer-observe recover-owner STATE_DIR`, with or
-without a running server, and repeat step 2 with the new ticket. The previous
+without a running server, and repeat step 2 with the new ticket. An authority in
+an older format is the exception: stop the server first
+([upgrade](#authority-upgrade-and-rollback)). The previous
 owner token and any unused ticket stop working as soon as it succeeds, *before* a
 new owner exists. Tenants and credentials are unaffected. If another process is
 reading `authority.sqlite`, recovery waits up to 2 seconds without blocking
@@ -210,9 +212,11 @@ or unprovisioned one.
 1. Stop the server. Use only a backup taken after the last tenant was created and
    the last credential was issued or revoked. An older one gives the next tenant
    an id that already owns retained data, so that tenant can see it, and makes
-   later-revoked credentials valid again. `recover-owner` repairs neither. A
-   backup from before the identity upgrade also gets new public ids, different
-   from those handed out since; take a new backup after upgrading.
+   later-revoked credentials valid again; one from before a grant was removed or
+   an account disabled undoes that too. `recover-owner` repairs none of this. A
+   backup from before the identity upgrade, or one holding rows an older binary
+   added after it, also gets new public ids, different from those handed out
+   since; take a new backup after upgrading.
 2. Restore `authority.sqlite` (mode 0600), then run `recover-owner` **before**
    `serve`. The backup may hold a ticket that has since been used, or an earlier
    owner token; both work again until recovery replaces them.
@@ -235,23 +239,68 @@ current routes still address tenants by it and it stays unique.
 | Service account | One tenant | The first credential issued for a `service` in that tenant. Later credentials for the same tenant and service share it |
 
 Replies gain fields and lose none: bootstrap and credential issue return
-`principal`, tenant creation returns `id`. Permissions stay on the credential.
-Ingest and status refuse (401) a credential that is not bound to a service
-account of its own tenant.
-
-**Upgrade.** `serve`, `init` and `recover-owner` upgrade a P1 authority in one
-transaction, so an interrupted upgrade leaves the old format and the next start
-repeats it. Tokens, tickets, keys, revocations and retained batches are
-unchanged. Existing credentials with the same tenant and `service` become one
-service account. If another process keeps reading `authority.sqlite`, the
-upgrade gives up after 2 seconds and the command fails; run it again.
-
-**Rollback.** The previous binary can still use an upgraded authority. Rows it
-adds get their identities at the next start of the new one. An authority written
-by a newer format than the binary knows is refused.
+`principal`, tenant creation returns `id`.
 
 Limits: there is no route to list, rename or disable principals or to create one
 without a credential.
+
+## Authorization (M3 slice 3, ADR-026)
+
+Every decision needs a grant that binds one principal, one tenant, one action
+and one kind of resource. Without it the request is refused.
+
+| Grant | Tenant | Held by |
+| --- | --- | --- |
+| ingest logs, ingest spans | Its own | A service account, for the permissions its credentials were issued with |
+| read status | Its own | Every service account with a credential, as in P1 |
+| issue, revoke credentials | Each tenant separately | The owner who created the tenant |
+| create tenants | Installation | The first owner |
+
+- **Credential scope.** A credential can use only the permissions it was issued
+  with, even if its service account holds more through another credential.
+- **No owner bypass.** The owner token cannot ingest or read status, and manages
+  a tenant only through that tenant's grants.
+- **No existence leaks.** A caller that is not the owner gets the same `403`
+  whether or not the tenant or credential exists. An owner without the grant gets
+  the same `404` as for a missing tenant.
+- **Current state.** Each request reads the credential, principal and grants
+  together. The whole decision is repeated just before a batch commits, so
+  access withdrawn in between stores nothing and returns `401`. So does a capture
+  policy that changed in between, because the payload was prepared under the old
+  one.
+- **Policy revision.** Each tenant's `policy_version` advances in the same
+  transaction as any change to its credentials, grants, service accounts or
+  capture policy, and never moves back. Each batch records the one it was
+  authorized under. An unrelated change does not refuse a batch in progress.
+- **Unreadable authority.** Ingest and status return `503` and store nothing.
+  Management requests return `500`.
+- **Stored batches.** Batches of a revoked credential or a disabled service
+  account are held, not sent. Removing only a grant does not affect batches
+  already accepted under it.
+
+Limits: grants bind kinds of resource, not single credentials. No route yet
+changes grants, disables a principal or changes the capture policy; the rules for
+those states are enforced and tested on the database directly. Environments,
+agents and delegation are not modelled.
+
+## Authority upgrade and rollback
+
+`serve`, `init` and `recover-owner` upgrade an older authority in one
+transaction, so an interrupted upgrade leaves the old format and the next run
+repeats it. **Stop the server and back up `authority.sqlite` first.** The commands
+refuse to upgrade while a server is running, and give up after 2 seconds if
+another process keeps reading the file; run them again. Take a new backup
+afterwards.
+
+Tokens, tickets, keys, revocations and retained batches are unchanged, and no
+credential gains or loses a right. Existing credentials with the same tenant and
+`service` become one service account.
+
+**There is no rollback in place.** Older binaries cannot enforce grants, so
+their `serve` and `recover-owner` fail on an upgraded authority and leave it
+unchanged. Going back means restoring the backup, with the limits described under
+[Restoring a backup](#first-owner-bootstrap-and-recovery-m3-slice-1-spec-26-s12).
+This binary likewise refuses a newer format, before opening the logs.
 
 ## Admission order (spec §27.2)
 
@@ -314,10 +363,11 @@ zero. No secret reaches the database, WAL, or any diagnostic output.
 | Some records invalid | 200 with per-signal rejected count |
 | Empty or all-records-invalid request | 200 (with rejected count), no durable batch written; `x-observe-*` headers report `accepted=0`, `durable=0` |
 | Malformed / bad encoding / bad media | 400 / 415, nothing committed |
-| Unknown, malformed or revoked bearer; wrong action | 401 / 403, nothing committed |
+| Unknown, malformed, revoked or disabled bearer; no grant for the action | 401 / 403, nothing committed |
+| Access or capture policy changed before the commit | 401, nothing committed |
 | Compressed or decoded over limit; too many records | 413 |
 | Tenant admission or retained-byte quota | 429 + `Retry-After` |
-| Global admission, capacity, I/O, overload, fault, ambiguous commit | 503 + `Retry-After` |
+| Global admission, capacity, I/O, overload, fault, ambiguous commit, unreadable authority | 503 + `Retry-After` |
 
 Rejected records are never retried; a 429/503 honours `Retry-After`. A commit
 whose reply is lost is durable-but-unacknowledged (surfaced on reopen), never
@@ -327,7 +377,7 @@ equals the accepted count only for a request that actually committed.
 
 ## Revocation
 
-`revoke` sets `revoked_at` (never deletes, idempotent: a retried revoke never
+`revoke` sets `revoked_ns` (never deletes, idempotent: a retried revoke never
 overwrites the original revocation time), so already-committed batches stay
 attributable. It then drains each signal on its own — acquire that signal's
 revoke barrier, read its committed watermark, release the barrier — before
@@ -374,8 +424,12 @@ host fault injection, disk fill, real data or untrusted network exposure.
   restore), and refusal of untrusted, lost or unprovisioned authority state.
 - `principals.rs` — opaque and stable tenant and principal ids across restart and
   recovery; same-named services isolated between tenants; P1 upgrade through
-  `serve`, `init` and `recover-owner`, interrupted, concurrent and repeated;
-  mismatched or newer authorities refused.
+  `serve`, `init` and `recover-owner`, interrupted, concurrent, repeated and
+  beside a running server; P1 permissions kept without widening; mismatched or
+  newer authorities refused.
+- `authorization.rs` — default deny per grant, tenant and principal state; no
+  owner bypass or existence leak; policy changes between authorization and commit
+  on both signals; monotonic revisions; unreadable authority.
 - `intake.rs` — TEST-030 response meanings, unauthorized never stored,
   TEST-043 tenant-from-authority (not client attributes), partial success, JSON
   path.

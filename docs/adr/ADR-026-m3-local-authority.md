@@ -14,9 +14,9 @@ SQLite authority, numeric tenant keys in the ingest logs, and a bootstrap ticket
 
 | | Choice | Implemented |
 | --- | --- | --- |
-| 1 | **Embedded, typed, default-deny grants** in the local service, not an external policy engine | Only the P1 ingest permissions on credentials. Shared grants and delegation are later slices |
+| 1 | **Embedded, typed, default-deny grants** in the local service, not an external policy engine | Yes, for the existing ingest, status and credential routes. Environments, agents and delegation are later slices |
 | 2 | **Immutable internal tenant keys plus opaque public ids.** Names are labels. Principals follow the same rule | Yes |
-| 3 | **Transactional policy revisions, read per operation** | No. P1 stores a `policy_version`, but nothing changes it or rechecks it at commit |
+| 3 | **Transactional policy revisions, read per operation** | Yes, per tenant. The decision is repeated on current state before each commit |
 | 4 | **Deny when current authority is unavailable.** No cached or stale allowance | Each request and commit reads the local authority and fails if it cannot. No timing guarantee is claimed |
 | 5 | **The Unix operator is the trust root**, proven by a private, single-use bootstrap ticket | Yes |
 
@@ -26,6 +26,18 @@ Consequences of 2 for the data model:
   recovery. Other humans, agents and delegation are not modelled yet.
 - A service account belongs to exactly one tenant. Credentials act for it, so
   rotating a credential does not change who acted.
+
+Consequences of 1 and 3:
+
+- Grants belong to principals. P1 permissions stay on each credential as a scope
+  that can only narrow them, so grouping credentials under one service account
+  widens nothing.
+- The owner has ordinary grants, one tenant at a time, and no bypass.
+- A commit repeats the decision rather than requiring an equal revision, so
+  unrelated changes do not refuse work in progress. The exception is the capture
+  policy, which has already shaped the payload.
+- Older binaries cannot enforce this, so the upgraded format deliberately stops
+  them. There is no rollback in place.
 
 ## Why no external engine now
 
@@ -57,5 +69,5 @@ detection and production revocation timing. Storage engines stay with G2
 
 ## Validation
 
-`backend/observe/tests/bootstrap.rs` and `principals.rs`, toward TEST-053,
-TEST-005 and TEST-006. None of the three is complete.
+`backend/observe/tests/bootstrap.rs`, `principals.rs` and `authorization.rs`,
+toward TEST-053, TEST-005 and TEST-006. None of the three is complete.
