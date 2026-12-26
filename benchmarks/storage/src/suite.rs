@@ -9,13 +9,17 @@
 //! only an adapter that declares batch dedup is held to the number of rows a
 //! query returns. An adapter whose writes are not visible on success is given
 //! time to show them.
+//!
+//! The checks that are not about one signal run on the adapter's first: logs if
+//! it declares them, and spans otherwise. Every signal it does not declare must
+//! be refused.
 
 use crate::contract::{
     Adapter, Aggregate, AggregateQuery, AggregateResult, BatchId, Call, Capability, Data,
     Declarations, LogData, Page, RecordId, Row, Signal, SpanData, StoreError, StoredRow, TenantId,
     TraceId, Window,
 };
-use crate::promote::{promote, Field, Value};
+use crate::promote::{promote, Field, Value, LOG_FIELDS, SPAN_FIELDS};
 use anyhow::{anyhow, ensure, Context, Result};
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
@@ -233,6 +237,27 @@ impl<A: Adapter> Suite<'_, A> {
             .collect()
     }
 
+    /// The signal the checks that are not about one signal run on.
+    fn signal(&self) -> Signal {
+        if self.declares(Signal::Logs) {
+            Signal::Logs
+        } else {
+            Signal::Spans
+        }
+    }
+
+    fn declares(&self, signal: Signal) -> bool {
+        self.adapter.declarations().signals.contains(&signal)
+    }
+
+    /// [`Self::rows`] or [`Self::spans`], by [`Self::signal`].
+    fn records(&self, corpus: Corpus, owner: &str, count: u64) -> Result<Vec<Row>> {
+        match self.signal() {
+            Signal::Logs => self.rows(corpus, owner, count),
+            Signal::Spans => self.spans(corpus, owner, count),
+        }
+    }
+
     fn batch(&self) -> Result<BatchId> {
         self.batches.set(self.batches.get() + 1);
         Ok(BatchId::new(format!("b{}", self.batches.get()))?)
@@ -267,15 +292,19 @@ impl<A: Adapter> Suite<'_, A> {
         self.adapter.declarations().visible_on_success
     }
 
-    /// Wait for committed rows to appear, unless the adapter says they already
-    /// have. `visibility` holds an adapter to that claim.
+    /// Wait for acknowledged rows to appear, unless the adapter says they
+    /// already have. `visibility` holds an adapter to that claim.
     async fn settle(&self, tenant: &TenantId, rows: &[Row]) -> Result<()> {
-        let Some(first) = rows.first() else {
-            return Ok(());
-        };
         if self.visible_on_success() {
             return Ok(());
         }
+        self.wait_visible(tenant, rows).await
+    }
+
+    async fn wait_visible(&self, tenant: &TenantId, rows: &[Row]) -> Result<()> {
+        let Some(first) = rows.first() else {
+            return Ok(());
+        };
         let signal = first.data.signal();
         let started = Instant::now();
         loop {
@@ -426,9 +455,9 @@ impl<A: Adapter> Suite<'_, A> {
         ];
         for (name, corpus) in variants {
             let tenant = self.tenant(&format!("round-{name}"))?;
-            let written = self.rows(corpus, "a", 40)?;
+            let written = self.records(corpus, "a", 40)?;
             self.write(&tenant, &written).await?;
-            let stored = logical(self.all(&tenant, Signal::Logs).await?.rows);
+            let stored = logical(self.all(&tenant, self.signal()).await?.rows);
             same(&written, &stored).with_context(|| name)?;
             self.reconcile(corpus, "a", 40, &stored)
                 .with_context(|| name)?;
@@ -438,18 +467,21 @@ impl<A: Adapter> Suite<'_, A> {
 
     async fn promoted_fields(&self) -> Result<String> {
         let tenant = self.tenant("promoted")?;
-        let base = self.rows(Corpus::default(), "a", 4)?;
+        let signal = self.signal();
+        let base = self.records(Corpus::default(), "a", 4)?;
         let edit = |index: usize, attributes: Vec<KeyValue>| {
             let mut row = base[index].clone();
-            if let Data::Log(log) = &mut row.data {
-                log.record.attributes.extend(attributes);
-                if let Some(resource) = &mut log.resource {
-                    resource.attributes.extend([
-                        text("deployment.environment.name", "prod"),
-                        text("service.version", "1.2.3"),
-                        text("deployment.id", "d-7"),
-                    ]);
-                }
+            let (resource, own) = match &mut row.data {
+                Data::Log(log) => (&mut log.resource, &mut log.record.attributes),
+                Data::Span(span) => (&mut span.resource, &mut span.span.attributes),
+            };
+            own.extend(attributes);
+            if let Some(resource) = resource {
+                resource.attributes.extend([
+                    text("deployment.environment.name", "prod"),
+                    text("service.version", "1.2.3"),
+                    text("deployment.id", "d-7"),
+                ]);
             }
             row
         };
@@ -477,37 +509,61 @@ impl<A: Adapter> Suite<'_, A> {
             base[3].clone(),
         ];
         // Nothing to promote at all.
-        if let Data::Log(log) = &mut rows[3].data {
-            log.resource = None;
-            log.record.severity_number = 0;
-            log.record.trace_id.clear();
-            log.record.span_id.clear();
+        // A span keeps its trace ID: a store may refuse one without.
+        match &mut rows[3].data {
+            Data::Log(log) => {
+                log.resource = None;
+                log.record.severity_number = 0;
+                log.record.trace_id.clear();
+                log.record.span_id.clear();
+            }
+            Data::Span(span) => {
+                span.resource = None;
+                span.span.span_id.clear();
+                span.span.status = None;
+                span.span.name.clear();
+                span.span.end_time_unix_nano = 0;
+            }
         }
         self.write(&tenant, &rows).await?;
-        let stored = logical(self.all(&tenant, Signal::Logs).await?.rows);
+        let stored = logical(self.all(&tenant, signal).await?.rows);
         same(&rows, &stored)?;
-        let by_id = |id: &str| stored.iter().find(|r| r.id.as_str() == id).context("row");
-        let full = &by_id("log-1")?.promoted;
-        ensure!(full.present().count_ones() == 12, "12 log fields present");
-        let wrong = &by_id("log-2")?.promoted;
+        let by_id = |id: &RecordId| stored.iter().find(|r| r.id == *id).context("row");
+        let fields = match signal {
+            Signal::Logs => LOG_FIELDS.len(),
+            Signal::Spans => SPAN_FIELDS.len(),
+        };
+        let full = &by_id(&rows[0].id)?.promoted;
+        ensure!(
+            full.present().count_ones() as usize == fields,
+            "all {fields} fields present"
+        );
+        let wrong = &by_id(&rows[1].id)?.promoted;
         ensure!(
             wrong.rejected == Field::RunId.bit() | Field::Model.bit(),
             "rejected mask {}",
             wrong.rejected
         );
-        let none = &by_id("log-4")?.promoted;
-        ensure!(none.present() == 0 && none.rejected == 0, "absent fields");
+        let none = &by_id(&rows[3].id)?.promoted;
+        let kept = match signal {
+            Signal::Logs => 0,
+            Signal::Spans => Field::TraceId.bit(),
+        };
+        ensure!(
+            none.present() == kept && none.rejected == 0,
+            "absent fields"
+        );
         Ok("present, empty, 256-byte, wrong-type, oversize and absent values".into())
     }
 
     async fn replay(&self) -> Result<String> {
         let tenant = self.tenant("replay")?;
-        let written = self.rows(Corpus::default(), "a", 20)?;
+        let written = self.records(Corpus::default(), "a", 20)?;
         let batch = self.batch()?;
         self.write_as(&tenant, &batch, &written).await?;
         self.write_as(&tenant, &batch, &written).await?;
         self.drain().await;
-        let page = self.all(&tenant, Signal::Logs).await?;
+        let page = self.all(&tenant, self.signal()).await?;
         let raw = page.rows.len();
         let stored = logical(page.rows);
         same(&written, &stored)?;
@@ -521,7 +577,7 @@ impl<A: Adapter> Suite<'_, A> {
 
     async fn lost_reply<H: Harness>(&self, harness: &mut H) -> Result<String> {
         let tenant = self.tenant("lost")?;
-        let written = self.rows(Corpus::default(), "a", 10)?;
+        let written = self.records(Corpus::default(), "a", 10)?;
         let batch = self.batch()?;
         harness.set_reply_loss(true);
         let first = self
@@ -533,39 +589,40 @@ impl<A: Adapter> Suite<'_, A> {
             matches!(first, Err(StoreError::Indeterminate(_))),
             "a lost reply must be indeterminate, got {first:?}"
         );
-        self.settle(&tenant, &written).await?;
-        let committed = logical(self.all(&tenant, Signal::Logs).await?.rows);
+        // Visibility is promised for an acknowledged write, not for this one.
+        self.wait_visible(&tenant, &written).await?;
+        let committed = logical(self.all(&tenant, self.signal()).await?.rows);
         same(&written, &committed).context("before the retry")?;
         self.write_as(&tenant, &batch, &written).await?;
         self.drain().await;
-        let stored = logical(self.all(&tenant, Signal::Logs).await?.rows);
+        let stored = logical(self.all(&tenant, self.signal()).await?.rows);
         same(&written, &stored).context("after the retry")?;
         Ok("indeterminate, committed, and one logical copy after retry".into())
     }
 
     async fn identical_records(&self) -> Result<String> {
         let tenant = self.tenant("identical")?;
-        let one = self.rows(Corpus::default(), "a", 1)?.remove(0);
+        let one = self.records(Corpus::default(), "a", 1)?.remove(0);
         let twin = Row {
             id: RecordId::new("twin")?,
             data: one.data.clone(),
         };
         self.write(&tenant, &[one.clone(), twin.clone(), one.clone()])
             .await?;
-        let stored = logical(self.all(&tenant, Signal::Logs).await?.rows);
+        let stored = logical(self.all(&tenant, self.signal()).await?.rows);
         same(&[one, twin], &stored)?;
         Ok("equal content under two IDs counts as two".into())
     }
 
     async fn time_range(&self) -> Result<String> {
         let tenant = self.tenant("range")?;
-        let written = self.rows(Corpus::default(), "a", 8)?;
+        let written = self.records(Corpus::default(), "a", 8)?;
         self.write(&tenant, &written).await?;
         let at = |index: usize| written[index].data.time_ns();
         let ask = |start_ns, end_ns, limit| {
             self.adapter.time_range(
                 Call::new(&tenant),
-                Signal::Logs,
+                self.signal(),
                 Window { start_ns, end_ns },
                 limit,
             )
@@ -592,9 +649,16 @@ impl<A: Adapter> Suite<'_, A> {
     /// One page of several megabytes, more than a store's default message size.
     async fn large_page(&self) -> Result<String> {
         let tenant = self.tenant("large")?;
-        let written = self.rows(Corpus::default(), "a", LIMIT as u64)?;
+        let mut written = self.records(Corpus::default(), "a", LIMIT as u64)?;
+        // The corpus's spans are too small for this on their own.
+        for row in &mut written {
+            if let Data::Span(span) = &mut row.data {
+                let padding = text("observer.test.padding", &"x".repeat(2048));
+                span.span.attributes.push(padding);
+            }
+        }
         self.write(&tenant, &written).await?;
-        let stored = logical(self.all(&tenant, Signal::Logs).await?.rows);
+        let stored = logical(self.all(&tenant, self.signal()).await?.rows);
         same(&written, &stored)?;
         let bytes: usize = written.iter().map(encoded_len).sum();
         ensure!(bytes > 2 << 20, "page of {bytes} record bytes is too small");
@@ -603,13 +667,17 @@ impl<A: Adapter> Suite<'_, A> {
 
     async fn late_arrival(&self) -> Result<String> {
         let tenant = self.tenant("late")?;
-        let mut written = self.rows(Corpus::default(), "a", 2)?;
-        if let Data::Log(log) = &mut written[1].data {
-            log.record.time_unix_nano -= 30 * HOUR_NS;
+        let mut written = self.records(Corpus::default(), "a", 2)?;
+        match &mut written[1].data {
+            Data::Log(log) => log.record.time_unix_nano -= 30 * HOUR_NS,
+            Data::Span(span) => {
+                span.span.start_time_unix_nano -= 30 * HOUR_NS;
+                span.span.end_time_unix_nano -= 30 * HOUR_NS;
+            }
         }
         self.write(&tenant, &written[..1]).await?;
         self.write(&tenant, &written[1..]).await?;
-        let stored = logical(self.all(&tenant, Signal::Logs).await?.rows);
+        let stored = logical(self.all(&tenant, self.signal()).await?.rows);
         written.reverse();
         same(&written, &stored)?;
         Ok("a record 30h behind the newest is stored and ordered".into())
@@ -618,23 +686,24 @@ impl<A: Adapter> Suite<'_, A> {
     /// A long trace, then the same lookup under a limit and a window.
     async fn trace_lookup(&self) -> Result<String> {
         let tenant = self.tenant("trace")?;
-        let mut written = self.rows(Corpus::default(), "a", 125)?;
+        let signal = self.signal();
+        let mut written = self.records(Corpus::default(), "a", 125)?;
         let shared = trace_of(&written[1])?;
         for row in &mut written[2..121] {
-            if let Data::Log(log) = &mut row.data {
-                log.record.trace_id = shared.0.to_vec();
-            }
+            set_trace(row, shared);
+        }
+        // Spans come in trees that share a trace; the first record must not.
+        if trace_of(&written[0])? == shared {
+            set_trace(&mut written[0], TraceId([1; 16]));
         }
         self.write(&tenant, &written).await?;
         let long = &written[1..121];
-        same(long, &self.by_trace(&tenant, Signal::Logs, shared).await?).context("shared trace")?;
+        same(long, &self.by_trace(&tenant, signal, shared).await?).context("shared trace")?;
         let single = self
-            .by_trace(&tenant, Signal::Logs, trace_of(&written[0])?)
+            .by_trace(&tenant, signal, trace_of(&written[0])?)
             .await?;
         same(&written[..1], &single).context("single-record trace")?;
-        let unknown = self
-            .by_trace(&tenant, Signal::Logs, TraceId([9; 16]))
-            .await?;
+        let unknown = self.by_trace(&tenant, signal, TraceId([9; 16])).await?;
         ensure!(
             unknown.is_empty(),
             "unknown trace returned {}",
@@ -643,7 +712,7 @@ impl<A: Adapter> Suite<'_, A> {
         let at = |index: usize| written[index].data.time_ns();
         let ask = |window, limit| {
             self.adapter
-                .trace(Call::new(&tenant), Signal::Logs, shared, window, limit)
+                .trace(Call::new(&tenant), signal, shared, window, limit)
         };
         let short = ask(self.everything(), 5).await?;
         page_is(short, &long[..5], true).context("limit 5 of 120")?;
@@ -662,32 +731,35 @@ impl<A: Adapter> Suite<'_, A> {
     /// lookup something to truncate and to leave outside a window.
     async fn record_lookup(&self) -> Result<String> {
         let tenant = self.tenant("record")?;
-        let written = self.rows(Corpus::default(), "a", 8)?;
+        let signal = self.signal();
+        let written = self.records(Corpus::default(), "a", 8)?;
         self.write(&tenant, &written).await?;
         let mut changed = written[4].clone();
-        if let Data::Log(log) = &mut changed.data {
-            log.record.time_unix_nano += 500;
+        match &mut changed.data {
+            Data::Log(log) => log.record.time_unix_nano += 500,
+            Data::Span(span) => {
+                span.span.start_time_unix_nano += 500;
+                span.span.end_time_unix_nano += 500;
+            }
         }
         self.write(&tenant, std::slice::from_ref(&changed)).await?;
         let versions = [written[4].clone(), changed];
         let id = &versions[0].id;
-        same(&versions, &self.by_id(&tenant, Signal::Logs, id).await?)?;
+        same(&versions, &self.by_id(&tenant, signal, id).await?)?;
         // A second version at the very same time, which a store that replaces
         // rows by tenant, time and ID would lose.
         let mut rival = written[6].clone();
-        if let Data::Log(log) = &mut rival.data {
-            log.record.severity_text = "rival".into();
-        }
+        diverge(&mut rival);
         self.write(&tenant, std::slice::from_ref(&rival)).await?;
-        let found = self.by_id(&tenant, Signal::Logs, &rival.id).await?;
+        let found = self.by_id(&tenant, signal, &rival.id).await?;
         same(&[written[6].clone(), rival], &found).context("two versions at one time")?;
         let unknown = self
-            .by_id(&tenant, Signal::Logs, &RecordId::new("log-99")?)
+            .by_id(&tenant, signal, &RecordId::new("absent")?)
             .await?;
         ensure!(unknown.is_empty(), "unknown ID returned {}", unknown.len());
         let ask = |window, limit| {
             self.adapter
-                .record(Call::new(&tenant), Signal::Logs, id, window, limit)
+                .record(Call::new(&tenant), signal, id, window, limit)
         };
         let short = ask(self.everything(), 1).await?;
         page_is(short, &versions[..1], true).context("limit 1 of 2")?;
@@ -711,41 +783,39 @@ impl<A: Adapter> Suite<'_, A> {
     /// Two tenants with the same record, trace and span IDs, and a third that
     /// wrote nothing.
     async fn tenant_isolation(&self) -> Result<String> {
+        let signal = self.signal();
         let owners = ["a", "b"];
         // One batch ID for both: it names a batch within a tenant only.
         let batch = self.batch()?;
         for owner in owners {
-            let rows = self.rows(Corpus::default(), owner, 8)?;
+            let rows = self.records(Corpus::default(), owner, 8)?;
             self.write_as(&self.tenant(&format!("iso-{owner}"))?, &batch, &rows)
                 .await?;
         }
         for owner in owners {
             let tenant = self.tenant(&format!("iso-{owner}"))?;
-            let own = self.rows(Corpus::default(), owner, 8)?;
-            let stored = logical(self.all(&tenant, Signal::Logs).await?.rows);
+            let own = self.records(Corpus::default(), owner, 8)?;
+            let stored = logical(self.all(&tenant, signal).await?.rows);
             same(&own, &stored).with_context(|| format!("time range as {owner}"))?;
             self.reconcile(Corpus::default(), owner, 8, &stored)?;
-            let traced = self
-                .by_trace(&tenant, Signal::Logs, trace_of(&own[2])?)
-                .await?;
-            same(&own[2..3], &traced).with_context(|| format!("trace as {owner}"))?;
-            let found = self.by_id(&tenant, Signal::Logs, &own[2].id).await?;
+            let traced = self.by_trace(&tenant, signal, trace_of(&own[2])?).await?;
+            same(&in_trace(&own, trace_of(&own[2])?)?, &traced)
+                .with_context(|| format!("trace as {owner}"))?;
+            let found = self.by_id(&tenant, signal, &own[2].id).await?;
             same(&own[2..3], &found).with_context(|| format!("record as {owner}"))?;
         }
         let bystander = self.tenant("iso-c")?;
-        let shared = self.rows(Corpus::default(), "a", 3)?.remove(2);
+        let shared = self.records(Corpus::default(), "a", 3)?.remove(2);
         ensure!(
-            self.all(&bystander, Signal::Logs).await?.rows.is_empty(),
+            self.all(&bystander, signal).await?.rows.is_empty(),
             "time range as c"
         );
         let traced = self
-            .by_trace(&bystander, Signal::Logs, trace_of(&shared)?)
+            .by_trace(&bystander, signal, trace_of(&shared)?)
             .await?;
         ensure!(traced.is_empty(), "trace as c");
         ensure!(
-            self.by_id(&bystander, Signal::Logs, &shared.id)
-                .await?
-                .is_empty(),
+            self.by_id(&bystander, signal, &shared.id).await?.is_empty(),
             "record as c"
         );
         Ok("time range, trace and record lookups stay inside the tenant".into())
@@ -755,14 +825,14 @@ impl<A: Adapter> Suite<'_, A> {
     /// that first query; otherwise wait and report how long it took.
     async fn visibility(&self) -> Result<String> {
         let tenant = self.tenant("visible")?;
-        let written = self.rows(Corpus::default(), "a", 10)?;
+        let written = self.records(Corpus::default(), "a", 10)?;
         let declared = self.visible_on_success();
         self.adapter
             .write(Call::new(&tenant), &self.batch()?, &written)
             .await?;
         let replied = Instant::now();
         loop {
-            let stored = logical(self.all(&tenant, Signal::Logs).await?.rows);
+            let stored = logical(self.all(&tenant, self.signal()).await?.rows);
             if stored.len() >= written.len() {
                 same(&written, &stored)?;
                 return Ok(format!(
@@ -789,12 +859,12 @@ impl<A: Adapter> Suite<'_, A> {
         let declared = self.adapter.declarations();
         let tenant = self.tenant("limit")?;
         // Enough rows for reading them all to outlast a millisecond.
-        let written = self.rows(Corpus::default(), "a", LIMIT as u64)?;
+        let written = self.records(Corpus::default(), "a", LIMIT as u64)?;
         self.write(&tenant, &written).await?;
         let read = |limit| {
             self.adapter.time_range(
                 Call::within(&tenant, limit),
-                Signal::Logs,
+                self.signal(),
                 self.everything(),
                 LIMIT,
             )
@@ -817,7 +887,7 @@ impl<A: Adapter> Suite<'_, A> {
             }
             same(
                 std::slice::from_ref(&written[6]),
-                &self.by_id(&tenant, Signal::Logs, &written[6].id).await?,
+                &self.by_id(&tenant, self.signal(), &written[6].id).await?,
             )?;
             "a 1 ms limit ends a query as TimedOut"
         } else {
@@ -842,7 +912,7 @@ impl<A: Adapter> Suite<'_, A> {
             refuses(refused, Capability::WriteTimeLimit)?;
             self.drain().await;
             ensure!(
-                self.all(&tenant, Signal::Logs).await?.rows.is_empty(),
+                self.all(&tenant, self.signal()).await?.rows.is_empty(),
                 "a refused write stored a row"
             );
             return Ok("write limit refused".into());
@@ -861,22 +931,24 @@ impl<A: Adapter> Suite<'_, A> {
             }
         }
         self.drain().await;
-        let kept = logical(self.all(&tenant, Signal::Logs).await?.rows).len() - one.len();
+        let kept = logical(self.all(&tenant, self.signal()).await?.rows).len() - one.len();
         // A timed-out write may or may not be stored; the same batch ID makes
         // writing it again safe either way.
         self.write_as(&tenant, &batch, many).await?;
         self.drain().await;
-        same(rows, &logical(self.all(&tenant, Signal::Logs).await?.rows))?;
+        same(rows, &logical(self.all(&tenant, self.signal()).await?.rows))?;
         Ok(format!(
             "a 1 ms write is TimedOut ({kept} of {} rows stored by it), then retried once",
             many.len()
         ))
     }
 
-    /// Spans get the checks logs get, and stay apart from logs.
+    /// Spans get the checks logs get, and stay apart from logs. A signal the
+    /// adapter does not declare is refused.
     async fn span_checks(&self) -> Result<String> {
-        if !self.adapter.declarations().signals.contains(&Signal::Spans) {
-            return self.no_spans().await;
+        if !self.declares(Signal::Spans) {
+            self.refused(Signal::Spans).await?;
+            return Ok("not declared; spans are refused".into());
         }
         let spans = Signal::Spans;
         let variants = [
@@ -974,6 +1046,11 @@ impl<A: Adapter> Suite<'_, A> {
             "spans as c"
         );
 
+        if !self.declares(Signal::Logs) {
+            self.refused(Signal::Logs).await?;
+            return Ok("three corpora, replay, trace, record and tenant; logs are refused".into());
+        }
+
         // One record ID and one trace ID in both signals of one tenant.
         let tenant = self.tenant("span-signals")?;
         let span = self.spans(Corpus::default(), "a", 1)?.remove(0);
@@ -1009,45 +1086,41 @@ impl<A: Adapter> Suite<'_, A> {
         Ok("three corpora, replay, trace, record, tenant and signal separation".into())
     }
 
-    /// An adapter without spans refuses them, whole batches included.
-    async fn no_spans(&self) -> Result<String> {
-        let tenant = self.tenant("no-spans")?;
-        let spans = Capability::Signal(Signal::Spans);
-        let mixed = [
-            self.rows(Corpus::default(), "a", 1)?.remove(0),
-            self.spans(Corpus::default(), "a", 1)?.remove(0),
-        ];
-        let id = &mixed[1].id;
+    /// An adapter without a signal refuses it, whole batches included.
+    async fn refused(&self, missing: Signal) -> Result<()> {
+        let tenant = self.tenant("refused")?;
+        let wanted = Capability::Signal(missing);
+        let log = self.rows(Corpus::default(), "a", 1)?.remove(0);
+        let span = self.spans(Corpus::default(), "a", 1)?.remove(0);
+        let id = match missing {
+            Signal::Logs => log.id.clone(),
+            Signal::Spans => span.id.clone(),
+        };
         let call = Call::new(&tenant);
         refuses(
-            self.adapter.write(call, &self.batch()?, &mixed).await,
-            spans,
+            self.adapter.write(call, &self.batch()?, &[log, span]).await,
+            wanted,
         )?;
         self.drain().await;
         ensure!(
-            self.all(&tenant, Signal::Logs).await?.rows.is_empty(),
+            self.all(&tenant, self.signal()).await?.rows.is_empty(),
             "a refused batch stored a row"
         );
         let window = self.everything();
         refuses(
-            self.adapter
-                .time_range(call, Signal::Spans, window, LIMIT)
-                .await,
-            spans,
+            self.adapter.time_range(call, missing, window, LIMIT).await,
+            wanted,
         )?;
         refuses(
             self.adapter
-                .trace(call, Signal::Spans, TraceId([1; 16]), window, LIMIT)
+                .trace(call, missing, TraceId([1; 16]), window, LIMIT)
                 .await,
-            spans,
+            wanted,
         )?;
         refuses(
-            self.adapter
-                .record(call, Signal::Spans, id, window, LIMIT)
-                .await,
-            spans,
-        )?;
-        Ok("not declared; spans are refused".into())
+            self.adapter.record(call, missing, &id, window, LIMIT).await,
+            wanted,
+        )
     }
 
     /// Ask one aggregate and compare it with the same one over `written`.
@@ -1088,7 +1161,10 @@ impl<A: Adapter> Suite<'_, A> {
             sparse_fields: true,
             ..Corpus::default()
         };
-        let mut cases = vec![(self.rows(sparse, "a", 40)?, Field::Severity)];
+        let mut cases = Vec::new();
+        if declared.signals.contains(&Signal::Logs) {
+            cases.push((self.rows(sparse, "a", 40)?, Field::Severity));
+        }
         if declared.signals.contains(&Signal::Spans) {
             cases.push((self.spans(sparse, "a", 40)?, Field::Duration));
         }
@@ -1199,11 +1275,10 @@ impl<A: Adapter> Suite<'_, A> {
         let declared = self.adapter.declarations();
         let tenant = self.tenant("delete-a")?;
         let other = self.tenant("delete-b")?;
-        let written = self.rows(Corpus::default(), "a", 8)?;
+        let signal = self.signal();
+        let written = self.records(Corpus::default(), "a", 8)?;
         let mut rival = written[2].clone();
-        if let Data::Log(log) = &mut rival.data {
-            log.record.severity_text = "rival".into();
-        }
+        diverge(&mut rival);
         self.write(&tenant, &written).await?;
         self.write(&tenant, std::slice::from_ref(&rival)).await?;
         self.write(&other, &written).await?;
@@ -1212,20 +1287,18 @@ impl<A: Adapter> Suite<'_, A> {
         let gone = [
             written[1].id.clone(),
             written[2].id.clone(),
-            RecordId::new("log-99")?,
+            RecordId::new("absent")?,
         ];
         if declared.deletion.is_none() {
-            let refused = self
-                .adapter
-                .delete(Call::new(&tenant), Signal::Logs, &gone)
-                .await;
+            let refused = self.adapter.delete(Call::new(&tenant), signal, &gone).await;
             refuses(refused, Capability::Deletion)?;
             self.drain().await;
-            same(&all, &logical(self.all(&tenant, Signal::Logs).await?.rows))?;
+            same(&all, &logical(self.all(&tenant, signal).await?.rows))?;
             return Ok("not declared; deletion is refused".into());
         }
         // A span under one of the doomed IDs, which deleting logs must not touch.
-        let spare = if declared.signals.contains(&Signal::Spans) {
+        // With one signal there is no other to spare.
+        let spare = if signal == Signal::Logs && declared.signals.contains(&Signal::Spans) {
             let mut span = self.spans(Corpus::default(), "a", 1)?.remove(0);
             span.id = written[1].id.clone();
             self.write(&tenant, std::slice::from_ref(&span)).await?;
@@ -1234,31 +1307,29 @@ impl<A: Adapter> Suite<'_, A> {
             None
         };
         self.adapter
-            .delete(Call::new(&tenant), Signal::Logs, &gone)
+            .delete(Call::new(&tenant), signal, &gone)
             .await
             .context("delete")?;
         self.drain().await;
         let kept: Vec<Row> = all.into_iter().filter(|r| !gone.contains(&r.id)).collect();
-        same(&kept, &logical(self.all(&tenant, Signal::Logs).await?.rows))
-            .context("after delete")?;
+        same(&kept, &logical(self.all(&tenant, signal).await?.rows)).context("after delete")?;
         for id in &gone {
-            let found = self.by_id(&tenant, Signal::Logs, id).await?;
+            let found = self.by_id(&tenant, signal, id).await?;
             ensure!(found.is_empty(), "{id:?} is still found by ID");
         }
         let traced = self
-            .by_trace(&tenant, Signal::Logs, trace_of(&written[2])?)
+            .by_trace(&tenant, signal, trace_of(&written[2])?)
             .await?;
-        ensure!(traced.is_empty(), "a deleted record is found by trace");
+        // Spans of one trace share it, so others of the trace remain.
+        same(&in_trace(&kept, trace_of(&written[2])?)?, &traced)
+            .context("by trace after delete")?;
         let count = AggregateQuery::Count {
             group_by: Field::Service,
         };
         self.aggregate_is(&tenant, &kept, count, self.everything())
             .await?;
-        same(
-            &written,
-            &logical(self.all(&other, Signal::Logs).await?.rows),
-        )
-        .context("another tenant's records")?;
+        same(&written, &logical(self.all(&other, signal).await?.rows))
+            .context("another tenant's records")?;
         if let Some(span) = spare {
             let found = self.by_id(&tenant, Signal::Spans, &span.id).await?;
             same(std::slice::from_ref(&span), &found).context("the other signal")?;
@@ -1266,11 +1337,11 @@ impl<A: Adapter> Suite<'_, A> {
         // Asking again, or for nothing, changes nothing.
         for ids in [&gone[..], &[]] {
             self.adapter
-                .delete(Call::new(&tenant), Signal::Logs, ids)
+                .delete(Call::new(&tenant), signal, ids)
                 .await
                 .context("delete again")?;
         }
-        same(&kept, &logical(self.all(&tenant, Signal::Logs).await?.rows))?;
+        same(&kept, &logical(self.all(&tenant, signal).await?.rows))?;
         Ok("every version of the named IDs, in one tenant and signal".into())
     }
 
@@ -1279,11 +1350,11 @@ impl<A: Adapter> Suite<'_, A> {
     /// one. The round trip first means a dead store fails instead.
     async fn durability(&self) -> Result<String> {
         let tenant = self.tenant("durable")?;
-        let written = self.rows(Corpus::default(), "a", 2)?;
+        let written = self.records(Corpus::default(), "a", 2)?;
         self.write(&tenant, &written).await?;
         same(
             &written,
-            &logical(self.all(&tenant, Signal::Logs).await?.rows),
+            &logical(self.all(&tenant, self.signal()).await?.rows),
         )?;
         if self.adapter.declarations().synced_before_ack {
             return Err(finding(
@@ -1296,24 +1367,22 @@ impl<A: Adapter> Suite<'_, A> {
 
     async fn restart<H: Harness>(&self, harness: &mut H) -> Result<String> {
         let tenant = self.tenant("restart")?;
-        let written = self.rows(Corpus::default(), "a", 40)?;
-        let spans = if self.adapter.declarations().signals.contains(&Signal::Spans) {
-            self.spans(Corpus::default(), "a", 40)?
-        } else {
-            Vec::new()
-        };
+        let mut written = Vec::new();
+        if self.declares(Signal::Logs) {
+            written.push((Signal::Logs, self.rows(Corpus::default(), "a", 40)?));
+        }
+        if self.declares(Signal::Spans) {
+            written.push((Signal::Spans, self.spans(Corpus::default(), "a", 40)?));
+        }
         // Killed straight after the last reply, before any wait to see the rows.
-        self.send(&tenant, &written).await?;
-        self.send(&tenant, &spans).await?;
+        for (_, rows) in &written {
+            self.send(&tenant, rows).await?;
+        }
         harness.restart().await?;
-        self.settle(&tenant, &written).await?;
-        let stored = logical(self.all(&tenant, Signal::Logs).await?.rows);
-        same(&written, &stored)?;
-        self.reconcile(Corpus::default(), "a", 40, &stored)?;
-        if !spans.is_empty() {
-            self.settle(&tenant, &spans).await?;
-            let stored = logical(self.all(&tenant, Signal::Spans).await?.rows);
-            same(&spans, &stored)?;
+        for (signal, rows) in &written {
+            self.settle(&tenant, rows).await?;
+            let stored = logical(self.all(&tenant, *signal).await?.rows);
+            same(rows, &stored)?;
             self.reconcile(Corpus::default(), "a", 40, &stored)?;
         }
         Ok("every acknowledged record survived a killed store process".into())
@@ -1513,6 +1582,32 @@ fn delivery(owner: &str, row: &StoredRow) -> Result<reconcile::Delivery> {
         record_id: Some(row.id.as_str().into()),
         content: content.to_string(),
     })
+}
+
+fn set_trace(row: &mut Row, trace: TraceId) {
+    match &mut row.data {
+        Data::Log(log) => log.record.trace_id = trace.0.to_vec(),
+        Data::Span(span) => span.span.trace_id = trace.0.to_vec(),
+    }
+}
+
+/// Make another version of a record: the same ID and time, other content.
+fn diverge(row: &mut Row) {
+    match &mut row.data {
+        Data::Log(log) => log.record.severity_text = "rival".into(),
+        Data::Span(span) => span.span.name = "rival".into(),
+    }
+}
+
+/// The rows of one trace.
+fn in_trace(rows: &[Row], trace: TraceId) -> Result<Vec<Row>> {
+    let mut found = Vec::new();
+    for row in rows {
+        if trace_of(row)? == trace {
+            found.push(row.clone());
+        }
+    }
+    Ok(found)
 }
 
 fn trace_of(row: &Row) -> Result<TraceId> {

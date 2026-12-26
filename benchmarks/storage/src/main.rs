@@ -1,5 +1,6 @@
 //! Run the shared suite against a real store, then run it again against each
-//! negative control. ClickHouse also gets the proofs the suite cannot make.
+//! negative control. ClickHouse and VictoriaTraces also get the proofs the
+//! suite cannot make.
 //! Exits nonzero unless every check passes (durability may be unverified), every
 //! control that applies is caught by the check written for it, and every proof
 //! holds.
@@ -15,8 +16,10 @@ use storage_bench::controls::{Broken, Fault};
 use storage_bench::harness::LokiHarness;
 use storage_bench::loki::Loki;
 use storage_bench::suite::{self, Config, Harness, Report, Verdict};
+use storage_bench::victoriatraces_proofs;
+use storage_bench::victoriatraces_server::VictoriaTracesServer;
 
-const USAGE: &str = "usage: storage-bench --store loki|clickhouse --bin <server> \
+const USAGE: &str = "usage: storage-bench --store loki|clickhouse|victoriatraces --bin <server> \
                      [--config <loki.yaml>] --out <report.json>";
 
 struct Arguments {
@@ -134,6 +137,14 @@ async fn main() -> Result<()> {
             let (ok, report, controls) = trial(&adapter, &mut server, config).await;
             println!("== clickhouse proofs");
             let proofs = clickhouse_proofs::run(&mut server).await;
+            (ok, report, controls, proofs)
+        }
+        "victoriatraces" => {
+            let mut server = VictoriaTracesServer::start(&arguments.binary, &directory).await?;
+            let adapter = server.adapter();
+            let (ok, report, controls) = trial(&adapter, &mut server, config).await;
+            println!("== victoriatraces proofs");
+            let proofs = victoriatraces_proofs::run(&mut server).await;
             (ok, report, controls, proofs)
         }
         other => bail!("unknown store {other}; {USAGE}"),

@@ -329,7 +329,7 @@ impl<'a> Reader<'a> {
 }
 
 /// The lossless copy.
-fn encode_data(data: &Data) -> Vec<u8> {
+pub(crate) fn encode_data(data: &Data) -> Vec<u8> {
     match data {
         Data::Log(log) => ResourceLogs {
             resource: log.resource.clone(),
@@ -354,7 +354,7 @@ fn encode_data(data: &Data) -> Vec<u8> {
     }
 }
 
-fn decode_data(signal: Signal, bytes: &[u8]) -> Result<Data, StoreError> {
+pub(crate) fn decode_data(signal: Signal, bytes: &[u8]) -> Result<Data, StoreError> {
     let corrupt = || StoreError::Corrupt("lossless copy");
     match signal {
         Signal::Logs => {

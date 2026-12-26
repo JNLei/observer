@@ -1,6 +1,6 @@
 //! Storage trial for P2 (ADR-020): one adapter contract, one suite that every
-//! adapter must pass, a Loki logs adapter and a ClickHouse logs and spans
-//! adapter. It informs the owner's G2 storage engine decision and selects
+//! adapter must pass, a Loki logs adapter, a ClickHouse logs and spans adapter
+//! and a VictoriaTraces spans adapter. It informs the owner's G2 storage engine decision and selects
 //! nothing. Not part of the product backend.
 
 pub mod clickhouse;
@@ -14,3 +14,6 @@ pub mod loki;
 mod memory;
 pub mod promote;
 pub mod suite;
+pub mod victoriatraces;
+pub mod victoriatraces_proofs;
+pub mod victoriatraces_server;

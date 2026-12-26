@@ -38,6 +38,14 @@ CLICKHOUSE_SHA256 = "3a42e96cff225acebf725da0978114ce838924477e5655705eb70ee239f
 # The download is self-extracting: its first run replaces the file with the
 # server itself. Derived at install time from the verified download above.
 CLICKHOUSE_EXEC_SHA256 = "dc713c366a0a25bd8681b4fba41ec4ab4bb5dadf1532e42523f972e326d10100"
+# VictoriaTraces, pinned for macOS arm64 only: the release archive and digest
+# the v0.3 trial used.
+VICTORIATRACES_VERSION = "0.13.0"
+VICTORIATRACES_URL = ("https://github.com/VictoriaMetrics/VictoriaTraces/releases/download/"
+                      "v0.13.0/victoria-traces-darwin-arm64-v0.13.0.tar.gz")
+VICTORIATRACES_SHA256 = "b0553e27fa77d979ab14032a3463dab5464776883cfb0bdc61fd071db93b8650"
+# Derived at install time from the verified archive's one member.
+VICTORIATRACES_EXEC_SHA256 = "ac8c3ee49c2ff8d51358353f843a92c06d112922b1f731717f5c3139d7cf7e05"
 
 
 def download(name, url, path, expected):
@@ -69,6 +77,31 @@ def install_clickhouse():
         print(f"Installed clickhouse {CLICKHOUSE_VERSION} from verified download {CLICKHOUSE_SHA256}")
 
 
+def install_victoriatraces():
+    with tempfile.TemporaryDirectory(dir=BIN) as d:
+        archive = Path(d) / "archive"
+        download("victoria-traces", VICTORIATRACES_URL, archive, VICTORIATRACES_SHA256)
+        binary = Path(d) / "victoria-traces"
+        with tarfile.open(archive) as bundle:
+            # Listed so that a licence file, if the release ships one, is on record.
+            print("victoria-traces archive holds: " + ", ".join(bundle.getnames()))
+            with bundle.extractfile("victoria-traces-prod") as source, binary.open("wb") as output:
+                shutil.copyfileobj(source, output)
+        # Only a verified file is made executable and run.
+        binary.chmod(0o755)
+        reply = subprocess.run([str(binary), "-version"], cwd=d, check=True,
+                               capture_output=True, text=True, timeout=60)
+        version = (reply.stdout + reply.stderr).strip()
+        if f"-tags-v{VICTORIATRACES_VERSION}-" not in version:
+            raise ValueError(f"victoria-traces reports the wrong version: {version}")
+        installed = hashlib.sha256(binary.read_bytes()).hexdigest()
+        if installed != VICTORIATRACES_EXEC_SHA256:
+            raise ValueError(f"victoria-traces executable digest mismatch (derived {installed})")
+        (BIN / "victoria-traces.sha256").write_text(installed + "\n")
+        binary.replace(BIN / "victoria-traces")
+        print(f"Installed {version} from verified archive {VICTORIATRACES_SHA256}")
+
+
 def install(name, url, member, expected, exec_expected=None):
     with tempfile.TemporaryDirectory(dir=BIN) as d:
         archive = Path(d) / "archive"
@@ -95,15 +128,20 @@ if __name__ == "__main__":
         raise SystemExit("Supported trial hosts are macOS and Linux on amd64 and arm64")
     import argparse
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--only", choices=("clickhouse", "collector", "loki"), default=None,
-                        help="install only one pinned tool; clickhouse is installed only when named")
+    parser.add_argument("--only", choices=("clickhouse", "collector", "loki", "victoria-traces"),
+                        default=None, help="install only one pinned tool; clickhouse and "
+                                           "victoria-traces are installed only when named")
     args = parser.parse_args()
     if args.only == "clickhouse" and (system, machine) != ("darwin", "arm64"):
         raise SystemExit("ClickHouse is pinned for macOS arm64 only")
+    if args.only == "victoria-traces" and (system, machine) != ("darwin", "arm64"):
+        raise SystemExit("VictoriaTraces is pinned for macOS arm64 only")
     loki, collector = ARCHIVES[system, machine]
     BIN.mkdir(parents=True, exist_ok=True)
     if args.only == "clickhouse":
         install_clickhouse()
+    if args.only == "victoria-traces":
+        install_victoriatraces()
     base = "https://github.com"
     if args.only in (None, "loki"):
         member = f"loki-{system}-{machine}"

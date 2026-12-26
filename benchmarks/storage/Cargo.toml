@@ -3,7 +3,7 @@ name = "storage-bench"
 version = "0.1.0"
 edition = "2021"
 publish = false
-description = "Storage trial (P2): the adapter contract, its shared suite, and Loki and ClickHouse adapters. Loopback and temporary directories only; no engine is selected."
+description = "Storage trial (P2): the adapter contract, its shared suite, and Loki, ClickHouse and VictoriaTraces adapters. Loopback and temporary directories only; no engine is selected."
 
 [dependencies]
 anyhow = "1"

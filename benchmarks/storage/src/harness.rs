@@ -33,9 +33,14 @@ pub struct LokiHarness {
     _relay: JoinSet<()>,
 }
 
-/// Forward one connection. When armed and the request is a push, let Loki answer
-/// it and then hang up without passing the answer on.
-async fn relay(mut client: UnixStream, target: PathBuf, lose_reply: Arc<AtomicBool>) {
+/// Forward one connection. When armed and the connection opens with `write`, let
+/// the store answer it and then hang up without passing the answer on.
+pub(crate) async fn relay(
+    mut client: UnixStream,
+    target: PathBuf,
+    lose_reply: Arc<AtomicBool>,
+    write: &'static [u8],
+) {
     let Ok(mut store) = UnixStream::connect(target).await else {
         return;
     };
@@ -43,7 +48,7 @@ async fn relay(mut client: UnixStream, target: PathBuf, lose_reply: Arc<AtomicBo
     let Ok(read) = client.read(&mut first).await else {
         return;
     };
-    let lose = first[..read].starts_with(b"POST ") && lose_reply.swap(false, Ordering::SeqCst);
+    let lose = first[..read].starts_with(write) && lose_reply.swap(false, Ordering::SeqCst);
     if store.write_all(&first[..read]).await.is_err() {
         return;
     }
@@ -82,7 +87,7 @@ impl LokiHarness {
             let mut connections = JoinSet::new();
             while let Ok((client, _)) = listener.accept().await {
                 while connections.try_join_next().is_some() {}
-                connections.spawn(relay(client, target.clone(), armed.clone()));
+                connections.spawn(relay(client, target.clone(), armed.clone(), b"POST "));
             }
         });
         let mut harness = LokiHarness {
