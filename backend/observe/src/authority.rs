@@ -253,6 +253,19 @@ pub(crate) struct ServiceAccountEntry {
     pub state: &'static str,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ServiceAccountConfig {
+    pub name: String,
+}
+
+#[derive(Serialize)]
+pub(crate) struct CreatedServiceAccount {
+    #[serde(flatten)]
+    pub account: ServiceAccountEntry,
+    pub policy_revision: i64,
+}
+
 /// Whether `s` has the form of a public id: 32 lowercase hex digits.
 pub(crate) fn public_id_ok(s: &str) -> bool {
     s.len() == 32 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
@@ -566,6 +579,14 @@ fn present(path: &Path) -> Result<bool> {
     }
 }
 
+/// An authority that cannot be used now is a retryable refusal.
+fn retryable(e: Error) -> Error {
+    match e {
+        Error::Internal => Error::Unavailable,
+        e => e,
+    }
+}
+
 impl Authority {
     /// Open the authority in `dir`, creating it first when `initialize` is set.
     /// Refuses to create one beside existing ingest logs: they are keyed by
@@ -875,19 +896,8 @@ impl Authority {
     ) -> Result<(i64, Page<ServiceAccountEntry>)> {
         self.read(|db| {
             let manager = Self::manager(db, key)?;
-            let (action, resource) = Permission::DiscoverServiceAccounts.parts();
-            // One statement, so that hidden and missing also fail alike.
-            let (tenant, revision): (i64, i64) = db
-                .query_row(
-                    &format!(
-                        "SELECT t.id, t.policy_version FROM tenants t
-                     WHERE t.public_id=?1 AND {GRANTED_ON_T}"
-                    ),
-                    params![tenant, manager, action, resource],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?
-                .ok_or(Error::Missing)?;
+            let (tenant, revision) =
+                Self::tenant_by_id(db, manager, tenant, Permission::DiscoverServiceAccounts)?;
             let mut stmt = db.prepare(
                 "SELECT public_id, name, disabled_at IS NOT NULL FROM principals
                  WHERE tenant_id=?1 AND kind='service_account' AND public_id > ?2
@@ -905,6 +915,132 @@ impl Authority {
         })
     }
 
+    /// Numeric key and policy revision of the tenant with public id `id`, under
+    /// the same rule as [`Self::managed_tenant`].
+    fn tenant_by_id(
+        db: &Connection,
+        principal: i64,
+        id: &str,
+        permission: Permission,
+    ) -> Result<(i64, i64)> {
+        let (action, resource) = permission.parts();
+        // One statement, so that hidden and missing also fail alike.
+        db.query_row(
+            &format!(
+                "SELECT t.id, t.policy_version FROM tenants t
+                 WHERE t.public_id=?1 AND {GRANTED_ON_T}"
+            ),
+            params![id, principal, action, resource],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?
+        .ok_or(Error::Missing)
+    }
+
+    /// Create a service account in the tenant with public id `tenant`. It holds
+    /// no grant and no credential, so it can do nothing yet. The right to issue
+    /// credentials covers this: issuing one already creates its service account.
+    pub(crate) fn create_service_account(
+        &self,
+        key: &Key,
+        tenant: &str,
+        spec: ServiceAccountConfig,
+    ) -> Result<CreatedServiceAccount> {
+        self.write(|db| {
+            let manager = Self::manager(db, key)?;
+            if !name_ok(&spec.name) {
+                return Err(Error::Invalid);
+            }
+            let (tenant, _) = Self::tenant_by_id(db, manager, tenant, Permission::IssueCredential)?;
+            let id = random_hex::<16>()?;
+            let created = db.execute(
+                "INSERT INTO principals(public_id,kind,tenant_id,name)
+                 VALUES(?1,'service_account',?2,?3) ON CONFLICT(tenant_id,name) DO NOTHING",
+                params![id, tenant, spec.name],
+            )?;
+            if created == 0 {
+                return Err(Error::Conflict);
+            }
+            // The triggers cover a new principal only through its credential.
+            let policy_revision = db.query_row(
+                "UPDATE tenants SET policy_version=policy_version+1 WHERE id=?1
+                 RETURNING policy_version",
+                [tenant],
+                |r| r.get(0),
+            )?;
+            Ok(CreatedServiceAccount {
+                account: ServiceAccountEntry {
+                    id,
+                    name: spec.name,
+                    state: "active",
+                },
+                policy_revision,
+            })
+        })
+    }
+
+    /// Issue a replacement for the credential with public id `credential`: the same
+    /// service account and scope, under a new id and token. No grant changes, so
+    /// a permission withdrawn from the account stays withdrawn. The original keeps
+    /// working until [`Self::revoke`], which would hold its undelivered batches.
+    ///
+    /// Needs the right to issue and to revoke, as finishing a rotation takes both.
+    /// A revoked credential or one of a disabled account is refused.
+    pub(crate) fn rotate(&self, key: &Key, tenant: &str, credential: &str) -> Result<Credential> {
+        self.write(|db| {
+            let manager = Self::manager(db, key)?;
+            let (tenant_id, _) =
+                Self::tenant_by_id(db, manager, tenant, Permission::IssueCredential)?;
+            Self::tenant_by_id(db, manager, tenant, Permission::RevokeCredential)?;
+            let (original, active): (i64, bool) = db
+                .query_row(
+                    &format!(
+                        "SELECT o.id, EXISTS(SELECT 1 FROM {ACTIVE_CREDENTIAL} WHERE c.id=o.id)
+                         FROM credentials o WHERE o.public_id=?1 AND o.tenant_id=?2"
+                    ),
+                    params![credential, tenant_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?
+                .ok_or(Error::Missing)?;
+            if !active {
+                return Err(Error::Conflict);
+            }
+            let id = random_hex::<16>()?;
+            let token = random_hex::<32>()?;
+            db.execute(
+                "INSERT INTO credentials(public_id,digest,tenant_id,service,ingest_logs,ingest_spans,policy_version,principal_id)
+                 SELECT ?1,?2,c.tenant_id,c.service,c.ingest_logs,c.ingest_spans,t.policy_version,c.principal_id
+                 FROM credentials c JOIN tenants t ON t.id=c.tenant_id WHERE c.id=?3",
+                params![id, Key::from_secret(token.as_bytes()).0.as_slice(), original],
+            )?;
+            let principal = db.query_row(
+                "SELECT p.public_id FROM credentials c JOIN principals p ON p.id=c.principal_id
+                 WHERE c.id=?1",
+                [original],
+                |r| r.get(0),
+            )?;
+            Ok(Credential {
+                id,
+                token,
+                principal,
+            })
+        })
+    }
+
+    /// Run `f` in one write transaction, committed only if it succeeds. Failures
+    /// are reported as in [`Self::read`].
+    fn write<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let transaction = || {
+            let mut db = self.db()?;
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let done = f(&tx)?;
+            tx.commit()?;
+            Ok(done)
+        };
+        transaction().map_err(retryable)
+    }
+
     /// Run `f` on one consistent snapshot of the authority. If that cannot be
     /// read, the answer is a retryable refusal.
     fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
@@ -913,10 +1049,7 @@ impl Authority {
             let tx = db.transaction()?;
             f(&tx)
         };
-        snapshot().map_err(|e| match e {
-            Error::Internal => Error::Unavailable,
-            e => e,
-        })
+        snapshot().map_err(retryable)
     }
 
     /// Bind `permission` on `tenant` to `principal`, if it is not already.

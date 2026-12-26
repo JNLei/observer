@@ -6,7 +6,7 @@
 //! hit the synchronous-FULL authority database.
 
 use crate::{
-    authority::{public_id_ok, Authority, CredentialConfig, TenantConfig},
+    authority::{public_id_ok, Authority, CredentialConfig, ServiceAccountConfig, TenantConfig},
     ingest::{self, json_reply, reply, App, JSON},
     Error, Result,
 };
@@ -94,6 +94,30 @@ pub(crate) async fn api(app: Arc<App>, req: Request<Incoming>, _started: Instant
                 json!({"policy_revision": revision, "service_accounts": page.items}),
                 page.next,
             )
+        }
+        (&Method::POST, ["api", "v1", "tenant-ids", tenant, "service-accounts"]) => {
+            let spec: ServiceAccountConfig = ingest::json_body(req).await?;
+            let tenant = (*tenant).to_string();
+            let authority = app.authority().clone();
+            let created = tokio::task::spawn_blocking(move || {
+                authority.create_service_account(&key, &tenant, spec)
+            })
+            .await
+            .map_err(|_| Error::Internal)??;
+            Ok(json_reply(201, json!(created)))
+        }
+        (
+            &Method::POST,
+            ["api", "v1", "tenant-ids", tenant, "credentials", credential, "rotate"],
+        ) => {
+            ingest::body(req, 0, Duration::from_secs(2)).await?;
+            let (tenant, original) = ((*tenant).to_string(), (*credential).to_string());
+            let authority = app.authority().clone();
+            let credential =
+                tokio::task::spawn_blocking(move || authority.rotate(&key, &tenant, &original))
+                    .await
+                    .map_err(|_| Error::Internal)??;
+            Ok(json_reply(201, json!(credential)))
         }
         (&Method::POST, ["api", "v1", "tenants"]) => {
             let spec: TenantConfig = ingest::json_body(req).await?;
