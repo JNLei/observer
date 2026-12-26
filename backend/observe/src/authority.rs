@@ -118,6 +118,8 @@ pub(crate) enum Permission {
     CreateTenant,
     IssueCredential,
     RevokeCredential,
+    DiscoverTenant,
+    DiscoverServiceAccounts,
 }
 
 impl Permission {
@@ -130,6 +132,8 @@ impl Permission {
             Self::CreateTenant => ("create", "tenants"),
             Self::IssueCredential => ("issue", "credentials"),
             Self::RevokeCredential => ("revoke", "credentials"),
+            Self::DiscoverTenant => ("discover", "tenant"),
+            Self::DiscoverServiceAccounts => ("discover", "service_accounts"),
         }
     }
 
@@ -141,7 +145,11 @@ impl Permission {
             Self::IngestLogs => "c.ingest_logs",
             Self::IngestSpans => "c.ingest_spans",
             Self::ReadStatus => "1",
-            Self::CreateTenant | Self::IssueCredential | Self::RevokeCredential => "0",
+            Self::CreateTenant
+            | Self::IssueCredential
+            | Self::RevokeCredential
+            | Self::DiscoverTenant
+            | Self::DiscoverServiceAccounts => "0",
         };
         let (action, resource) = self.parts();
         format!(
@@ -204,7 +212,53 @@ pub struct Credential {
     pub principal: String,
 }
 
-/// Format 0 (P1). [`UPGRADE_1`] and [`UPGRADE_2`] are always applied on top.
+/// SQL: whether principal ?2 holds a grant of action ?3 on resource ?4 for tenant
+/// row `t`. COALESCE and the bare `+t.id` are what let SQLite use all of index
+/// `grants_binding`. Otherwise each tenant costs a scan of the owner's grants,
+/// while ingest waits for the authority.
+const GRANTED_ON_T: &str = "EXISTS(SELECT 1 FROM grants g WHERE g.principal_id=?2
+    AND COALESCE(g.tenant_id,0)=+t.id AND g.action=?3 AND g.resource=?4)";
+
+/// Most entries in one page of a listing.
+const PAGE: usize = 100;
+
+/// One page of a listing, in public id order.
+pub(crate) struct Page<T> {
+    pub items: Vec<T>,
+    /// The last public id of this page, if there are more entries after it.
+    pub next: Option<String>,
+}
+
+impl<T> Page<T> {
+    /// From up to `PAGE + 1` rows: the extra one only shows that more follow.
+    fn new(mut items: Vec<T>, id: impl Fn(&T) -> &str) -> Self {
+        let more = items.len() > PAGE;
+        items.truncate(PAGE);
+        let next = items.last().filter(|_| more).map(|i| id(i).to_owned());
+        Self { items, next }
+    }
+}
+
+#[derive(Serialize)]
+pub(crate) struct TenantEntry {
+    pub id: String,
+    pub name: String,
+    pub policy_revision: i64,
+}
+
+#[derive(Serialize)]
+pub(crate) struct ServiceAccountEntry {
+    pub id: String,
+    pub name: String,
+    pub state: &'static str,
+}
+
+/// Whether `s` has the form of a public id: 32 lowercase hex digits.
+pub(crate) fn public_id_ok(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Format 0 (P1). The upgrades below are always applied on top.
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (
     slot INTEGER PRIMARY KEY CHECK(slot=1),
@@ -231,7 +285,7 @@ CREATE TABLE IF NOT EXISTS credentials (
 "#;
 
 /// Authority format, in `PRAGMA user_version`. A newer one is refused.
-const FORMAT: i64 = 2;
+const FORMAT: i64 = 3;
 
 /// Format 0 to 1: identities. A P1 binary could still write to format 1, so its
 /// rows may lack them until [`BACKFILL`].
@@ -337,6 +391,49 @@ INSERT INTO grants(principal_id,tenant_id,action,resource)
         WHERE p.first_owner=1;
 "#;
 
+/// Format 2 to 3: discovery grants. Format 2 cannot store them, so its `grants`
+/// table is rebuilt with the same rows; dropping the old one fires no trigger.
+const UPGRADE_3: &str = r#"
+CREATE TABLE grants_new (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    principal_id INTEGER NOT NULL REFERENCES principals(id),
+    tenant_id INTEGER REFERENCES tenants(id),
+    action TEXT NOT NULL,
+    resource TEXT NOT NULL,
+    CHECK(action||':'||resource IN ('ingest:logs','ingest:spans','read:status',
+        'create:tenants','issue:credentials','revoke:credentials',
+        'discover:tenant','discover:service_accounts')),
+    CHECK((tenant_id IS NULL) = (resource='tenants'))
+);
+INSERT INTO grants_new SELECT id,principal_id,tenant_id,action,resource FROM grants;
+DROP TABLE grants;
+ALTER TABLE grants_new RENAME TO grants;
+CREATE UNIQUE INDEX grants_binding
+    ON grants(principal_id, COALESCE(tenant_id,0), action, resource);
+CREATE TRIGGER policy_grant_new AFTER INSERT ON grants WHEN NEW.tenant_id IS NOT NULL
+    BEGIN UPDATE tenants SET policy_version=policy_version+1 WHERE id=NEW.tenant_id; END;
+CREATE TRIGGER policy_grant_gone AFTER DELETE ON grants WHEN OLD.tenant_id IS NOT NULL
+    BEGIN UPDATE tenants SET policy_version=policy_version+1 WHERE id=OLD.tenant_id; END;
+CREATE TRIGGER grants_immutable BEFORE UPDATE ON grants
+    BEGIN SELECT RAISE(ABORT,'grants are added or removed, not changed'); END;
+CREATE INDEX principals_page ON principals(tenant_id, public_id);
+PRAGMA user_version=3;
+"#;
+
+/// The first owner's discovery grants, following the management grants it still
+/// holds: any of them on a tenant shows that tenant, and issuing credentials
+/// (which names service accounts) shows its service accounts. A tenant whose
+/// management was withdrawn stays hidden. Used once, like [`OWNER_GRANTS`].
+const DISCOVERY_GRANTS: &str = r#"
+INSERT INTO grants(principal_id,tenant_id,action,resource)
+    SELECT g.principal_id,g.tenant_id,'discover','tenant'
+        FROM grants g JOIN principals p ON p.id=g.principal_id
+        WHERE p.first_owner=1 AND g.resource='credentials'
+    UNION SELECT g.principal_id,g.tenant_id,'discover','service_accounts'
+        FROM grants g JOIN principals p ON p.id=g.principal_id
+        WHERE p.first_owner=1 AND g.resource='credentials' AND g.action='issue';
+"#;
+
 fn format(db: &Connection) -> Result<i64> {
     Ok(db.query_row("PRAGMA user_version", [], |r| r.get(0))?)
 }
@@ -354,6 +451,10 @@ fn upgrade(tx: &Transaction<'_>) -> Result<()> {
         tx.execute_batch(BACKFILL)?;
         tx.execute_batch(UPGRADE_2)?;
         tx.execute_batch(OWNER_GRANTS)?;
+    }
+    if from < 3 {
+        tx.execute_batch(UPGRADE_3)?;
+        tx.execute_batch(DISCOVERY_GRANTS)?;
     }
     Ok(())
 }
@@ -639,6 +740,7 @@ impl Authority {
         )?;
         if created == 1 {
             tx.execute_batch(OWNER_GRANTS)?;
+            tx.execute_batch(DISCOVERY_GRANTS)?;
         }
         let principal = tx.query_row(
             "SELECT public_id FROM principals WHERE first_owner=1",
@@ -725,11 +827,96 @@ impl Authority {
         }
         // The creator manages the tenant through grants like any other.
         let tenant = tx.last_insert_rowid();
-        for permission in [Permission::IssueCredential, Permission::RevokeCredential] {
+        for permission in [
+            Permission::IssueCredential,
+            Permission::RevokeCredential,
+            Permission::DiscoverTenant,
+            Permission::DiscoverServiceAccounts,
+        ] {
             Self::grant(&tx, manager, tenant, permission)?;
         }
         tx.commit().map_err(|_| Error::Internal)?;
         Ok(id)
+    }
+
+    /// The tenants after public id `after` that the caller may discover. Each
+    /// call decides afresh; `after` is only a position and grants nothing.
+    pub(crate) fn tenants(&self, key: &Key, after: &str) -> Result<Page<TenantEntry>> {
+        self.read(|db| {
+            let manager = Self::manager(db, key)?;
+            let (action, resource) = Permission::DiscoverTenant.parts();
+            let mut stmt = db.prepare(&format!(
+                "SELECT t.public_id, t.name, t.policy_version FROM tenants t
+                 WHERE t.public_id > ?1 AND {GRANTED_ON_T}
+                 ORDER BY t.public_id LIMIT ?5"
+            ))?;
+            let rows = stmt.query_map(
+                params![after, manager, action, resource, PAGE as i64 + 1],
+                |r| {
+                    Ok(TenantEntry {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        policy_revision: r.get(2)?,
+                    })
+                },
+            )?;
+            Ok(Page::new(rows.collect::<rusqlite::Result<_>>()?, |t| &t.id))
+        })
+    }
+
+    /// The service accounts after public id `after` of the tenant with public id
+    /// `tenant`, and that tenant's policy revision. Like [`Self::managed_tenant`],
+    /// a tenant without the grant looks exactly like one that does not exist.
+    pub(crate) fn service_accounts(
+        &self,
+        key: &Key,
+        tenant: &str,
+        after: &str,
+    ) -> Result<(i64, Page<ServiceAccountEntry>)> {
+        self.read(|db| {
+            let manager = Self::manager(db, key)?;
+            let (action, resource) = Permission::DiscoverServiceAccounts.parts();
+            // One statement, so that hidden and missing also fail alike.
+            let (tenant, revision): (i64, i64) = db
+                .query_row(
+                    &format!(
+                        "SELECT t.id, t.policy_version FROM tenants t
+                     WHERE t.public_id=?1 AND {GRANTED_ON_T}"
+                    ),
+                    params![tenant, manager, action, resource],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?
+                .ok_or(Error::Missing)?;
+            let mut stmt = db.prepare(
+                "SELECT public_id, name, disabled_at IS NOT NULL FROM principals
+                 WHERE tenant_id=?1 AND kind='service_account' AND public_id > ?2
+                 ORDER BY public_id LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(params![tenant, after, PAGE as i64 + 1], |r| {
+                Ok(ServiceAccountEntry {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    state: if r.get(2)? { "disabled" } else { "active" },
+                })
+            })?;
+            let page = Page::new(rows.collect::<rusqlite::Result<_>>()?, |p| &p.id);
+            Ok((revision, page))
+        })
+    }
+
+    /// Run `f` on one consistent snapshot of the authority. If that cannot be
+    /// read, the answer is a retryable refusal.
+    fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let snapshot = || {
+            let mut db = self.db()?;
+            let tx = db.transaction()?;
+            f(&tx)
+        };
+        snapshot().map_err(|e| match e {
+            Error::Internal => Error::Unavailable,
+            e => e,
+        })
     }
 
     /// Bind `permission` on `tenant` to `principal`, if it is not already.

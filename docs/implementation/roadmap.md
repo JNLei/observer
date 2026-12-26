@@ -178,10 +178,12 @@ and spending) is an entry condition for P7. See the
   [tenants and principals](otlp-intake.md#tenants-and-principals-m3-slice-2-adr-026),
   is merged (PR #54). Slice 3, the local
   [authorization](otlp-intake.md#authorization-m3-slice-3-adr-026) foundation for
-  the existing ingest, status and credential routes, is implemented and awaits
-  independent review. They work toward TEST-005, TEST-006 and TEST-053; none is
-  complete. Agents and delegation, environments, the management API and all other
-  M3 tests remain open.
+  the existing ingest, status and credential routes, is merged (PR #55). Slice 4,
+  the first part of the management API, adds read-only
+  [listing](otlp-intake.md#listing-tenants-and-service-accounts-m3-slice-4) of
+  tenants and service accounts and awaits independent review. They work toward TEST-005, TEST-006 and TEST-053; none is
+  complete. Agents and delegation, environments, the rest of the management API
+  and all other M3 tests remain open.
 
 ## M4 — Authorized telemetry admission and raw retrieval
 
