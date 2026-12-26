@@ -9,6 +9,11 @@
 //!
 //! A page over about 16 MiB fails. Loki reports its own message cap as a
 //! timeout, so a caller cannot tell that from a slow query; ask for fewer rows.
+//! Loki refuses a line over 256 KiB, about 190 KB of record; the other rows of
+//! the batch are stored.
+//!
+//! Loki turns U+FFFD in structured metadata into a space, so text columns are
+//! escaped. A future filter on such a column must escape its value the same way.
 
 use crate::contract::{
     Adapter, Call, Capability, Data, Declarations, LogData, Page, RecordId, Row, Signal,
@@ -94,6 +99,27 @@ pub(crate) async fn exchange(
         .map_err(|e| lost(&e))?
 }
 
+/// A text column as stored: `\` becomes `\\` and U+FFFD becomes `\u`.
+fn escape(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('\u{fffd}', "\\u")
+}
+
+fn unescape(stored: &str) -> Result<String, StoreError> {
+    let mut chars = stored.chars();
+    let mut value = String::with_capacity(stored.len());
+    while let Some(c) = chars.next() {
+        value.push(match c {
+            '\\' => match chars.next() {
+                Some('\\') => '\\',
+                Some('u') => '\u{fffd}',
+                _ => return Err(StoreError::Corrupt("escaped column")),
+            },
+            other => other,
+        });
+    }
+    Ok(value)
+}
+
 fn refused(status: u16, body: &[u8]) -> StoreError {
     let message = String::from_utf8_lossy(&body[..body.len().min(300)]).into_owned();
     StoreError::Refused { status, message }
@@ -132,7 +158,7 @@ fn entry(row: &Row) -> Result<Json, StoreError> {
     columns.insert("obs_rejected".into(), promoted.rejected.to_string().into());
     for (field, value) in &promoted.values {
         let value = match value {
-            Value::Text(text) => text.clone(),
+            Value::Text(text) => escape(text),
             Value::Int(number) => number.to_string(),
         };
         columns.insert(column(*field), value.into());
@@ -185,7 +211,7 @@ fn decode_promoted(columns: &HashMap<String, String>) -> Result<Promoted, StoreE
         let value = if field.is_int() {
             Value::Int(number(&key)?)
         } else {
-            Value::Text(columns.get(&key).cloned().unwrap_or_default())
+            Value::Text(unescape(columns.get(&key).map_or("", String::as_str))?)
         };
         values.insert(field, value);
     }
@@ -394,10 +420,14 @@ mod tests {
     use opentelemetry_proto::tonic::common::v1::{any_value::Value as Any, AnyValue, KeyValue};
     use opentelemetry_proto::tonic::logs::v1::LogRecord;
 
-    /// A query reply for `entry`, as Loki sends it: empty columns dropped.
+    /// A query reply for `entry`, as Loki sends it: empty columns dropped and
+    /// U+FFFD turned into a space.
     fn reply(entry: &Json) -> Vec<u8> {
         let mut columns = entry[2].as_object().unwrap().clone();
         columns.retain(|_, v| v != "");
+        for value in columns.values_mut() {
+            *value = value.as_str().unwrap().replace('\u{fffd}', " ").into();
+        }
         columns.insert("observer_store".into(), "logs_v1".into());
         json!({"status": "success", "data": {"resultType": "streams", "result": [
             {"stream": columns, "values": [[entry[0], entry[1]]]}
@@ -407,13 +437,15 @@ mod tests {
     }
 
     fn row() -> Row {
-        let empty = KeyValue {
-            key: "error.type".into(),
+        let text = |key: &str, value: &str| KeyValue {
+            key: key.into(),
             value: Some(AnyValue {
-                value: Some(Any::StringValue(String::new())),
+                value: Some(Any::StringValue(value.into())),
             }),
             key_strindex: 0,
         };
+        let empty = text("error.type", "");
+        let rewritten = text("gen_ai.tool.name", "caf\u{fffd} \\ \\u");
         Row {
             id: RecordId::new("r-1").unwrap(),
             data: Data::Log(Box::new(LogData {
@@ -424,7 +456,7 @@ mod tests {
                 record: LogRecord {
                     observed_time_unix_nano: 5,
                     severity_number: 9,
-                    attributes: vec![empty],
+                    attributes: vec![empty, rewritten],
                     ..Default::default()
                 },
             })),

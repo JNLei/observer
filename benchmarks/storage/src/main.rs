@@ -1,6 +1,6 @@
 //! Run the shared suite against a real Loki, then run it again against each
-//! negative control. Exits nonzero unless the adapter passes every check and
-//! every control fails the check written for it.
+//! negative control. Exits nonzero unless the adapter passes every check, with
+//! none unverified, and every control is caught by the check written for it.
 
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::json;
@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use storage_bench::controls::{Broken, Fault};
 use storage_bench::harness::LokiHarness;
 use storage_bench::loki::Loki;
-use storage_bench::suite::{self, Config, Report};
+use storage_bench::suite::{self, Config, Report, Verdict};
 
 const USAGE: &str = "usage: storage-bench --bin <loki> --config <loki.yaml> --out <report.json>";
 
@@ -34,8 +34,12 @@ fn arguments() -> Result<[PathBuf; 3]> {
 fn print(label: &str, report: &Report) {
     println!("== {label}");
     for outcome in &report.outcomes {
-        let verdict = if outcome.passed { "PASS" } else { "FAIL" };
-        println!("{verdict} {:<18} {}", outcome.check, outcome.detail);
+        let verdict = match outcome.verdict {
+            Verdict::Pass => "PASS",
+            Verdict::Fail => "FAIL",
+            Verdict::Unverified => "UNVERIFIED",
+        };
+        println!("{verdict:<10} {:<18} {}", outcome.check, outcome.detail);
     }
 }
 
@@ -56,7 +60,7 @@ async fn main() -> Result<()> {
 
     let adapter = suite::run(&loki, &mut harness, &suite_config).await;
     print("loki-logs", &adapter);
-    let mut ok = adapter.failed().is_empty();
+    let mut ok = adapter.passed();
 
     let mut controls = Vec::new();
     let namespace = suite_config.namespace.clone();
@@ -65,16 +69,18 @@ async fn main() -> Result<()> {
         let broken = Broken::new(&loki, fault);
         let report = suite::run(&broken, &mut harness, &suite_config).await;
         print(&format!("control {fault:?}"), &report);
-        let caught = report.failed().contains(&fault.caught_by());
+        let caught = fault.caught_in(&report);
         println!(
-            "control {fault:?}: {} at {}",
+            "control {fault:?}: {} at {} ({:?})",
             if caught { "caught" } else { "NOT CAUGHT" },
-            fault.caught_by()
+            fault.caught_by(),
+            fault.cause()
         );
         ok &= caught;
         controls.push(json!({
             "fault": format!("{fault:?}"),
             "expected_failure": fault.caught_by(),
+            "expected_cause": fault.cause(),
             "caught": caught,
             "outcomes": report.outcomes,
         }));

@@ -191,9 +191,11 @@ pub struct Declarations {
     pub signals: &'static [Signal],
     /// A successful write is visible to the next query.
     pub visible_on_success: bool,
-    /// Writing the same batch again stores nothing new.
+    /// Writing the same batch again adds no row to a query's result. Says
+    /// nothing about rows within one batch, or about copies the store keeps.
     pub batch_dedup: bool,
-    /// The store syncs a write to disk before acknowledging it.
+    /// The store syncs a write to disk before acknowledging it. The suite cannot
+    /// prove this and reports a `true` as unverified.
     pub synced_before_ack: bool,
     /// The longest a query may run in the store. `None`: no enforced limit.
     pub query_time_limit: Option<Duration>,
@@ -238,7 +240,8 @@ impl std::error::Error for StoreError {}
 pub trait Adapter {
     fn declarations(&self) -> Declarations;
 
-    /// `Ok` means the store acknowledged every row.
+    /// `Ok` means the store acknowledged every row. Rows that share an ID and
+    /// differ are all kept (spec 27.7).
     async fn write(&self, call: Call<'_>, rows: &[Row]) -> Result<(), StoreError>;
 
     async fn time_range(
