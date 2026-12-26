@@ -15,6 +15,7 @@ pub mod loki;
 #[cfg(test)]
 mod memory;
 pub mod promote;
+pub mod recovery;
 pub mod suite;
 pub mod victoriatraces;
 pub mod victoriatraces_proofs;

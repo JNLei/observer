@@ -72,7 +72,7 @@ impl VictoriaTracesServer {
     }
 
     /// The socket the adapter connects to.
-    fn socket(&self) -> PathBuf {
+    pub(crate) fn socket(&self) -> PathBuf {
         self.directory.join("relay")
     }
 
@@ -106,7 +106,7 @@ impl VictoriaTracesServer {
         Ok(serde_json::from_slice(&reply)?)
     }
 
-    async fn spawn(&mut self) -> Result<()> {
+    pub(crate) async fn spawn(&mut self) -> Result<()> {
         let socket = self.directory.join("vt");
         if socket.exists() {
             std::fs::remove_file(&socket)?;
@@ -158,7 +158,7 @@ impl VictoriaTracesServer {
         }
     }
 
-    fn kill(&mut self) -> Result<()> {
+    pub(crate) fn kill(&mut self) -> Result<()> {
         if let Some(mut child) = self.child.take() {
             child.kill()?;
             child.wait()?;

@@ -860,6 +860,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "observer-observe",
  "opentelemetry-proto",
  "p1-bench",
  "percent-encoding",
