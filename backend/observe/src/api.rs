@@ -1,24 +1,69 @@
-//! Authority management API (bootstrap, tenants, credentials, revocation).
+//! Authority management API (bootstrap, tenants, credentials, revocation, and
+//! listing of tenants and service accounts).
 //!
 //! Port of the v0.3 management endpoints only; the Evidence/query/delivery API
 //! is out of scope for I3a. All writes go through `spawn_blocking` because they
 //! hit the synchronous-FULL authority database.
 
 use crate::{
-    authority::{CredentialConfig, TenantConfig},
+    authority::{public_id_ok, Authority, CredentialConfig, TenantConfig},
     ingest::{self, json_reply, reply, App, JSON},
     Error, Result,
 };
 use bytes::Bytes;
 use http_body_util::Full;
+use hyper::header::{HeaderMap, HeaderValue};
 use hyper::{body::Incoming, Method, Request, Response};
 use observer_ingest_log::IngestLog;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
 
 type Reply = Response<Full<Bytes>>;
+
+/// On a listing reply: more entries follow. Sent back unchanged on the next
+/// request, it continues after the last entry.
+const CONTINUATION: &str = "x-observe-continuation";
+
+/// Where a listing starts: after this public id, or at the beginning.
+fn position(headers: &HeaderMap) -> Result<String> {
+    match ingest::single(headers, CONTINUATION)? {
+        None => Ok(String::new()),
+        Some(id) if public_id_ok(id) => Ok(id.to_owned()),
+        Some(_) => Err(Error::Invalid),
+    }
+}
+
+/// Run a listing under a permit of the bound it shares with `GET /v1/status`.
+/// The permit lives as long as the blocking work, even if the caller leaves.
+async fn read<T: Send + 'static>(
+    app: &App,
+    f: impl FnOnce(&Authority) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let permit = app
+        .status_permits()
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| Error::Unavailable)?;
+    let authority = app.authority().clone();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        f(&authority)
+    })
+    .await
+    .map_err(|_| Error::Internal)?
+}
+
+/// A page that cannot name what follows it is refused, not passed off as the last.
+fn page_reply(body: Value, next: Option<String>) -> Result<Reply> {
+    let mut reply = json_reply(200, body);
+    if let Some(next) = next {
+        let next = HeaderValue::from_str(&next).map_err(|_| Error::Unavailable)?;
+        reply.headers_mut().insert(CONTINUATION, next);
+    }
+    Ok(reply)
+}
 
 pub(crate) async fn api(app: Arc<App>, req: Request<Incoming>, _started: Instant) -> Result<Reply> {
     let path = req.uri().path().to_owned();
@@ -32,6 +77,23 @@ pub(crate) async fn api(app: Arc<App>, req: Request<Incoming>, _started: Instant
                 .await
                 .map_err(|_| Error::Internal)??;
             Ok(json_reply(201, json!(owner)))
+        }
+        (&Method::GET, ["api", "v1", "tenants"]) => {
+            let after = position(req.headers())?;
+            let page = read(&app, move |authority| authority.tenants(&key, &after)).await?;
+            page_reply(json!({"tenants": page.items}), page.next)
+        }
+        (&Method::GET, ["api", "v1", "tenant-ids", tenant, "service-accounts"]) => {
+            let after = position(req.headers())?;
+            let tenant = (*tenant).to_string();
+            let (revision, page) = read(&app, move |authority| {
+                authority.service_accounts(&key, &tenant, &after)
+            })
+            .await?;
+            page_reply(
+                json!({"policy_revision": revision, "service_accounts": page.items}),
+                page.next,
+            )
         }
         (&Method::POST, ["api", "v1", "tenants"]) => {
             let spec: TenantConfig = ingest::json_body(req).await?;

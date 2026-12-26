@@ -241,7 +241,7 @@ current routes still address tenants by it and it stays unique.
 Replies gain fields and lose none: bootstrap and credential issue return
 `principal`, tenant creation returns `id`.
 
-Limits: there is no route to list, rename or disable principals or to create one
+Limits: there is no route to rename or disable principals or to create one
 without a credential.
 
 ## Authorization (M3 slice 3, ADR-026)
@@ -255,6 +255,7 @@ and one kind of resource. Without it the request is refused.
 | read status | Its own | Every service account with a credential, as in P1 |
 | issue, revoke credentials | Each tenant separately | The owner who created the tenant |
 | create tenants | Installation | The first owner |
+| discover tenant, discover service accounts | Each tenant separately | The owner who created the tenant; see [listing](#listing-tenants-and-service-accounts-m3-slice-4) |
 
 - **Credential scope.** A credential can use only the permissions it was issued
   with, even if its service account holds more through another credential.
@@ -273,7 +274,7 @@ and one kind of resource. Without it the request is refused.
   capture policy, and never moves back. Each batch records the one it was
   authorized under. An unrelated change does not refuse a batch in progress.
 - **Unreadable authority.** Ingest and status return `503` and store nothing.
-  Management requests return `500`.
+  Listings return `503`, other management requests `500`.
 - **Stored batches.** Batches of a revoked credential or a disabled service
   account are held, not sent. Removing only a grant does not affect batches
   already accepted under it.
@@ -282,6 +283,61 @@ Limits: grants bind kinds of resource, not single credentials. No route yet
 changes grants, disables a principal or changes the capture policy; the rules for
 those states are enforced and tested on the database directly. Environments,
 agents and delegation are not modelled.
+
+## Listing tenants and service accounts (M3 slice 4)
+
+Both routes take the owner token and only read.
+
+| Route | Entries | Needs |
+| --- | --- | --- |
+| `GET /api/v1/tenants` | Tenants with the grant; others are left out | `discover tenant` on each |
+| `GET /api/v1/tenant-ids/{id}/service-accounts` | Service accounts of the tenant with that public id | `discover service accounts` on it |
+
+| Field | Meaning |
+| --- | --- |
+| `id` | Public id of the tenant or service account |
+| `name` | Its label. Do not use it as an identifier |
+| `state` | Service accounts only: `active` or `disabled`. Tenants have no state yet |
+| `policy_revision` | The tenant's current policy revision; on service accounts it applies to the whole page |
+
+Credentials, tokens, digests, grants, capture policy and internal keys are never
+returned.
+
+```
+$ curl -i -H "Authorization: Bearer $OWNER" http://127.0.0.1:4318/api/v1/tenants
+HTTP/1.1 200 OK
+x-observe-continuation: 9b1f6c0e5d7a48329b1f6c0e5d7a4832
+
+{"tenants":[{"id":"03c2…","name":"alpha","policy_revision":7}, …]}
+
+$ curl -H "Authorization: Bearer $OWNER" \
+    -H "x-observe-continuation: 9b1f6c0e5d7a48329b1f6c0e5d7a4832" \
+    http://127.0.0.1:4318/api/v1/tenants
+
+$ curl -H "Authorization: Bearer $OWNER" \
+    http://127.0.0.1:4318/api/v1/tenant-ids/03c2…/service-accounts
+{"policy_revision":7,"service_accounts":[{"id":"5e90…","name":"api","state":"active"}]}
+```
+
+**Pages.** A page holds at most 100 entries in public id order. If more follow,
+the reply carries `x-observe-continuation`; send it back unchanged to get the
+next page. Without that header in the reply, the listing is complete. The value
+is only a position: it does not expire and gives no access.
+
+**Consistency.** Each page checks the caller and its grants and reads its entries
+in one snapshot of the authority. Nothing is held between pages, so access
+withdrawn in between applies to the next page. An entry visible throughout is
+returned exactly once; one added in between may be missed. Finding a page of
+tenants reads past every tenant the caller may not see, so its cost grows with
+the total number of tenants.
+
+| Reply | When |
+| --- | --- |
+| `400` | Malformed or repeated `x-observe-continuation`, or any query string |
+| `401` | No bearer, or a malformed one |
+| `403` | The bearer is not the current owner token, or the owner is disabled |
+| `404` | No such tenant, or no grant for its service accounts. The two are identical |
+| `503` + `Retry-After` | Authority unreadable, or too many concurrent reads. The limit is shared with `GET /v1/status` |
 
 ## Authority upgrade and rollback
 
@@ -296,9 +352,15 @@ Tokens, tickets, keys, revocations and retained batches are unchanged, and no
 credential gains or loses a right. Existing credentials with the same tenant and
 `service` become one service account.
 
+An upgraded owner gets listing access only where it still holds management
+grants: any of them shows the tenant, and `issue credentials` also shows its
+service accounts. Withdrawn access is not given back by the upgrade, a restart
+or owner recovery.
+
 **There is no rollback in place.** Older binaries cannot enforce grants, so
 their `serve` and `recover-owner` fail on an upgraded authority and leave it
-unchanged. Going back means restoring the backup, with the limits described under
+unchanged. This includes the slice 3 binary, which does not know the listing
+grants. Going back means restoring the backup, with the limits described under
 [Restoring a backup](#first-owner-bootstrap-and-recovery-m3-slice-1-spec-26-s12).
 This binary likewise refuses a newer format, before opening the logs.
 
@@ -430,6 +492,9 @@ host fault injection, disk fill, real data or untrusted network exposure.
 - `authorization.rs` — default deny per grant, tenant and principal state; no
   owner bypass or existence leak; policy changes between authorization and commit
   on both signals; monotonic revisions; unreadable authority.
+- `discovery.rs` — bounded, complete pages without secrets; access changed
+  between pages; hidden and missing tenants alike; tenant isolation; unreadable
+  authority; upgrade from the slice 3 format without restoring withdrawn access.
 - `intake.rs` — TEST-030 response meanings, unauthorized never stored,
   TEST-043 tenant-from-authority (not client attributes), partial success, JSON
   path.

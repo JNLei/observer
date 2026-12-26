@@ -292,6 +292,8 @@ pub async fn spawn(dir: &Path, cfg: Config) -> (u16, Arc<App>) {
 
 pub struct Response {
     pub status: u16,
+    /// Status line and headers.
+    pub head: String,
     pub body: Vec<u8>,
 }
 
@@ -333,6 +335,7 @@ pub fn request(
         .unwrap_or(raw.len());
     Response {
         status,
+        head: String::from_utf8_lossy(&raw[..body_start]).into_owned(),
         body: raw[body_start..].to_vec(),
     }
 }

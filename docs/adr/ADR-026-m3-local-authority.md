@@ -14,7 +14,7 @@ SQLite authority, numeric tenant keys in the ingest logs, and a bootstrap ticket
 
 | | Choice | Implemented |
 | --- | --- | --- |
-| 1 | **Embedded, typed, default-deny grants** in the local service, not an external policy engine | Yes, for the existing ingest, status and credential routes. Environments, agents and delegation are later slices |
+| 1 | **Embedded, typed, default-deny grants** in the local service, not an external policy engine | Yes, for the ingest, status, credential and listing routes. Environments, agents and delegation are later slices |
 | 2 | **Immutable internal tenant keys plus opaque public ids.** Names are labels. Principals follow the same rule | Yes |
 | 3 | **Transactional policy revisions, read per operation** | Yes, per tenant. The decision is repeated on current state before each commit |
 | 4 | **Deny when current authority is unavailable.** No cached or stale allowance | Each request and commit reads the local authority and fails if it cannot. No timing guarantee is claimed |
@@ -36,6 +36,8 @@ Consequences of 1 and 3:
 - A commit repeats the decision rather than requiring an equal revision, so
   unrelated changes do not refuse work in progress. The exception is the capture
   policy, which has already shaped the payload.
+- Seeing a tenant or its service accounts needs its own grant, apart from
+  managing them. Every page of a listing is a new decision.
 - Older binaries cannot enforce this, so the upgraded format deliberately stops
   them. There is no rollback in place.
 
@@ -63,11 +65,11 @@ engine would add a component without removing one.
 
 ## Still open
 
-Delegation, the management API, ticket expiry, bootstrap audit, stale-backup
+Delegation, policy changes through the management API, ticket expiry, bootstrap audit, stale-backup
 detection and production revocation timing. Storage engines stay with G2
 ([ADR-025](ADR-025-g2-engine-decision.md)).
 
 ## Validation
 
-`backend/observe/tests/bootstrap.rs`, `principals.rs` and `authorization.rs`,
-toward TEST-053, TEST-005 and TEST-006. None of the three is complete.
+`backend/observe/tests/bootstrap.rs`, `principals.rs`, `authorization.rs` and
+`discovery.rs`, toward TEST-053, TEST-005 and TEST-006. None of the three is complete.
