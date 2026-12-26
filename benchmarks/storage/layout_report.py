@@ -3,11 +3,13 @@
 
     layout_report.py collect <run-dir>... <out-dir>
     layout_report.py tables <out-dir>
+    layout_report.py summary <out-dir>
 
 `collect` reads the runs that scripts/bench-layout.sh wrote and keeps what the
 tables need: results.jsonl (one line per cell), midnight.jsonl, settings.json
-and machine.txt. `tables` prints Markdown tables from those files alone. Where
-a cell was repeated, a table gives the median and the range.
+and machine.txt. `tables` prints every Markdown table from those files alone,
+and `summary` the headline ones. Where a cell was repeated, a table gives the
+median and the range.
 """
 
 import json
@@ -18,6 +20,8 @@ from pathlib import Path
 LAYOUTS = ["l1", "l2", "l3", "l4"]
 SIGNALS = ["logs", "spans"]
 STATES = ["as_loaded", "merged"]
+# The trial server's memory limit, unless a run raised it.
+DEFAULT_MEMORY = str(4 << 30)
 
 
 def query(entry):
@@ -75,6 +79,16 @@ def state(entry):
     return kept
 
 
+def agree(kept, found, where):
+    """Add what `found` holds to `kept`; what both hold must be equal. A later
+    runner records more settings than an earlier one."""
+    for name, value in found.items():
+        if isinstance(value, dict):
+            agree(kept.setdefault(name, {}), value, where)
+        elif kept.setdefault(name, value) != value:
+            sys.exit(f"{where}: {name} differs from an earlier run")
+
+
 def collect(run_dirs, out_dir):
     out_dir.mkdir(parents=True, exist_ok=True)
     cells, midnight, settings = [], [], {}
@@ -87,14 +101,17 @@ def collect(run_dirs, out_dir):
         key = f"{run['signal']}-{run['layout']}"
         if codec != "server default":
             key += f"-{codec}"
-        settings.setdefault(key, run["settings"])
-        if settings[key] != run["settings"]:
-            sys.exit(f"{path.name}: settings differ from an earlier {key}")
+        if "max_server_memory_usage" in run["settings"]["server"]:
+            limit = run["settings"]["server"]["max_server_memory_usage"]
+            if limit != DEFAULT_MEMORY:
+                key += f"-memory-{limit}"
+        agree(settings.setdefault(key, {}), run["settings"], f"{path.name}: {key}")
         cell = {
             k: run[k]
             for k in ("signal", "layout", "rows", "repeat", "data", "bulk")
         }
         cell["codec"] = codec
+        cell["server_memory"] = int(run["settings"]["server"]["max_server_memory_usage"])
         cell["states"] = {s: state(run["states"][s]) for s in STATES}
         cell["replay"] = run["replay"]
         small = run["small"]
@@ -159,10 +176,16 @@ def table(head, rows):
     print()
 
 
+def groups_of(cells):
+    """Row counts and codecs, the server's own codec choice first."""
+    found = {(c["rows"], c["codec"]) for c in cells}
+    return sorted(found, key=lambda g: (g[0], g[1] != "server default"))
+
+
 def tables(out_dir):
     lines = (out_dir / "results.jsonl").read_text().splitlines()
     cells = [json.loads(line) for line in lines]
-    for rows, codec in sorted({(c["rows"], c["codec"]) for c in cells}):
+    for rows, codec in groups_of(cells):
         for signal in SIGNALS:
             group = {}
             for cell in cells:
@@ -388,11 +411,102 @@ def signal_tables(group):
     print(f"Wrong answers across these cells: {wrong}.\n")
 
 
+def summary(out_dir):
+    """One table per row count, codec and signal."""
+    lines = (out_dir / "results.jsonl").read_text().splitlines()
+    cells = [json.loads(line) for line in lines]
+    for rows, codec in groups_of(cells):
+        for signal in SIGNALS:
+            group = {}
+            for c in cells:
+                if (c["rows"], c["codec"], c["signal"]) == (rows, codec, signal):
+                    group.setdefault(c["layout"], []).append(c)
+            if not group:
+                continue
+            layouts = [name for name in LAYOUTS if name in group]
+            repeats = ", ".join(f"{n.upper()} {len(group[n])}" for n in layouts)
+            print(f"**{signal}, {rows / 1e6:g}M rows, codec {codec}** (repeats: {repeats})\n")
+
+            def row(label, value):
+                return [label, *(spread([value(c) for c in group[n]]) for n in layouts)]
+
+            def index_kib(c):
+                tables = c["states"]["merged"]["tables"]
+                records = tables["records"]
+                return (
+                    records["primary_key_size"]
+                    + records["secondary_indices_compressed_bytes"]
+                    + records["secondary_indices_marks_bytes"]
+                    + tables.get("traces", {}).get("bytes_on_disk", 0)
+                ) / 1024
+
+            out = [
+                row(
+                    "bulk insert, thousand rows/s to last reply",
+                    lambda c: c["bulk"]["to_last_reply"]["rows_per_second"] / 1e3,
+                ),
+                row(
+                    "bulk insert, MB/s to last reply",
+                    lambda c: c["bulk"]["to_last_reply"]["row_megabytes_per_second"],
+                ),
+                row(
+                    "bulk insert, thousand rows/s to merges finished",
+                    lambda c: c["bulk"]["to_merges_finished"]["rows_per_second"] / 1e3,
+                ),
+                row(
+                    "20-row inserts, thousand rows/s to last reply",
+                    lambda c: c["small"]["load"]["to_last_reply"]["rows_per_second"] / 1e3,
+                ),
+                row(
+                    "20-row inserts, thousand rows/s to merges finished",
+                    lambda c: c["small"]["load"]["to_merges_finished"]["rows_per_second"] / 1e3,
+                ),
+                row(
+                    "write amplification, bulk, as loaded",
+                    lambda c: c["states"]["as_loaded"]["written"]["written_over_first"],
+                ),
+                row(
+                    "write amplification, bulk, after full merge",
+                    lambda c: c["states"]["merged"]["written"]["written_over_first"],
+                ),
+                row(
+                    "written / raw protobuf, after full merge",
+                    lambda c: c["states"]["merged"]["written"]["written_over_record_protobuf"],
+                ),
+                row(
+                    "write amplification, 20-row inserts",
+                    lambda c: c["small"]["written"]["written_over_first"],
+                ),
+                row(
+                    "rows table on disk after full merge, MiB",
+                    lambda c: c["states"]["merged"]["tables"]["records"]["bytes_on_disk"] / 2**20,
+                ),
+                row("indexes after full merge (primary, skip, lookup), KiB", index_kib),
+            ]
+            table(["", *(n.upper() for n in layouts)], out)
+            print("p99 ms / MB read per query, after full merge (p99 as loaded in brackets):\n")
+            classes = sorted(group[layouts[0]][0]["states"]["merged"]["queries"])
+            out = []
+            for k in classes:
+                line = [k]
+                for n in layouts:
+                    merged = [c["states"]["merged"]["queries"][k] for c in group[n]]
+                    loaded = [c["states"]["as_loaded"]["queries"][k] for c in group[n]]
+                    p99 = number(statistics.median(q["p99"] for q in merged))
+                    mb = number(statistics.median(q["read_bytes"] for q in merged) / 1e6)
+                    before = number(statistics.median(q["p99"] for q in loaded))
+                    line.append(f"{p99} / {mb} ({before})")
+                out.append(line)
+            table(["query", *(n.upper() for n in layouts)], out)
+
+
 def main():
     if len(sys.argv) >= 4 and sys.argv[1] == "collect":
         collect([Path(a) for a in sys.argv[2:-1]], Path(sys.argv[-1]))
     elif len(sys.argv) == 3 and sys.argv[1] == "tables":
         tables(Path(sys.argv[2]))
+    elif len(sys.argv) == 3 and sys.argv[1] == "summary":
+        summary(Path(sys.argv[2]))
     else:
         sys.exit(__doc__)
 

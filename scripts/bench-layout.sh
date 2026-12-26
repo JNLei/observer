@@ -11,7 +11,7 @@
 # batches that cross midnight are written. Each run writes one line of JSON to
 # <out-dir>; benchmarks/storage/layout_report.py turns them into tables.
 # CODEC=ZSTD\(3\) fixes every table's codec; without it the server chooses one
-# by part size.
+# by part size. MEMORY=<bytes> raises the server's memory limit from 4 GiB.
 set -eu
 
 usage() {
@@ -97,9 +97,9 @@ case "$mode" in
         fi
         for signal in logs spans; do
             for layout in "$@"; do
-                run "$signal-$layout-$rows-r$repeat${CODEC:+-fixed}" cell --signal "$signal" \
-                    --layout "$layout" --rows "$rows" --repeat "$repeat" --replay "$replay" \
-                    ${CODEC:+--codec "$CODEC"}
+                run "$signal-$layout-$rows-r$repeat${CODEC:+-fixed}${MEMORY:+-memory}" cell \
+                    --signal "$signal" --layout "$layout" --rows "$rows" --repeat "$repeat" \
+                    --replay "$replay" ${CODEC:+--codec "$CODEC"} ${MEMORY:+--memory "$MEMORY"}
             done
         done
         ;;

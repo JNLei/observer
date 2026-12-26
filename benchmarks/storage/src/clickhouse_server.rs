@@ -26,6 +26,8 @@ use tokio::task::JoinSet;
 use tokio::time::{sleep, Instant};
 
 const READY_WAIT: Duration = Duration::from_secs(75);
+/// The memory the server may use, unless a caller asks for another limit.
+pub const MEMORY_LIMIT: u64 = 4 << 30;
 /// Queries each user may run in a minute. Far above what the suite asks, so
 /// that only the isolation proof, which lowers it, reaches a quota.
 pub const QUOTA_QUERIES: u64 = 100_000;
@@ -99,6 +101,11 @@ impl ClickHouseServer {
     /// Start a server in `directory`, which must not exist, and set up its
     /// databases, users and quotas.
     pub async fn start(binary: &Path, directory: &Path) -> Result<Self> {
+        Self::start_limited(binary, directory, MEMORY_LIMIT).await
+    }
+
+    /// [`Self::start`] with `memory` bytes as the server's limit.
+    pub async fn start_limited(binary: &Path, directory: &Path, memory: u64) -> Result<Self> {
         DirBuilder::new()
             .mode(0o700)
             .create(directory)
@@ -107,7 +114,7 @@ impl ClickHouseServer {
         let port = StdListener::bind("127.0.0.1:0")?.local_addr()?.port();
         let target = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
         let admin_password = secret()?;
-        write_config(&directory, port, &hash(&admin_password))?;
+        write_config(&directory, port, memory, &hash(&admin_password))?;
 
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let relay_address = listener.local_addr()?;
@@ -303,7 +310,7 @@ fn table(signal: Signal) -> String {
     )
 }
 
-fn write_config(directory: &Path, port: u16, admin_hash: &str) -> Result<()> {
+fn write_config(directory: &Path, port: u16, memory: u64, admin_hash: &str) -> Result<()> {
     let root = directory.to_str().context("directory is not UTF-8")?;
     ensure!(
         !root.contains(['<', '&']),
@@ -318,7 +325,7 @@ fn write_config(directory: &Path, port: u16, admin_hash: &str) -> Result<()> {
   <format_schema_path>{root}/format_schemas/</format_schema_path>
   <listen_host>127.0.0.1</listen_host>
   <http_port>{port}</http_port>
-  <max_server_memory_usage>4294967296</max_server_memory_usage>
+  <max_server_memory_usage>{memory}</max_server_memory_usage>
   <logger><level>information</level><log>{root}/server.log</log>\
 <errorlog>{root}/error.log</errorlog><console>0</console></logger>
   <user_directories>

@@ -942,6 +942,8 @@ pub struct CellConfig {
     /// A codec for every table. `None` leaves the server's own choice, which is
     /// made by part size: LZ4 below 100 MB of source parts, else ZSTD(3).
     pub codec: Option<String>,
+    /// The server's memory limit in bytes.
+    pub memory: u64,
 }
 
 /// The settings a cell ran under, as the server reports them.
@@ -1090,7 +1092,8 @@ pub async fn cell(config: CellConfig) -> Result<Json> {
     drop(model);
     phase("expected_answers", &mut phases);
 
-    let server = ClickHouseServer::start(&config.binary, &config.directory).await?;
+    let server =
+        ClickHouseServer::start_limited(&config.binary, &config.directory, config.memory).await?;
     let directory = config.directory.clone();
     check_disk(&directory)?;
     let free_before = free_gb(&directory)?;
