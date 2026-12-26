@@ -1,0 +1,225 @@
+{
+  "arm": "observer-clickhouse",
+  "disk_kib_at_end": 1380456,
+  "load_average_before": "{ 2.32 2.31 2.30 }",
+  "logs": {
+    "burst": {
+      "accepted_records": 7400,
+      "all_searchable_seconds_from_first_send": 5.462846959,
+      "failed_requests": 0,
+      "first_failures": [],
+      "processes": {
+        "clickhouse": {
+          "cpu_seconds": 3.37,
+          "peak_rss_mib": 1134
+        },
+        "generator": {
+          "cpu_seconds": 0.09,
+          "peak_rss_mib": 376
+        },
+        "observer": {
+          "cpu_seconds": 0.9,
+          "peak_rss_mib": 22
+        }
+      },
+      "refused_requests_by_status": {
+        "503": 30
+      },
+      "rejected_records_in_200": 0,
+      "reply_ms": {
+        "max": 39.14,
+        "n": 370,
+        "p50": 16.94,
+        "p95": 28.97,
+        "p99": 38.97
+      },
+      "schedule_lag_ms": {
+        "max": 835.25,
+        "n": 400,
+        "p50": 401.57,
+        "p95": 776.7,
+        "p99": 809.65
+      },
+      "searchable_at_end": [
+        18740,
+        18660
+      ],
+      "send_seconds": 0.851347292
+    },
+    "steady": {
+      "accepted_records": 30000,
+      "all_searchable_seconds_after_last_reply": 0.046050041,
+      "failed_requests": 0,
+      "first_failures": [],
+      "processes": {
+        "clickhouse": {
+          "cpu_seconds": 24.11,
+          "peak_rss_mib": 973
+        },
+        "generator": {
+          "cpu_seconds": 0.66,
+          "peak_rss_mib": 376
+        },
+        "observer": {
+          "cpu_seconds": 7.32,
+          "peak_rss_mib": 14
+        }
+      },
+      "refused_requests_by_status": {},
+      "rejected_records_in_200": 0,
+      "reply_ms": {
+        "max": 29.13,
+        "n": 1500,
+        "p50": 14.76,
+        "p95": 18.01,
+        "p99": 19.97
+      },
+      "sampled_batches_not_found": 0,
+      "schedule_lag_ms": {
+        "max": 3.38,
+        "n": 1500,
+        "p50": 2.66,
+        "p95": 3.05,
+        "p99": 3.31
+      },
+      "search_ms_from_send": {
+        "max": 62.6,
+        "n": 60,
+        "p50": 48.74,
+        "p95": 56.39,
+        "p99": 62.6
+      },
+      "searchable_at_end": [
+        15000,
+        15000
+      ],
+      "send_seconds": 59.975652834
+    },
+    "verification": {
+      "accepted_but_missing": 0,
+      "cross_tenant_rows": 0,
+      "duplicate_rows": 0,
+      "fields_not_exact": {},
+      "records_with_a_changed_value": 0,
+      "records_with_an_absent_field": 0,
+      "rows_returned": 37400,
+      "unexpected_rows": 0,
+      "unique_searchable_identical_types_and_precision": 37400,
+      "unique_searchable_records": 37400,
+      "unique_searchable_with_every_field_present_and_unchanged": 37400
+    }
+  },
+  "sink": {
+    "sink_batches": 3718,
+    "sink_errors": 0,
+    "sink_last_error": null,
+    "sink_records": 74360
+  },
+  "traces": {
+    "burst": {
+      "accepted_records": 6960,
+      "all_searchable_seconds_from_first_send": 5.198271666,
+      "failed_requests": 0,
+      "first_failures": [],
+      "processes": {
+        "clickhouse": {
+          "cpu_seconds": 3.03,
+          "peak_rss_mib": 976
+        },
+        "generator": {
+          "cpu_seconds": 0.09,
+          "peak_rss_mib": 385
+        },
+        "observer": {
+          "cpu_seconds": 0.72,
+          "peak_rss_mib": 24
+        }
+      },
+      "refused_requests_by_status": {
+        "503": 52
+      },
+      "rejected_records_in_200": 0,
+      "reply_ms": {
+        "max": 34.04,
+        "n": 348,
+        "p50": 15.91,
+        "p95": 20.87,
+        "p99": 33.99
+      },
+      "schedule_lag_ms": {
+        "max": 706.3,
+        "n": 400,
+        "p50": 352.86,
+        "p95": 675.34,
+        "p99": 693.77
+      },
+      "searchable_at_end": [
+        18440,
+        18520
+      ],
+      "send_seconds": 0.723154625
+    },
+    "steady": {
+      "accepted_records": 30000,
+      "all_searchable_seconds_after_last_reply": 0.159693667,
+      "failed_requests": 0,
+      "first_failures": [],
+      "processes": {
+        "clickhouse": {
+          "cpu_seconds": 22.59,
+          "peak_rss_mib": 1031
+        },
+        "generator": {
+          "cpu_seconds": 0.68,
+          "peak_rss_mib": 383
+        },
+        "observer": {
+          "cpu_seconds": 7.16,
+          "peak_rss_mib": 22
+        }
+      },
+      "refused_requests_by_status": {},
+      "rejected_records_in_200": 0,
+      "reply_ms": {
+        "max": 24.36,
+        "n": 1500,
+        "p50": 14.18,
+        "p95": 17.47,
+        "p99": 18.92
+      },
+      "sampled_batches_not_found": 0,
+      "schedule_lag_ms": {
+        "max": 3.25,
+        "n": 1500,
+        "p50": 2.32,
+        "p95": 3.14,
+        "p99": 3.17
+      },
+      "search_ms_from_send": {
+        "max": 61.43,
+        "n": 60,
+        "p50": 52.55,
+        "p95": 57.34,
+        "p99": 61.43
+      },
+      "searchable_at_end": [
+        15000,
+        15000
+      ],
+      "send_seconds": 59.978056459
+    },
+    "verification": {
+      "accepted_but_missing": 0,
+      "cross_tenant_rows": 0,
+      "duplicate_rows": 0,
+      "fields_not_exact": {},
+      "records_with_a_changed_value": 0,
+      "records_with_an_absent_field": 0,
+      "rows_returned": 36960,
+      "unexpected_rows": 0,
+      "unique_searchable_identical_types_and_precision": 36960,
+      "unique_searchable_records": 36960,
+      "unique_searchable_with_every_field_present_and_unchanged": 36960
+    }
+  }
+}

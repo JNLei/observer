@@ -1,0 +1,11 @@
+Diagnostic sample, Observer arm, one extra trial at commit ce07073 (KiB, du; largest sample of 43).
+total 1376140
+25964	observer
+1350100	clickhouse/data/store
+12	clickhouse/server.log
+4	clickhouse/error.log
+4	clickhouse/output.log
+678628 table obs_logs/records
+586456 table obs_spans/records
+38752 table system/part_log
+46216 table system/query_log

@@ -46,6 +46,56 @@ VICTORIATRACES_URL = ("https://github.com/VictoriaMetrics/VictoriaTraces/release
 VICTORIATRACES_SHA256 = "b0553e27fa77d979ab14032a3463dab5464776883cfb0bdc61fd071db93b8650"
 # Derived at install time from the verified archive's one member.
 VICTORIATRACES_EXEC_SHA256 = "ac8c3ee49c2ff8d51358353f843a92c06d112922b1f731717f5c3139d7cf7e05"
+# OpenObserve OSS, pinned for macOS arm64 only. The v1.3.0 release attaches no
+# binary, so this is the darwin-arm64 artifact of the project's own Release
+# workflow for the tag push at commit ca080989783d8b70f85b97529e874ba632ecc5e2
+# (features: mimalloc; no enterprise). The artifact digest is GitHub's, the
+# tarball digest is the workflow's own .sha256sum artifact, and the executable
+# digest was derived after both matched. Artifact downloads need `gh` to be
+# signed in, and this one expires on 2027-03-23.
+OPENOBSERVE_VERSION = "1.3.0"
+OPENOBSERVE_ARTIFACT = "repos/openobserve/openobserve/actions/artifacts/17635608001/zip"
+OPENOBSERVE_SHA256 = "506d9eea61bed782ab7d4155ae6536d5a554c825cda1db0c0fbe7e9be0f8a075"
+OPENOBSERVE_TAR = "openobserve-v1.3.0-darwin-arm64.tar.gz"
+OPENOBSERVE_TAR_SHA256 = "0368e5efa11d44f42187697009150ea467126a994e3a2640d9758f208295bbed"
+OPENOBSERVE_EXEC_SHA256 = "0f47073b4623108da65bb78516227dbce8e63868dfcd660e945feab97cbd9bae"
+
+
+def verify(name, path, expected):
+    """Raise unless the file's SHA-256 is expected."""
+    sha = hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1 << 20), b""):
+            sha.update(chunk)
+    actual = sha.hexdigest()
+    if actual != expected:
+        raise ValueError(f"{name} digest mismatch (got {actual})")
+
+
+def fetch_artifact(api_path, output):
+    subprocess.run(["gh", "api", api_path], stdout=output, check=True, timeout=600)
+
+
+def install_openobserve():
+    with tempfile.TemporaryDirectory(dir=BIN) as d:
+        artifact, tarball = Path(d) / "artifact.zip", Path(d) / "release.tar.gz"
+        binary = Path(d) / "openobserve"
+        with artifact.open("wb") as output:
+            fetch_artifact(OPENOBSERVE_ARTIFACT, output)
+        verify("openobserve artifact", artifact, OPENOBSERVE_SHA256)
+        with zipfile.ZipFile(artifact) as bundle, bundle.open(OPENOBSERVE_TAR) as source:
+            with tarball.open("wb") as output:
+                shutil.copyfileobj(source, output)
+        verify("openobserve tarball", tarball, OPENOBSERVE_TAR_SHA256)
+        with tarfile.open(tarball) as bundle, bundle.extractfile("openobserve") as source:
+            with binary.open("wb") as output:
+                shutil.copyfileobj(source, output)
+        verify("openobserve executable", binary, OPENOBSERVE_EXEC_SHA256)
+        # Only a verified file is made executable.
+        binary.chmod(0o755)
+        (BIN / "openobserve.sha256").write_text(OPENOBSERVE_EXEC_SHA256 + "\n")
+        binary.replace(BIN / "openobserve")
+        print(f"Installed openobserve {OPENOBSERVE_VERSION} from verified artifact {OPENOBSERVE_SHA256}")
 
 
 def download(name, url, path, expected):
@@ -128,20 +178,25 @@ if __name__ == "__main__":
         raise SystemExit("Supported trial hosts are macOS and Linux on amd64 and arm64")
     import argparse
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--only", choices=("clickhouse", "collector", "loki", "victoria-traces"),
-                        default=None, help="install only one pinned tool; clickhouse and "
-                                           "victoria-traces are installed only when named")
+    parser.add_argument("--only", choices=("clickhouse", "collector", "loki", "openobserve",
+                                           "victoria-traces"),
+                        default=None, help="install only one pinned tool; clickhouse, openobserve "
+                                           "and victoria-traces are installed only when named")
     args = parser.parse_args()
     if args.only == "clickhouse" and (system, machine) != ("darwin", "arm64"):
         raise SystemExit("ClickHouse is pinned for macOS arm64 only")
     if args.only == "victoria-traces" and (system, machine) != ("darwin", "arm64"):
         raise SystemExit("VictoriaTraces is pinned for macOS arm64 only")
+    if args.only == "openobserve" and (system, machine) != ("darwin", "arm64"):
+        raise SystemExit("OpenObserve is pinned for macOS arm64 only")
     loki, collector = ARCHIVES[system, machine]
     BIN.mkdir(parents=True, exist_ok=True)
     if args.only == "clickhouse":
         install_clickhouse()
     if args.only == "victoria-traces":
         install_victoriatraces()
+    if args.only == "openobserve":
+        install_openobserve()
     base = "https://github.com"
     if args.only in (None, "loki"):
         member = f"loki-{system}-{machine}"
