@@ -159,6 +159,8 @@ impl App {
             decoders: Arc::new(Semaphore::new(cfg.max_decoders.max(1))),
             cfg,
         };
+        // Both log locks are held here, so no other server uses this state.
+        app.authority.upgrade()?;
         // A crash between revoke and hold leaves already-committed batches
         // Pending; reconcile them so a revoke that committed before the crash
         // still ends up held.

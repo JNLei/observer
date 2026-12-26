@@ -180,7 +180,8 @@ no default credential, and no UI or hosted service is involved.
 
 1. `observer-observe init STATE_DIR` creates the authority and writes one ticket
    to `STATE_DIR/bootstrap.token` (mode 0600). Repeated or concurrent `init`
-   succeeds and changes nothing, before or after the owner exists.
+   succeeds, before or after the owner exists. It issues no new ticket and
+   changes nothing except to upgrade an older authority (see below).
 2. `observer-observe serve STATE_DIR`, then
    `POST /api/v1/bootstrap` with `Authorization: Bearer <ticket>` and an empty
    body. `201` returns the owner token once. Creating the owner and consuming the
@@ -209,15 +210,48 @@ or unprovisioned one.
 1. Stop the server. Use only a backup taken after the last tenant was created and
    the last credential was issued or revoked. An older one gives the next tenant
    an id that already owns retained data, so that tenant can see it, and makes
-   later-revoked credentials valid again. `recover-owner` repairs neither.
+   later-revoked credentials valid again. `recover-owner` repairs neither. A
+   backup from before the identity upgrade also gets new public ids, different
+   from those handed out since; take a new backup after upgrading.
 2. Restore `authority.sqlite` (mode 0600), then run `recover-owner` **before**
    `serve`. The backup may hold a ticket that has since been used, or an earlier
    owner token; both work again until recovery replaces them.
 3. If no backup is recent enough, do not serve the retained logs with it. Keep
    that state directory offline and run `init` on a new one.
 
-Limits: tickets do not expire; there is one owner with no recorded identity
-beyond the token digest; bootstrap and recovery are not audited.
+Limits: tickets do not expire; there is one owner; bootstrap and recovery are
+not audited.
+
+## Tenants and principals (M3 slice 2, ADR-026)
+
+Each tenant and principal has an internal numeric key, an opaque public id (32
+random hex digits) and a name. The key and public id never change; the key
+scopes the ingest logs exactly as in P1. The name is a label, although the
+current routes still address tenants by it and it stays unique.
+
+| Principal | Scope | Created by |
+| --- | --- | --- |
+| Human, the first owner | Installation | The first successful bootstrap, in the same transaction that consumes the ticket. Recovery replaces its token, not the principal |
+| Service account | One tenant | The first credential issued for a `service` in that tenant. Later credentials for the same tenant and service share it |
+
+Replies gain fields and lose none: bootstrap and credential issue return
+`principal`, tenant creation returns `id`. Permissions stay on the credential.
+Ingest and status refuse (401) a credential that is not bound to a service
+account of its own tenant.
+
+**Upgrade.** `serve`, `init` and `recover-owner` upgrade a P1 authority in one
+transaction, so an interrupted upgrade leaves the old format and the next start
+repeats it. Tokens, tickets, keys, revocations and retained batches are
+unchanged. Existing credentials with the same tenant and `service` become one
+service account. If another process keeps reading `authority.sqlite`, the
+upgrade gives up after 2 seconds and the command fails; run it again.
+
+**Rollback.** The previous binary can still use an upgraded authority. Rows it
+adds get their identities at the next start of the new one. An authority written
+by a newer format than the binary knows is refused.
+
+Limits: there is no route to list, rename or disable principals or to create one
+without a credential.
 
 ## Admission order (spec §27.2)
 
@@ -338,6 +372,10 @@ host fault injection, disk fill, real data or untrusted network exposure.
   concurrent `init`, racing and unauthorized bootstrap, replay, restart, SIGKILL
   around bootstrap, recovery (also behind a reader, with live intake, and after a
   restore), and refusal of untrusted, lost or unprovisioned authority state.
+- `principals.rs` — opaque and stable tenant and principal ids across restart and
+  recovery; same-named services isolated between tenants; P1 upgrade through
+  `serve`, `init` and `recover-owner`, interrupted, concurrent and repeated;
+  mismatched or newer authorities refused.
 - `intake.rs` — TEST-030 response meanings, unauthorized never stored,
   TEST-043 tenant-from-authority (not client attributes), partial success, JSON
   path.

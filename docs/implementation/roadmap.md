@@ -170,11 +170,15 @@ and spending) is an entry condition for P7. See the
   equivalent policy semantics across subject types; documented API-only flows.
 - **Blocking decisions:** auth model/engine, tenant identity, policy propagation,
   offline freshness and bootstrap trust root before production exposure.
-- **Status:** first slice implemented, awaiting independent review: local
-  first-owner bootstrap and recovery
-  ([procedure](otlp-intake.md#first-owner-bootstrap-and-recovery-m3-slice-1-spec-26-s12),
-  `backend/observe/tests/bootstrap.rs`), toward TEST-053. The shared
-  authorization model, management API and all other M3 tests remain open.
+- **Status:** in progress. The design choices are in
+  [ADR-026](../adr/ADR-026-m3-local-authority.md). Slice 1, local first-owner
+  bootstrap and recovery
+  ([procedure](otlp-intake.md#first-owner-bootstrap-and-recovery-m3-slice-1-spec-26-s12)),
+  is merged (PR #53). Slice 2, durable
+  [tenants and principals](otlp-intake.md#tenants-and-principals-m3-slice-2-adr-026),
+  is implemented and awaits independent review. Both work toward TEST-053, which
+  is not complete. Shared grants and policy, delegation, the management API and
+  all other M3 tests remain open.
 
 ## M4 — Authorized telemetry admission and raw retrieval
 
