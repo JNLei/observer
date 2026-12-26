@@ -15,3 +15,7 @@ agent-effectiveness gate.
 ADR-024 records the owner-approved changes to the P1 exit criteria (ACCEPTED)
 and, separately, the project manager's provisional decision to keep the owned
 ingest log (not an owner approval).
+
+ADR-025 is a PROPOSED draft for gate G2 (log, span and metric engines). It
+selects no engine and records the owner choices still unanswered; see the
+[G2 evidence pack](../implementation/p2-g2-evidence.md).
