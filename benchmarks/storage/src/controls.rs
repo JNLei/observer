@@ -2,8 +2,8 @@
 //! from each one, at the check written for that fault and for that reason.
 
 use crate::contract::{
-    Adapter, AggregateQuery, AggregateResult, BatchId, Call, Data, Declarations, Page, RecordId,
-    Row, Signal, StoreError, TenantId, TraceId, Window,
+    Adapter, AggregateQuery, AggregateResult, BatchId, Call, Capability, Data, Declarations, Page,
+    RecordId, Row, Signal, StoreError, TenantId, TraceId, Window,
 };
 use crate::suite::{Cause, Report};
 use std::sync::Mutex;
@@ -194,6 +194,91 @@ impl<'a, A: Adapter> Broken<'a, A> {
             _ => {}
         }
         Ok(page)
+    }
+}
+
+/// An adapter seen as one for spans only, so that the suite's core checks, which
+/// run on the first declared signal, run on spans. Not a negative control.
+pub struct SpansOnly<'a, A>(pub &'a A);
+
+impl<A> SpansOnly<'_, A> {
+    fn only_spans(signal: Signal) -> Result<(), StoreError> {
+        match signal {
+            Signal::Spans => Ok(()),
+            logs => Err(StoreError::Unsupported(Capability::Signal(logs))),
+        }
+    }
+}
+
+impl<A: Adapter> Adapter for SpansOnly<'_, A> {
+    fn declarations(&self) -> Declarations {
+        Declarations {
+            signals: &[Signal::Spans],
+            ..self.0.declarations()
+        }
+    }
+
+    async fn write(&self, call: Call<'_>, batch: &BatchId, rows: &[Row]) -> Result<(), StoreError> {
+        for row in rows {
+            Self::only_spans(row.data.signal())?;
+        }
+        self.0.write(call, batch, rows).await
+    }
+
+    async fn time_range(
+        &self,
+        call: Call<'_>,
+        signal: Signal,
+        window: Window,
+        limit: usize,
+    ) -> Result<Page, StoreError> {
+        Self::only_spans(signal)?;
+        self.0.time_range(call, signal, window, limit).await
+    }
+
+    async fn trace(
+        &self,
+        call: Call<'_>,
+        signal: Signal,
+        trace: TraceId,
+        window: Window,
+        limit: usize,
+    ) -> Result<Page, StoreError> {
+        Self::only_spans(signal)?;
+        self.0.trace(call, signal, trace, window, limit).await
+    }
+
+    async fn record(
+        &self,
+        call: Call<'_>,
+        signal: Signal,
+        id: &RecordId,
+        window: Window,
+        limit: usize,
+    ) -> Result<Page, StoreError> {
+        Self::only_spans(signal)?;
+        self.0.record(call, signal, id, window, limit).await
+    }
+
+    async fn aggregate(
+        &self,
+        call: Call<'_>,
+        signal: Signal,
+        query: AggregateQuery<'_>,
+        window: Window,
+    ) -> Result<AggregateResult, StoreError> {
+        Self::only_spans(signal)?;
+        self.0.aggregate(call, signal, query, window).await
+    }
+
+    async fn delete(
+        &self,
+        call: Call<'_>,
+        signal: Signal,
+        ids: &[RecordId],
+    ) -> Result<(), StoreError> {
+        Self::only_spans(signal)?;
+        self.0.delete(call, signal, ids).await
     }
 }
 

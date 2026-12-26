@@ -9,6 +9,8 @@ pub mod clickhouse_server;
 pub mod contract;
 pub mod controls;
 pub mod harness;
+pub mod layout;
+pub mod layout_data;
 pub mod loki;
 #[cfg(test)]
 mod memory;

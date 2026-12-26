@@ -1,0 +1,42 @@
+2026-12-26T08:22:24Z
+ProductName:		macOS
+ProductVersion:		15.6
+BuildVersion:		24G84
+Apple M4
+hw.ncpu: 10
+hw.perflevel0.physicalcpu: 4
+hw.perflevel1.physicalcpu: 6
+hw.memsize: 17179869184
+Now drawing from 'AC Power'
+commit ef4728b614d9f91ff32390afacbc416e288ef336
+dc713c366a0a25bd8681b4fba41ec4ab4bb5dadf1532e42523f972e326d10100  benchmarks/ingest/bin/clickhouse
+82b887bd6e367b1b1add30767321aa65d3775c7ade0a72408ddd2696ff5f1aaa  benchmarks/ingest/results/layout-test064/storage-layout.bin
+
+2026-12-26T09:57:31Z
+ProductName:		macOS
+ProductVersion:		15.6
+BuildVersion:		24G84
+Apple M4
+hw.ncpu: 10
+hw.perflevel0.physicalcpu: 4
+hw.perflevel1.physicalcpu: 6
+hw.memsize: 17179869184
+Now drawing from 'AC Power'
+commit 18129689a8818b2ace3ffbecab2bb513073bf233
+dc713c366a0a25bd8681b4fba41ec4ab4bb5dadf1532e42523f972e326d10100  benchmarks/ingest/bin/clickhouse
+06fd6a6c9ba7e6575ff6afcad443ee7acf6d28045dac3476b263e7733e226ba2  benchmarks/ingest/results/layout-test064-b/storage-layout.bin
+
+2026-12-26T13:14:07Z
+ProductName:		macOS
+ProductVersion:		15.6
+BuildVersion:		24G84
+Apple M4
+hw.ncpu: 10
+hw.perflevel0.physicalcpu: 4
+hw.perflevel1.physicalcpu: 6
+hw.memsize: 17179869184
+Now drawing from 'AC Power'
+commit f064fbc36535b9c177bce7695f1dbf21e1515aa8
+?? docs/implementation/test-064-clickhouse-layouts.md
+dc713c366a0a25bd8681b4fba41ec4ab4bb5dadf1532e42523f972e326d10100  benchmarks/ingest/bin/clickhouse
+28f31d6de5c6f944179f531b1d24432e8da5899d04f0740074abb40566417727  benchmarks/ingest/results/layout-test064-c/storage-layout.bin

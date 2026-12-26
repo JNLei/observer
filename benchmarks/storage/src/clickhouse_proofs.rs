@@ -299,14 +299,14 @@ const KILL_BUDGET: Duration = Duration::from_secs(90);
 
 /// Kill the server while inserts are in flight, restart it, write every batch
 /// that was not acknowledged once more under its own ID, and require every
-/// batch's row. Losing one here is losing a record the caller was told is
-/// stored.
-async fn crash_retry(server: &mut ClickHouseServer) -> Result<String> {
-    let tenant = TenantId::new("proof-crash")?;
+/// row of every batch. Losing one here is losing a record the caller was told is
+/// stored. A batch holds one row in each of `days` days.
+async fn crash_retry(server: &mut ClickHouseServer, days: u64) -> Result<String> {
+    let tenant = TenantId::new(format!("proof-crash-{days}"))?;
     let started = Instant::now();
     let next = Arc::new(AtomicU64::new(1));
     let (mut kills, mut unacknowledged, mut stored_before_retry) = (0, 0, 0);
-    let (mut lost_after_ok, mut lost_after_retry) = (0, 0);
+    let (mut lost_after_ok, mut lost_after_retry, mut partly_stored) = (0, 0, 0);
     while kills < KILLS && started.elapsed() < KILL_BUDGET {
         let first = next.load(Ordering::SeqCst);
         let stop = Arc::new(AtomicBool::new(false));
@@ -321,8 +321,8 @@ async fn crash_retry(server: &mut ClickHouseServer) -> Result<String> {
                     let mut done = Vec::new();
                     while !stop.load(Ordering::SeqCst) {
                         let n = next.fetch_add(1, Ordering::SeqCst);
-                        let (batch, row) = crash_batch(n)?;
-                        let written = adapter.write(Call::new(&tenant), &batch, &[row]).await;
+                        let (batch, rows) = crash_batch(n, days)?;
+                        let written = adapter.write(Call::new(&tenant), &batch, &rows).await;
                         done.push((n, written.is_ok()));
                         if written.is_err() {
                             break;
@@ -343,34 +343,40 @@ async fn crash_retry(server: &mut ClickHouseServer) -> Result<String> {
         }
 
         let adapter = server.adapter();
-        let window = Window {
-            start_ns: first,
-            end_ns: next.load(Ordering::SeqCst),
-        };
-        let found = times(&adapter, &tenant, window).await?;
+        let numbers = (first, next.load(Ordering::SeqCst));
+        let found = stored_rows(&adapter, &tenant, numbers, days).await?;
         for (n, acknowledged) in &written {
+            let rows_of = |found: &BTreeSet<u64>| {
+                (0..days)
+                    .filter(|day| found.contains(&(day * DAY_NS + n)))
+                    .count() as u64
+            };
             if *acknowledged {
-                lost_after_ok += u64::from(!found.contains(n));
+                lost_after_ok += u64::from(rows_of(&found) != days);
                 continue;
             }
             unacknowledged += 1;
-            stored_before_retry += u64::from(found.contains(n));
-            let (batch, row) = crash_batch(*n)?;
+            stored_before_retry += u64::from(rows_of(&found) == days);
+            partly_stored += u64::from((1..days).contains(&rows_of(&found)));
+            let (batch, rows) = crash_batch(*n, days)?;
             adapter
-                .write(Call::new(&tenant), &batch, &[row])
+                .write(Call::new(&tenant), &batch, &rows)
                 .await
                 .context("retry")?;
         }
-        let found = times(&adapter, &tenant, window).await?;
+        let found = stored_rows(&adapter, &tenant, numbers, days).await?;
         lost_after_retry += written
             .iter()
-            .filter(|(n, acknowledged)| !acknowledged && !found.contains(n))
+            .filter(|(n, acknowledged)| {
+                !acknowledged && !(0..days).all(|day| found.contains(&(day * DAY_NS + n)))
+            })
             .count() as u64;
     }
     let counts = format!(
-        "{kills} kills, {unacknowledged} unacknowledged inserts written again \
-         ({stored_before_retry} were already stored), {lost_after_retry} rows missing after an \
-         acknowledged retry, {lost_after_ok} missing after an acknowledged first write"
+        "{kills} kills, batches over {days} day(s), {unacknowledged} unacknowledged inserts \
+         written again ({stored_before_retry} were already stored whole, {partly_stored} in \
+         part), {lost_after_retry} batches not whole after an acknowledged retry, \
+         {lost_after_ok} not whole after an acknowledged first write"
     );
     ensure!(lost_after_retry == 0 && lost_after_ok == 0, "{counts}");
     ensure!(
@@ -383,7 +389,7 @@ async fn crash_retry(server: &mut ClickHouseServer) -> Result<String> {
     let batches = next.load(Ordering::SeqCst) - 1;
     let window = Window {
         start_ns: 1,
-        end_ns: batches + 1,
+        end_ns: (days - 1) * DAY_NS + batches + 1,
     };
     let count = AggregateQuery::Count {
         group_by: Field::Service,
@@ -393,18 +399,39 @@ async fn crash_retry(server: &mut ClickHouseServer) -> Result<String> {
         .aggregate(Call::new(&tenant), Signal::Logs, count, window)
         .await?;
     ensure!(
-        got == AggregateResult::Count(vec![(None, batches)]),
-        "{batches} records counted as {got:?}"
+        got == AggregateResult::Count(vec![(None, days * batches)]),
+        "{batches} batches of {days} records counted as {got:?}"
     );
     Ok(counts)
 }
 
-/// The batch and row numbered `n`, the same each time they are asked for.
-fn crash_batch(n: u64) -> Result<(BatchId, Row)> {
-    Ok((
-        BatchId::new(format!("c{n}"))?,
-        log(&format!("c{n}"), n, 200)?,
-    ))
+const DAY_NS: u64 = 86_400_000_000_000;
+
+/// The batch numbered `n` and its rows, the same each time they are asked for.
+/// The row of day `d` has the time `d` days after `n`.
+fn crash_batch(n: u64, days: u64) -> Result<(BatchId, Vec<Row>)> {
+    let rows = (0..days)
+        .map(|day| log(&format!("c{n}-{day}"), day * DAY_NS + n, 200))
+        .collect::<Result<_>>()?;
+    Ok((BatchId::new(format!("c{n}"))?, rows))
+}
+
+/// The times of the rows stored for the batches numbered `from..to`.
+async fn stored_rows(
+    adapter: &ClickHouse,
+    tenant: &TenantId,
+    (from, to): (u64, u64),
+    days: u64,
+) -> Result<BTreeSet<u64>> {
+    let mut found = BTreeSet::new();
+    for day in 0..days {
+        let window = Window {
+            start_ns: day * DAY_NS + from,
+            end_ns: day * DAY_NS + to,
+        };
+        found.extend(times(adapter, tenant, window).await?);
+    }
+    Ok(found)
 }
 
 /// The times of the log rows a query returns; no record may come back twice.
@@ -722,7 +749,8 @@ pub async fn run(server: &mut ClickHouseServer) -> Vec<Proof> {
         attempts_and_limits(server, &adapter).await,
     );
     record("batch_replay", replay(server, &adapter).await);
-    record("crash_retry", crash_retry(server).await);
+    record("crash_retry", crash_retry(server, 1).await);
+    record("crash_retry_two_days", crash_retry(server, 2).await);
     record("deletion", deletion(server, &adapter).await);
     record("reader_isolation", isolation(server, &adapter).await);
     record(

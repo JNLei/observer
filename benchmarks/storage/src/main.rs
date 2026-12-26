@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use storage_bench::clickhouse_proofs;
 use storage_bench::clickhouse_server::ClickHouseServer;
 use storage_bench::contract::Adapter;
-use storage_bench::controls::{Broken, Fault};
+use storage_bench::controls::{Broken, Fault, SpansOnly};
 use storage_bench::harness::LokiHarness;
 use storage_bench::loki::Loki;
 use storage_bench::suite::{self, Config, Harness, Report, Verdict};
@@ -114,6 +114,7 @@ async fn main() -> Result<()> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
     // Short, because a Unix socket path has to fit in about 100 bytes.
     let directory = std::env::temp_dir().join(format!("obs-st-{}", std::process::id()));
+    let mut spans_only = Json::Null;
     let config = Config {
         namespace: format!("s{}", now.as_secs()),
         seed: 42,
@@ -134,7 +135,19 @@ async fn main() -> Result<()> {
         "clickhouse" => {
             let mut server = ClickHouseServer::start(&arguments.binary, &directory).await?;
             let adapter = server.adapter();
-            let (ok, report, controls) = trial(&adapter, &mut server, config).await;
+            // The core checks run on the first declared signal, so logs. Run
+            // them and their controls on spans as well.
+            let spans_config = Config {
+                namespace: format!("{}-spans", config.namespace),
+                ..config
+            };
+            let (mut ok, report, controls) = trial(&adapter, &mut server, config).await;
+            println!("== clickhouse seen as spans only");
+            let spans = SpansOnly(&adapter);
+            let (spans_ok, spans_report, spans_controls) =
+                trial(&spans, &mut server, spans_config).await;
+            ok &= spans_ok;
+            spans_only = json!({"adapter": spans_report, "controls": spans_controls});
             println!("== clickhouse proofs");
             let proofs = clickhouse_proofs::run(&mut server).await;
             (ok, report, controls, proofs)
@@ -168,6 +181,7 @@ async fn main() -> Result<()> {
         "adapter": report,
         "controls": controls,
         "proofs": proofs,
+        "spans_only": spans_only,
     });
     std::fs::write(&arguments.out, format!("{:#}\n", document))?;
     ensure!(
