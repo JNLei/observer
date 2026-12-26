@@ -540,13 +540,35 @@ pub fn spawn_serve(dir: &Path, port: u16, stderr: Option<&Path>) -> ChildGuard {
     ChildGuard(cmd.spawn().unwrap())
 }
 
+/// Start `serve` on a port it picks itself and wait until it listens. Unlike
+/// [`free_port`] plus [`spawn_serve`], the port is never released in between,
+/// so a server started by a parallel test cannot take it.
+pub fn serve_any_port(dir: &Path) -> (u16, ChildGuard) {
+    let mut child = ChildGuard(
+        std::process::Command::new(env!("CARGO_BIN_EXE_observer-observe"))
+            .arg("serve")
+            .arg(dir)
+            .env("OBSERVE_LISTEN", "127.0.0.1:0")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let mut line = String::new();
+    let stdout = child.0.stdout.take().unwrap();
+    std::io::BufRead::read_line(&mut std::io::BufReader::new(stdout), &mut line).unwrap();
+    let port = line
+        .trim()
+        .strip_prefix("LISTENING 127.0.0.1:")
+        .unwrap_or_else(|| panic!("server did not start: {line:?}"));
+    (port.parse().unwrap(), child)
+}
+
 /// Full subprocess setup: init, serve, bootstrap, create tenant, issue a
 /// logs+spans credential. Returns (port, child, owner_token, cred_token, cred_id).
 pub fn start_full(dir: &Path, capture: &str) -> (u16, ChildGuard, String, String, String) {
     run_init(dir);
-    let port = free_port();
-    let child = spawn_serve(dir, port, None);
-    wait_connect(port);
+    let (port, child) = serve_any_port(dir);
     let ticket = std::fs::read_to_string(dir.join("bootstrap.token"))
         .unwrap()
         .trim()

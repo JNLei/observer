@@ -496,6 +496,40 @@ impl SqliteLog {
         Self::open_locked(path, options, lock_file)
     }
 
+    /// Whether the log at `path` has ever stored a batch, retired ones
+    /// included, i.e. whether its tenant ids are already in use. Read-only and
+    /// lock-free, for any format version. A missing or still empty log has
+    /// not; an unreadable one is an error.
+    pub fn ever_appended(path: &Path) -> Result<bool> {
+        if !path
+            .try_exists()
+            .map_err(|e| Error::io(format!("stat {}: {e}", path.display())))?
+        {
+            return Ok(false);
+        }
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(Error::from_sqlite)?;
+        conn.busy_timeout(READ_TIMEOUT)
+            .map_err(Error::from_sqlite)?;
+        let created: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='batches')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(Error::from_sqlite)?;
+        if !created {
+            return Ok(false);
+        }
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM batches)
+                 OR EXISTS(SELECT 1 FROM sqlite_sequence WHERE name='batches' AND seq > 0)",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(Error::from_sqlite)
+    }
+
     /// Finish opening the already locked database. `lock_file` is a parameter
     /// so that on an error it is released after every local, including the
     /// connection, has been dropped.

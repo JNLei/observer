@@ -15,16 +15,19 @@
 
 use crate::{now_ns, Error, Result};
 use hyper::header::{HeaderMap, AUTHORIZATION};
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
+use observer_ingest_log::SqliteLog;
+use rusqlite::{
+    params, Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, DirBuilder, File, OpenOptions},
     io::Write,
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Mutex, MutexGuard},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// Acceptable tenant/service names: 1-48 lowercase `[a-z0-9_-]`, no leading
@@ -157,6 +160,75 @@ CREATE TABLE IF NOT EXISTS credentials (
 
 pub struct Authority(Mutex<Connection>);
 
+/// Lock wait on the serving path.
+const SERVE_WAIT: Duration = Duration::from_millis(100);
+/// Lock wait for the operator commands (`init`, `recover-owner`).
+const OPERATOR_WAIT: Duration = Duration::from_millis(2000);
+
+/// A new ticket in a private temporary file, removed unless published.
+struct Ticket {
+    token: String,
+    tmp: PathBuf,
+}
+
+impl Ticket {
+    fn write(dir: &Path) -> Result<Self> {
+        let ticket = Self {
+            token: random_hex::<32>()?,
+            tmp: dir.join(format!(".ticket-{}", random_hex::<16>()?)),
+        };
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&ticket.tmp)?;
+        writeln!(file, "{}", ticket.token)?;
+        file.sync_all()?;
+        Ok(ticket)
+    }
+
+    /// Durably replace `bootstrap.token` with this ticket.
+    fn publish(&self, dir: &Path) -> Result<()> {
+        fs::rename(&self.tmp, dir.join("bootstrap.token"))?;
+        File::open(dir)?.sync_all()?;
+        Ok(())
+    }
+}
+
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        // Already gone once published.
+        let _ = fs::remove_file(&self.tmp);
+    }
+}
+
+/// Take the exclusive lock within [`OPERATOR_WAIT`] without ever holding up the
+/// live server. SQLite's own busy wait would block every new reader while it
+/// waits for an existing one, so each attempt is immediate and a failed one
+/// releases everything. Once this returns, COMMIT has no reader left to wait for.
+fn begin_exclusive(db: &Connection) -> Result<Transaction<'_>> {
+    db.busy_timeout(Duration::ZERO)?;
+    let deadline = Instant::now() + OPERATOR_WAIT;
+    loop {
+        match Transaction::new_unchecked(db, TransactionBehavior::Exclusive) {
+            Ok(tx) => {
+                db.busy_timeout(SERVE_WAIT)?;
+                return Ok(tx);
+            }
+            Err(e)
+                if e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy)
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                db.busy_timeout(SERVE_WAIT)?;
+                return Err(Error::Internal);
+            }
+        }
+    }
+}
+
 /// A private file/directory must be owned by the current uid and carry no
 /// group/other permission bits; a file must have a single link.
 pub(crate) fn check_private(path: &Path, directory: bool) -> Result<()> {
@@ -220,8 +292,12 @@ impl Authority {
         check_private(&path, false)?;
         let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
             .map_err(|_| Error::Internal)?;
-        db.busy_timeout(Duration::from_millis(if initialize { 2000 } else { 100 }))
-            .map_err(|_| Error::Internal)?;
+        db.busy_timeout(if initialize {
+            OPERATOR_WAIT
+        } else {
+            SERVE_WAIT
+        })
+        .map_err(|_| Error::Internal)?;
         db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")
             .map_err(|_| Error::Internal)?;
         Ok(Self(Mutex::new(db)))
@@ -235,16 +311,25 @@ impl Authority {
     /// raw token is published to a private file (`bootstrap.token`) before its
     /// hash is committed. `recover` re-publishes a fresh ticket for an
     /// already-provisioned authority (local owner recovery) and withdraws the
-    /// current owner. On error the published ticket may be unusable; re-run.
+    /// current owner. If the lock cannot be taken in time, nothing changes; a
+    /// later failure may leave an unusable ticket published, so re-run.
+    ///
+    /// A first provision is refused beside ingest logs that hold (or held)
+    /// batches: an empty authority file is a lost authority, not a clean one.
     pub fn provision(&self, dir: &Path, recover: bool) -> Result<()> {
-        let mut db = self.db()?;
-        // Recovery runs beside a live server: wait out its short locks, since
-        // failing at COMMIT would strand the ticket published just before it.
-        db.busy_timeout(Duration::from_millis(2000))
-            .map_err(|_| Error::Internal)?;
-        let tx = db
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|_| Error::Internal)?;
+        let db = self.db()?;
+        // Recovery runs beside a live server: do the slow file work before
+        // locking, and lock before replacing the published ticket.
+        let prepared = if recover {
+            Some(Ticket::write(dir)?)
+        } else {
+            None
+        };
+        let tx = if recover {
+            begin_exclusive(&db)?
+        } else {
+            Transaction::new_unchecked(&db, TransactionBehavior::Immediate)?
+        };
         tx.execute_batch(SCHEMA).map_err(|_| Error::Internal)?;
         let exists: bool = tx
             .query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE slot=1)", [], |r| {
@@ -254,30 +339,28 @@ impl Authority {
         if exists && !recover {
             return Ok(());
         }
-        if !exists && recover {
-            return Err(Error::Internal);
+        if !exists {
+            if recover {
+                return Err(Error::Internal);
+            }
+            for log in ["logs.sqlite", "spans.sqlite"] {
+                if SqliteLog::ever_appended(&dir.join(log)).map_err(|_| Error::Internal)? {
+                    return Err(Error::Internal);
+                }
+            }
         }
 
-        let token = random_hex::<32>()?;
+        let ticket = match prepared {
+            Some(ticket) => ticket,
+            None => Ticket::write(dir)?,
+        };
         tx.execute(
             "INSERT OR REPLACE INTO meta(slot,ticket,owner) VALUES(1,?1,NULL)",
-            [Key::from_secret(token.as_bytes()).0.as_slice()],
+            [Key::from_secret(ticket.token.as_bytes()).0.as_slice()],
         )
         .map_err(|_| Error::Internal)?;
         // Publish the private ticket before committing its hash.
-        let tmp = dir.join(format!(".ticket-{}", random_hex::<16>()?));
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)
-            .map_err(|_| Error::Internal)?;
-        writeln!(file, "{token}").map_err(|_| Error::Internal)?;
-        file.sync_all().map_err(|_| Error::Internal)?;
-        fs::rename(tmp, dir.join("bootstrap.token")).map_err(|_| Error::Internal)?;
-        File::open(dir)
-            .and_then(|d| d.sync_all())
-            .map_err(|_| Error::Internal)?;
+        ticket.publish(dir)?;
         tx.commit().map_err(|_| Error::Internal)?;
         Ok(())
     }

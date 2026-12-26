@@ -185,21 +185,36 @@ no default credential, and no UI or hosted service is involved.
    `POST /api/v1/bootstrap` with `Authorization: Bearer <ticket>` and an empty
    body. `201` returns the owner token once. Creating the owner and consuming the
    ticket are one durable update, so of any number of racing requests one gets
-   `201` and the rest get `401`. A used ticket never works again; its file stays
-   but is inert.
+   `201` and the rest get `401`. A used ticket does not work again unless an
+   older `authority.sqlite` is restored (see below); its file stays but is inert.
 3. The owner token creates tenants and credentials.
 
 **Recovery.** If the owner token is lost (including a `201` that never arrived),
 or the ticket is lost, run `observer-observe recover-owner STATE_DIR`, with or
 without a running server, and repeat step 2 with the new ticket. The previous
 owner token and any unused ticket stop working as soon as it succeeds, *before* a
-new owner exists. Tenants, credentials and intake are unaffected. If the command
-fails, run it again: the ticket file may already have been replaced by one that
-was not committed.
+new owner exists. Tenants and credentials are unaffected. If another process is
+reading `authority.sqlite`, recovery waits up to 2 seconds without blocking
+intake, then fails with the ticket and owner unchanged. After any other failure
+run it again: the ticket file may already have been replaced by one that was not
+committed.
 
-**Lost authority.** `init` refuses a state directory that has ingest logs but no
-`authority.sqlite`, because a new authority would reuse the tenant ids that own
-the retained data. Restore the file from a backup.
+**Lost authority.** A new authority would reuse the tenant ids that own the
+retained data. `init` therefore refuses a state directory that has ingest logs
+but no `authority.sqlite`, or logs that have ever stored a batch beside an empty
+or unprovisioned one.
+
+**Restoring a backup.** Nothing detects a stale backup, so check it first:
+
+1. Stop the server. Use only a backup taken after the last tenant was created and
+   the last credential was issued or revoked. An older one gives the next tenant
+   an id that already owns retained data, so that tenant can see it, and makes
+   later-revoked credentials valid again. `recover-owner` repairs neither.
+2. Restore `authority.sqlite` (mode 0600), then run `recover-owner` **before**
+   `serve`. The backup may hold a ticket that has since been used, or an earlier
+   owner token; both work again until recovery replaces them.
+3. If no backup is recent enough, do not serve the retained logs with it. Keep
+   that state directory offline and run `init` on a new one.
 
 Limits: tickets do not expire; there is one owner with no recorded identity
 beyond the token digest; bootstrap and recovery are not audited.
@@ -321,7 +336,8 @@ host fault injection, disk fill, real data or untrusted network exposure.
 
 - `bootstrap.rs` — toward TEST-053, through the real subcommands and HTTP API:
   concurrent `init`, racing and unauthorized bootstrap, replay, restart, SIGKILL
-  around bootstrap, recovery, and refusal of untrusted or lost authority state.
+  around bootstrap, recovery (also behind a reader, with live intake, and after a
+  restore), and refusal of untrusted, lost or unprovisioned authority state.
 - `intake.rs` — TEST-030 response meanings, unauthorized never stored,
   TEST-043 tenant-from-authority (not client attributes), partial success, JSON
   path.

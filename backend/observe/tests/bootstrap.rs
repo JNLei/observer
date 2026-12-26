@@ -45,13 +45,6 @@ fn ticket(dir: &Path) -> String {
     raw.trim().to_string()
 }
 
-fn serve(dir: &Path) -> (u16, ChildGuard) {
-    let port = free_port();
-    let child = spawn_serve(dir, port, None);
-    wait_connect(port);
-    (port, child)
-}
-
 /// SIGKILL and reap: no graceful shutdown.
 fn crash(mut child: ChildGuard) {
     child.kill();
@@ -112,7 +105,7 @@ fn concurrent_init_yields_one_authority_and_one_usable_ticket() {
         names.sort();
         assert_eq!(names, ["authority.sqlite", "bootstrap.token"]);
 
-        let (port, _child) = serve(&dir);
+        let (port, _child) = serve_any_port(&dir);
         owner_token(&bootstrap(port, &ticket(&dir)));
     }
 }
@@ -123,7 +116,7 @@ fn racing_requests_create_exactly_one_owner() {
     let dir = clean(&root);
     ok("init", &dir);
     let good = ticket(&dir);
-    let (port, _child) = serve(&dir);
+    let (port, _child) = serve_any_port(&dir);
 
     // Unauthorized callers: no bearer, malformed, well-formed but unknown.
     assert_eq!(
@@ -179,9 +172,9 @@ fn consumed_ticket_stays_consumed_across_restart_and_repeated_init() {
     assert_eq!(ticket(&dir), first);
 
     // An unused ticket survives a crash.
-    let (_, child) = serve(&dir);
+    let (_, child) = serve_any_port(&dir);
     crash(child);
-    let (port, child) = serve(&dir);
+    let (port, child) = serve_any_port(&dir);
     let owner = owner_token(&bootstrap(port, &first));
     assert_eq!(bootstrap(port, &first).status, 401, "replay");
 
@@ -189,7 +182,7 @@ fn consumed_ticket_stays_consumed_across_restart_and_repeated_init() {
     crash(child);
     ok("init", &dir);
     assert_eq!(ticket(&dir), first, "init issues no second ticket");
-    let (port, _child) = serve(&dir);
+    let (port, _child) = serve_any_port(&dir);
     assert_eq!(bootstrap(port, &first).status, 401, "replay after restart");
     assert_eq!(
         post_json(port, "/api/v1/tenants", TENANT, &owner).status,
@@ -212,7 +205,7 @@ fn crash_during_bootstrap_never_splits_owner_from_ticket() {
         let dir = clean(&root);
         ok("init", &dir);
         let good = ticket(&dir);
-        let (port, child) = serve(&dir);
+        let (port, child) = serve_any_port(&dir);
         let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
         write!(
             stream,
@@ -224,7 +217,7 @@ fn crash_during_bootstrap_never_splits_owner_from_ticket() {
 
         // The reply is lost either way. Reopen through the server first so
         // SQLite rolls back any interrupted transaction.
-        let (port, _child) = serve(&dir);
+        let (port, _child) = serve_any_port(&dir);
         let (pending, owned) = authority_state(&dir);
         assert_ne!(pending, owned, "ticket and owner must change together");
         if pending {
@@ -247,7 +240,7 @@ fn recovery_replaces_the_owner_and_preserves_tenants_and_intake() {
     let dir = clean(&root);
     ok("init", &dir);
     let first = ticket(&dir);
-    let (port, child) = serve(&dir);
+    let (port, child) = serve_any_port(&dir);
     let old = owner_token(&bootstrap(port, &first));
     assert_eq!(post_json(port, "/api/v1/tenants", TENANT, &old).status, 201);
     let cred = json_value(&post_json(
@@ -275,7 +268,7 @@ fn recovery_replaces_the_owner_and_preserves_tenants_and_intake() {
     ok("recover-owner", &dir);
     let third = ticket(&dir);
     crash(child);
-    let (port, _child) = serve(&dir);
+    let (port, _child) = serve_any_port(&dir);
     assert_eq!(bootstrap(port, &second).status, 401, "superseded ticket");
     let new = owner_token(&bootstrap(port, &third));
     assert_eq!(bootstrap(port, &third).status, 401, "replay");
@@ -294,30 +287,62 @@ fn recovery_replaces_the_owner_and_preserves_tenants_and_intake() {
     assert_eq!(status["signals"]["logs"]["committed"], 3, "{status}");
 }
 
-/// Recovery must wait out a short lock held by the live server or a reader.
-/// Failing at COMMIT is the harmful case: the new ticket is already published
-/// over the old one, but its digest never lands.
+/// While another process reads the authority, recovery waits a bounded time and
+/// live intake keeps working. Giving up changes neither ticket nor owner.
 #[test]
-fn recovery_waits_for_a_busy_authority() {
+fn recovery_behind_a_reader_is_bounded_and_keeps_intake_available() {
     let root = TempDir::new();
     let dir = clean(&root);
-    ok("init", &dir);
-    let db = rusqlite::Connection::open(dir.join("authority.sqlite")).unwrap();
-    // A shared lock lets recovery write but blocks its commit.
-    db.execute_batch("BEGIN; SELECT * FROM meta;").unwrap();
+    let (port, _child, old, cred, _) = start_full(&dir, "full");
+    let used = ticket(&dir);
+    let reader = rusqlite::Connection::open(dir.join("authority.sqlite")).unwrap();
+    let recover = || {
+        Command::new(env!("CARGO_BIN_EXE_observer-observe"))
+            .arg("recover-owner")
+            .arg(&dir)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let mut sent = 0;
+    let mut intake = || {
+        sent += 1;
+        let r = post_logs(port, &cred, logs_request(vec![make_log(sent)], vec![]));
+        assert_eq!(r.status, 200, "intake {sent} during recovery");
+    };
+
+    // The reader outlasts the wait.
+    reader.execute_batch("BEGIN; SELECT * FROM meta;").unwrap();
     let start = Instant::now();
-    let child = Command::new(env!("CARGO_BIN_EXE_observer-observe"))
-        .arg("recover-owner")
-        .arg(&dir)
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    std::thread::sleep(Duration::from_millis(600));
-    db.execute_batch("COMMIT").unwrap();
+    let mut child = recover();
+    while child.try_wait().unwrap().is_none() {
+        assert!(start.elapsed() < Duration::from_secs(10), "unbounded wait");
+        intake();
+    }
+    assert!(start.elapsed() > Duration::from_secs(1), "did not wait");
+    assert_eq!(child.wait().unwrap().code(), Some(1));
+    assert_eq!(ticket(&dir), used, "published ticket untouched");
+    assert_eq!(authority_state(&dir), (false, true));
+    let bravo = r#"{"tenant":"bravo"}"#;
+    let leftover = |e: std::io::Result<std::fs::DirEntry>| {
+        let name = e.unwrap().file_name().into_string().unwrap();
+        name.starts_with(".ticket-")
+    };
+    assert!(!std::fs::read_dir(&dir).unwrap().any(leftover));
+
+    // The reader finishes in time.
+    let start = Instant::now();
+    let child = recover();
+    while start.elapsed() < Duration::from_millis(600) {
+        intake();
+    }
+    reader.execute_batch("COMMIT").unwrap();
     let out = child.wait_with_output().unwrap();
-    assert!(out.status.success(), "{:?}: {out:?}", start.elapsed());
-    let (port, _child) = serve(&dir);
-    owner_token(&bootstrap(port, &ticket(&dir)));
+    assert!(out.status.success(), "{out:?}");
+    intake();
+    assert_eq!(post_json(port, "/api/v1/tenants", bravo, &old).status, 403);
+    let new = owner_token(&bootstrap(port, &ticket(&dir)));
+    assert_eq!(post_json(port, "/api/v1/tenants", bravo, &new).status, 201);
 }
 
 #[test]
@@ -353,7 +378,7 @@ fn untrusted_or_missing_authority_fails_closed() {
     .unwrap();
     refused("recover-owner", &partial);
     ok("init", &partial);
-    let (port, _child) = serve(&partial);
+    let (port, _child) = serve_any_port(&partial);
     owner_token(&bootstrap(port, &ticket(&partial)));
 }
 
@@ -376,4 +401,79 @@ fn init_refuses_to_replace_a_lost_authority() {
     std::fs::rename(&backup, &db).unwrap();
     ok("init", &dir);
     assert_eq!(authority_state(&dir), (false, true));
+}
+
+/// An authority file that was never provisioned is as lost as a missing one
+/// once a log holds batches, but `init` must still work beside unused logs.
+#[test]
+fn init_refuses_an_unprovisioned_authority_over_retained_batches() {
+    let root = TempDir::new();
+    let empty = |path: &Path| {
+        std::fs::write(path, b"").unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    for signal in ["logs", "spans"] {
+        let dir = root.0.join(signal);
+        let (port, child, _, cred, _) = start_full(&dir, "full");
+        let r = if signal == "logs" {
+            post_logs(port, &cred, logs_request(vec![make_log(1)], vec![]))
+        } else {
+            post_spans(port, &cred, traces_request(vec![make_span(1)], vec![]))
+        };
+        assert_eq!(r.status, 200);
+        // SIGKILL: the batch may exist only in the write-ahead log.
+        crash(child);
+        let (db, backup) = (dir.join("authority.sqlite"), root.0.join("backup"));
+        std::fs::rename(&db, &backup).unwrap();
+        let published = ticket(&dir);
+
+        empty(&db);
+        refused("init", &dir);
+        // Schema without a provisioned row.
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch("CREATE TABLE meta(slot INTEGER PRIMARY KEY, ticket BLOB, owner BLOB)")
+            .unwrap();
+        refused("init", &dir);
+        assert_eq!(ticket(&dir), published, "no ticket issued");
+
+        // The real authority still reaches its retained batch.
+        std::fs::rename(&backup, &db).unwrap();
+        let (port, _child) = serve_any_port(&dir);
+        let auth = [("authorization", bearer(&cred))];
+        let status = json_value(&request(port, "GET", "/v1/status", b"", &auth));
+        assert_eq!(status["signals"][signal]["committed"], 1, "{status}");
+    }
+
+    // `serve` before `init` leaves unused logs behind; that is not a loss.
+    let dir = root.0.join("unused");
+    std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    empty(&dir.join("authority.sqlite"));
+    refused("serve", &dir);
+    assert!(dir.join("logs.sqlite").exists());
+    ok("init", &dir);
+    let (port, _child) = serve_any_port(&dir);
+    owner_token(&bootstrap(port, &ticket(&dir)));
+}
+
+/// The documented restore step: a backup can hold a ticket that has since been
+/// used, and `recover-owner` before serving withdraws it.
+#[test]
+fn recovery_after_restore_withdraws_a_historical_ticket() {
+    let root = TempDir::new();
+    let dir = clean(&root);
+    ok("init", &dir);
+    let used = ticket(&dir);
+    let (db, backup) = (dir.join("authority.sqlite"), root.0.join("backup"));
+    std::fs::copy(&db, &backup).unwrap();
+    let (port, child) = serve_any_port(&dir);
+    owner_token(&bootstrap(port, &used));
+    crash(child);
+
+    std::fs::rename(&backup, &db).unwrap();
+    assert_eq!(authority_state(&dir), (true, false), "backup predates use");
+    ok("recover-owner", &dir);
+    let (port, _child) = serve_any_port(&dir);
+    assert_eq!(bootstrap(port, &used).status, 401);
+    owner_token(&bootstrap(port, &ticket(&dir)));
 }
