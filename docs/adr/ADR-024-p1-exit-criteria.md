@@ -23,7 +23,6 @@ log is kept after the TEST-059 comparison.
 | f | Recovery of stuck send slots is accepted on test evidence; the default setup does not do it | TEST-066 | Default behaviour unchanged |
 | g | Outage, progress-tracking and search-visibility checks are accepted against a test destination, without every crash combination | TEST-058, TEST-060; query visibility | A real store comes in P2 |
 | h | The D1 speed test stays a gate, decided case by case on failure | D1 | Cause unknown; [#28](https://github.com/JNLei/observer/issues/28) stays open |
-
 | i | P1 closes without three deferred crash test sets: crash-state (crash-image) capture, exhaustive failure combinations and cross-process faults | #16 crash and failure-injection coverage | Deferred, not done |
 | j | Labelled short throughput bursts are accepted as P1 evidence in place of the sustained rate the row asks for | TEST-057 | The sustained rate is not measured and not passed |
 
