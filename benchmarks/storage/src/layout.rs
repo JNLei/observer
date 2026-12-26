@@ -546,6 +546,23 @@ async fn sizes(control: &Pool, signal: Signal) -> Result<Json> {
         }
         tables.insert(row[0].into(), entry.into());
     }
+    let text = sql(
+        control,
+        format!(
+            "SELECT table, default_compression_codec, count(), sum(bytes_on_disk) FROM \
+             system.parts WHERE active AND database = '{database}' GROUP BY table, \
+             default_compression_codec ORDER BY table, default_compression_codec"
+        ),
+    )
+    .await?;
+    let mut codecs: Map<String, Json> = Map::new();
+    for row in table_of(&text) {
+        let [table, codec, parts, bytes] = row[..] else {
+            bail!("codec columns: {row:?}");
+        };
+        let entry = codecs.entry(table).or_insert_with(|| json!({}));
+        entry[codec] = json!({"parts": number(parts)?, "bytes_on_disk": number(bytes)?});
+    }
     let granules = sql(
         control,
         format!(
@@ -572,6 +589,7 @@ async fn sizes(control: &Pool, signal: Signal) -> Result<Json> {
     .await?;
     Ok(json!({
         "tables": tables,
+        "codecs": codecs,
         "granules": {
             "count": number(g[0])?, "min_rows": number(g[1])?,
             "median_rows": number(g[2])?, "max_rows": number(g[3])?,
@@ -921,6 +939,9 @@ pub struct CellConfig {
     pub small_inserts: u64,
     /// Write one batch in a hundred again at the end, and check every answer.
     pub replay: bool,
+    /// A codec for every table. `None` leaves the server's own choice, which is
+    /// made by part size: LZ4 below 100 MB of source parts, else ZSTD(3).
+    pub codec: Option<String>,
 }
 
 /// The settings a cell ran under, as the server reports them.
@@ -952,7 +973,7 @@ async fn settings(control: &Pool, signal: Signal) -> Result<Json> {
         control,
         "SELECT name, value FROM system.merge_tree_settings WHERE name IN ('index_granularity', \
          'index_granularity_bytes', 'min_bytes_for_wide_part', 'parts_to_delay_insert', \
-         'parts_to_throw_insert') ORDER BY name",
+         'parts_to_throw_insert', 'enable_adaptive_codec_selection') ORDER BY name",
     )
     .await?;
     let server = sql(
@@ -1084,7 +1105,11 @@ pub async fn cell(config: CellConfig) -> Result<Json> {
             )
             .await?;
         }
-        for statement in layout.ddl(signal) {
+        for mut statement in layout.ddl(signal) {
+            // The settings end every statement.
+            if let Some(codec) = &config.codec {
+                statement.push_str(&format!(", default_compression_codec = '{codec}'"));
+            }
             sql(control, statement).await?;
         }
         Ok(())
@@ -1254,6 +1279,7 @@ pub async fn cell(config: CellConfig) -> Result<Json> {
         "layout": layout.name(),
         "rows": rows,
         "repeat": config.repeat,
+        "codec": config.codec.as_deref().unwrap_or("server default"),
         "started_us": since,
         "free_gib_before": free_before,
         "free_gib_after": free_gb(&directory)?,

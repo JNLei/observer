@@ -10,6 +10,8 @@
 # fresh server; repeat 0 also replays batches. `midnight` kills the server while
 # batches that cross midnight are written. Each run writes one line of JSON to
 # <out-dir>; benchmarks/storage/layout_report.py turns them into tables.
+# CODEC=ZSTD\(3\) fixes every table's codec; without it the server chooses one
+# by part size.
 set -eu
 
 usage() {
@@ -95,8 +97,9 @@ case "$mode" in
         fi
         for signal in logs spans; do
             for layout in "$@"; do
-                run "$signal-$layout-$rows-r$repeat" cell --signal "$signal" --layout "$layout" \
-                    --rows "$rows" --repeat "$repeat" --replay "$replay"
+                run "$signal-$layout-$rows-r$repeat${CODEC:+-fixed}" cell --signal "$signal" \
+                    --layout "$layout" --rows "$rows" --repeat "$repeat" --replay "$replay" \
+                    ${CODEC:+--codec "$CODEC"}
             done
         done
         ;;

@@ -10,7 +10,7 @@ use storage_bench::layout::{self, CellConfig, Layout, MidnightConfig};
 const USAGE: &str = "usage: storage-layout cell|midnight --bin <clickhouse> --signal logs|spans \
                      --layout l1|l2|l3|l4 --out <report.json> \
                      [cell: --rows <n> --repeat <n> --queries <n> --small-inserts <n> \
-                     --replay yes|no] [midnight: --kills <n>] [--seed <n>]";
+                     --replay yes|no --codec <codec>] [midnight: --kills <n>] [--seed <n>]";
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -50,6 +50,7 @@ async fn main() -> Result<()> {
                 queries: number("--queries", 1000)?,
                 small_inserts: number("--small-inserts", 5000)?,
                 replay: flags.get("--replay").is_some_and(|v| v == "yes"),
+                codec: flags.get("--codec").cloned(),
             })
             .await
         }
