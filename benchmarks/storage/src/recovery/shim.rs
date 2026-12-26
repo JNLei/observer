@@ -2,6 +2,7 @@
 //! The only writer is this run's identity-stamping Observer consumer. Loopback
 //! and the fixture allowlist are trial isolation, not a production auth boundary.
 
+use super::reply_loss::{ReplyLoss, Witness};
 use crate::contract::*;
 use anyhow::{ensure, Context, Result};
 use bytes::Bytes;
@@ -177,6 +178,7 @@ pub(super) enum Outcome {
 pub(super) struct Receipt {
     pub batch: Batch,
     pub outcome: Outcome,
+    pub witness: Option<Witness>,
 }
 
 #[derive(Default)]
@@ -196,6 +198,7 @@ async fn deliver(
     ledger: &RefCell<Ledger>,
     signal: Signal,
     request: Request<Incoming>,
+    fault: &Fault<impl Adapter>,
 ) -> Result<u16> {
     ensure!(
         request.method() == "POST" && request.uri() == super::path(signal),
@@ -234,6 +237,7 @@ async fn deliver(
                 } else {
                     Outcome::Running
                 },
+                witness: None,
             },
         );
         offline
@@ -241,25 +245,33 @@ async fn deliver(
     if offline {
         return Ok(503);
     }
-    let outcome = match batch.write(adapter, &id).await {
-        Ok(()) => {
-            if adapter.declarations().visible_on_success {
-                ensure!(
-                    batch.visible(adapter).await? == batch.rows.len(),
-                    "write reply preceded visibility"
-                );
-            }
-            Outcome::Confirmed
+    let (outcome, witness) = if batch.tenant.as_str() == super::TENANTS[0]
+        && batch.rows[0].data.time_ns() == fault.time
+    {
+        let loss = fault
+            .relay
+            .borrow_mut()
+            .take()
+            .context("target insert sent twice")?;
+        let witness = loss.write(&batch, &id, signal).await?;
+        (Outcome::Ambiguous, Some(witness))
+    } else {
+        batch.write(adapter, &id).await?;
+        if adapter.declarations().visible_on_success {
+            ensure!(
+                batch.visible(adapter).await? == batch.rows.len(),
+                "write reply preceded visibility"
+            );
         }
-        Err(StoreError::Indeterminate(_)) => Outcome::Ambiguous,
-        Err(error) => return Err(error.into()),
+        (Outcome::Confirmed, None)
     };
-    ledger
-        .borrow_mut()
+    let mut ledger = ledger.borrow_mut();
+    let receipt = ledger
         .receipts
         .get_mut(id.as_str())
-        .context("missing attempt")?
-        .outcome = outcome;
+        .context("missing attempt")?;
+    receipt.outcome = outcome;
+    receipt.witness = witness;
     // A lost upstream reply is propagated as a lost downstream reply. It may
     // have written data, so a 503 or a terminal probe answer would be unsound.
     Ok(if outcome == Outcome::Confirmed {
@@ -334,8 +346,18 @@ pub(super) struct Shim {
     _tasks: JoinSet<()>,
 }
 
+struct Fault<A> {
+    time: u64,
+    relay: RefCell<Option<ReplyLoss<A>>>,
+}
+
 impl Shim {
-    pub async fn start<A: Adapter + 'static>(adapter: Rc<A>, signal: Signal) -> Result<Self> {
+    pub async fn start<A: Adapter + 'static>(
+        adapter: Rc<A>,
+        signal: Signal,
+        loss: ReplyLoss<A>,
+        target_time: u64,
+    ) -> Result<Self> {
         let sink = TcpListener::bind("127.0.0.1:0").await?;
         let control = TcpListener::bind("127.0.0.1:0").await?;
         let (sink_addr, probe_addr) = (sink.local_addr()?, control.local_addr()?);
@@ -348,6 +370,10 @@ impl Shim {
             std::process::id(),
             probe_addr.port()
         );
+        let fault = Rc::new(Fault {
+            time: target_time,
+            relay: RefCell::new(Some(loss)),
+        });
         tasks.spawn_local(async move {
             let mut connections = JoinSet::new();
             while let Ok((stream, _)) = sink.accept().await {
@@ -355,10 +381,10 @@ impl Shim {
                 if connections.len() >= MAX_CONNECTIONS {
                     continue;
                 }
-                let (adapter, ledger) = (adapter.clone(), shared.clone());
+                let (adapter, ledger, fault) = (adapter.clone(), shared.clone(), fault.clone());
                 connections.spawn_local(async move {
                     let service = service_fn(|request| async {
-                        match deliver(adapter.as_ref(), &ledger, signal, request).await {
+                        match deliver(adapter.as_ref(), &ledger, signal, request, &fault).await {
                             Ok(0) => Err(close()),
                             Ok(status) => Ok(Response::builder()
                                 .status(status)

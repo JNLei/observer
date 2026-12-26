@@ -72,7 +72,7 @@ impl VictoriaTracesServer {
     }
 
     /// The socket the adapter connects to.
-    fn socket(&self) -> PathBuf {
+    pub(crate) fn socket(&self) -> PathBuf {
         self.directory.join("relay")
     }
 

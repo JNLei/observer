@@ -76,6 +76,43 @@ is in `benchmarks/ingest/results/p2-slice5/shared-suite.log`. The final script
 passed `sh -n scripts/bench-storage.sh`. A separate read of the JSON reports
 verified all the verdicts, controls and proofs above.
 
+## Independent review fixes
+
+The follow-up on `1fd6df32dfaeee8574b36563ae3ef854c7ac8574` adds a
+one-shot relay used only for the selected ambiguous write. It checks the
+insert route and every target record ID in the outgoing body. For ClickHouse
+it also checks the exact insert statement and tenant-scoped attempt ID.
+The relay must receive the complete empty success reply before it closes
+the adapter connection without forwarding any response. The focused
+report records the witnessed HTTP status, signal, tenant, batch and
+attempt. In VictoriaTraces this witnesses the raw insert response, ahead
+of the trial barrier. It does not establish a sync or durability guarantee.
+
+Once probe mode starts, every active-signal status read requires
+`attempt_evidence: "probe"` and an unsigned numeric
+`attempts_outstanding` for each tenant. The two open-gap checkpoints
+require exact counts `[1, 0]`, including after the other tenant has
+indexed its next batch. The affected tenant admits its next batch after
+those checks and before replay. Recovery requires exact counts
+`[0, 0]` at the final indexed positions `[4, 3]`.
+
+`cargo test --locked -p storage-bench recovery::` exercises the same
+assertions used by the focused runner. A bounded local upstream sends a
+success reply in the positive control and closes without replying in the
+negative control. The latter produces an indeterminate adapter result
+without a valid relay witness, which the assertion rejects. Status controls
+cover missing, null, negative and nonnumeric counts, missing or wrong
+probe evidence, and wrong open-gap and recovered counts.
+
+The independent reviewer ran the full shared wrapper at `1fd6df3` with
+exit 0 and verified all three reports. That run is recorded in
+`benchmarks/ingest/results/p2-slice5/independent.Ni8pFA/review.md`.
+This fix leaves the shared wrapper and its relay paths unchanged.
+
+Post-commit verification transcripts are under
+`benchmarks/ingest/results/p2-slice5/fix-round/`. The focused wrapper log
+lists the new per-store JSON paths and the pinned executable digests.
+
 ## What the checks exercise
 
 - Admit a batch and confirm its first read after a successful adapter write.
@@ -88,9 +125,9 @@ verified all the verdicts, controls and proofs above.
   shim's 503 gate. Verify both tenants catch up and the deliveries that got
   a 503 retry with identical batch IDs, record IDs and content. The backlog
   includes late event timestamps.
-- Let the store receive a two-record write and use the existing relay to lose
-  the reply. The shim closes the downstream HTTP exchange and answers Observer's
-  attempt probe with `open`. Kill and reap the store again to rule out
+- Let the store receive a two-record write and verify its reply was lost in
+  the one-shot recovery relay. The shim closes the downstream HTTP exchange
+  and answers Observer's attempt probe with `open`. Kill and reap the store again to rule out
   remaining work from that attempt. After restart, record how many of its rows
   survived before issuing other writes. Admit later batches. The affected
   tenant's position stays at the known prefix while the other tenant drains.
