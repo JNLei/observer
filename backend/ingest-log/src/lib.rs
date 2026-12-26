@@ -566,14 +566,21 @@ impl std::error::Error for Error {}
 /// Shorthand result, with the error type defaulted for precise call sites.
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
-/// Pre-commit credential recheck (I3 revocation seam).
+/// Pre-commit authorization recheck (I3 revocation seam).
 ///
 /// Called inside the group transaction immediately before COMMIT for every
 /// batch. `Ok(true)` allows the commit; `Ok(false)` refuses this batch (it is
 /// not committed and [`IngestLog::append`] returns [`ErrorKind::Rejected`]);
-/// `Err` is an indeterminate guard failure and faults the partition.
+/// `Err` is an indeterminate guard failure and also refuses only this batch.
 pub trait CommitGuard: Send + Sync {
-    fn allow(&self, tenant: TenantId, credential: CredentialId) -> Result<bool>;
+    /// `policy_version` is the one the batch carries, i.e. the policy it was
+    /// authorized and prepared under.
+    fn allow(
+        &self,
+        tenant: TenantId,
+        credential: CredentialId,
+        policy_version: u64,
+    ) -> Result<bool>;
 }
 
 /// Default guard: allow everything.
@@ -581,7 +588,7 @@ pub trait CommitGuard: Send + Sync {
 pub struct AllowAll;
 
 impl CommitGuard for AllowAll {
-    fn allow(&self, _tenant: TenantId, _credential: CredentialId) -> Result<bool> {
+    fn allow(&self, _: TenantId, _: CredentialId, _: u64) -> Result<bool> {
         Ok(true)
     }
 }

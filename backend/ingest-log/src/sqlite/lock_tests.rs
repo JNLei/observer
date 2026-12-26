@@ -226,7 +226,7 @@ struct ProbeLock {
 }
 
 impl CommitGuard for ProbeLock {
-    fn allow(&self, _tenant: TenantId, _credential: CredentialId) -> Result<bool> {
+    fn allow(&self, _: TenantId, _: CredentialId, _: u64) -> Result<bool> {
         let probe = || LockFile::acquire(&self.path).err().map(|e| e.kind);
         let mut refusals = self.refusals.lock().unwrap();
         if let Some(go) = self.go.lock().unwrap().take() {

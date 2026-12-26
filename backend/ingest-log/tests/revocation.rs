@@ -45,7 +45,7 @@ struct CredentialGuard {
 }
 
 impl CommitGuard for CredentialGuard {
-    fn allow(&self, _tenant: TenantId, credential: CredentialId) -> Result<bool> {
+    fn allow(&self, _: TenantId, credential: CredentialId, _: u64) -> Result<bool> {
         Ok(!(self.revoked.load(Ordering::SeqCst) && credential == 1))
     }
 }

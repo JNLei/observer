@@ -2757,7 +2757,10 @@ fn set_attempt_mode_tx(tx: &Transaction<'_>, mode: Option<AttemptMode>) -> Resul
 /// Per-request admission checks (guard, tenant quota, global quota). Errors are
 /// per-request refusals, never a group or partition refusal.
 fn quota_check(tx: &Transaction<'_>, batch: &Batch, inner: &Inner) -> Result<()> {
-    if !inner.commit_guard.allow(batch.tenant, batch.credential)? {
+    if !inner
+        .commit_guard
+        .allow(batch.tenant, batch.credential, batch.policy_version)?
+    {
         return Err(Error::new(
             ErrorKind::Rejected,
             format!(

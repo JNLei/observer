@@ -36,12 +36,9 @@ pub(crate) async fn api(app: Arc<App>, req: Request<Incoming>, _started: Instant
         (&Method::POST, ["api", "v1", "tenants"]) => {
             let spec: TenantConfig = ingest::json_body(req).await?;
             let authority = app.authority().clone();
-            let id = tokio::task::spawn_blocking(move || {
-                authority.owner(&key)?;
-                authority.create_tenant(&key, spec)
-            })
-            .await
-            .map_err(|_| Error::Internal)??;
+            let id = tokio::task::spawn_blocking(move || authority.create_tenant(&key, spec))
+                .await
+                .map_err(|_| Error::Internal)??;
             Ok(json_reply(201, json!({"outcome": "created", "id": id})))
         }
         (&Method::POST, ["api", "v1", "tenants", tenant, "credentials"]) => {

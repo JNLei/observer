@@ -685,7 +685,7 @@ fn oversized_batch_is_refused_without_faulting() {
 
 struct OnceSlowGuard(std::sync::atomic::AtomicBool);
 impl CommitGuard for OnceSlowGuard {
-    fn allow(&self, _tenant: u64, _credential: u64) -> Result<bool> {
+    fn allow(&self, _: u64, _: u64, _: u64) -> Result<bool> {
         if !self.0.swap(true, std::sync::atomic::Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(300));
         }

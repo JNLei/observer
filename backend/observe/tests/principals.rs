@@ -36,6 +36,26 @@ CREATE TABLE credentials (
 );
 "#;
 
+/// What the first M3 format added to it.
+const FORMAT_1: &str = r#"
+CREATE TABLE principals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    public_id TEXT NOT NULL UNIQUE,
+    kind TEXT NOT NULL CHECK(kind IN ('human','service_account')),
+    tenant_id INTEGER REFERENCES tenants(id),
+    name TEXT NOT NULL,
+    first_owner INTEGER NOT NULL DEFAULT 0 CHECK(first_owner IN (0,1)),
+    CHECK((kind='human') = (tenant_id IS NULL)),
+    CHECK(first_owner=0 OR kind='human'),
+    UNIQUE(tenant_id, name)
+);
+CREATE UNIQUE INDEX principals_first_owner ON principals(first_owner) WHERE first_owner=1;
+ALTER TABLE tenants ADD COLUMN public_id TEXT;
+CREATE UNIQUE INDEX tenants_public_id ON tenants(public_id);
+ALTER TABLE credentials ADD COLUMN principal_id INTEGER REFERENCES principals(id);
+PRAGMA user_version=1;
+"#;
+
 fn observe(op: &str, dir: &Path) -> Output {
     Command::new(env!("CARGO_BIN_EXE_observer-observe"))
         .arg(op)
@@ -72,10 +92,10 @@ fn downgrade_to_p1(dir: &Path) {
     conn.execute("ATTACH ?1 AS new", [new.to_str().unwrap()])
         .unwrap();
     conn.execute_batch(
-        "INSERT INTO meta SELECT slot,ticket,owner FROM new.meta;
+        "INSERT INTO meta SELECT slot,ticket,owner_digest FROM new.meta;
          INSERT INTO tenants SELECT id,name,capture,policy_version FROM new.tenants;
          INSERT INTO credentials SELECT id,public_id,digest,tenant_id,service,ingest_logs,
-             ingest_spans,revoked_at,policy_version FROM new.credentials;
+             ingest_spans,revoked_ns,policy_version FROM new.credentials;
          DETACH new;",
     )
     .unwrap();
@@ -247,7 +267,7 @@ fn p1_authority_upgrades_on_serve_and_keeps_its_log_scoping() {
 
     // No `init` in between: restarting the server is enough.
     let (port, child) = serve_any_port(&dir);
-    assert_eq!(format(&dir), 1);
+    assert_eq!(format(&dir), 2);
     assert_eq!(status(port, &tokens[0]), before.0, "bravo keeps its batch");
     assert_eq!(
         status(port, &tokens[1]),
@@ -334,7 +354,7 @@ fn interrupted_and_concurrent_upgrades_converge() {
         let conn = db(&dir);
         let count = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
         let tables = count("SELECT count(*) FROM sqlite_master WHERE name='principals'");
-        assert_eq!(count("PRAGMA user_version"), tables);
+        assert_eq!(count("PRAGMA user_version"), 2 * tables);
         if tables == 0 {
             old += 1;
         } else {
@@ -364,30 +384,128 @@ fn interrupted_and_concurrent_upgrades_converge() {
     assert_eq!(ingest(port, &cred), 200);
 }
 
-/// After a rollback an older binary writes rows without identities. The next
-/// start completes those and leaves the existing ones alone.
+/// The first M3 format allowed rows without identities, written by a P1 binary
+/// after a rollback. They are completed, and existing identities kept.
 #[test]
-fn rows_written_by_an_older_binary_are_completed_on_restart() {
+fn incomplete_first_format_rows_are_completed() {
     let root = TempDir::new();
     let dir = root.0.join("state");
-    let (port, child, owner, cred, _) = start_full(&dir, "full");
-    let (_, svc) = (create(port, &owner, "bravo"), identities(&dir));
+    let (_, child, _, cred, _) = start_full(&dir, "full");
     crash(child);
+    let before = identities(&dir);
+    downgrade_to_p1(&dir);
+    let ids: Vec<Vec<&str>> = before.iter().map(|l| l.split(' ').collect()).collect();
+    let id = |kind: &str| {
+        ids.iter()
+            .find(|l| l.contains(&kind))
+            .unwrap()
+            .last()
+            .unwrap()
+    };
     db(&dir)
-        .execute_batch(
-            "INSERT INTO tenants(name,capture,policy_version) VALUES('charlie',1,1);
+        .execute_batch(&format!(
+            "{FORMAT_1}
+             UPDATE tenants SET public_id='{}';
+             INSERT INTO principals(id,public_id,kind,tenant_id,name,first_owner)
+                 VALUES(1,'{}','human',NULL,'owner',1),(2,'{}','service_account',1,'svc',0);
+             UPDATE credentials SET principal_id=2;
+             INSERT INTO tenants(name,capture,policy_version) VALUES('charlie',1,1);
              INSERT INTO credentials(public_id,digest,tenant_id,service,ingest_logs,ingest_spans,policy_version)
-                 SELECT 'c1',x'01',id,'svc',1,1,1 FROM tenants WHERE name IN ('alpha');
-             INSERT INTO credentials(public_id,digest,tenant_id,service,ingest_logs,ingest_spans,policy_version)
-                 SELECT 'c2',x'02',id,'svc',1,1,1 FROM tenants WHERE name IN ('charlie');",
-        )
+                 VALUES('c1',x'01',1,'svc',1,1,1),('c2',x'02',2,'svc',1,1,1);",
+            id("tenant"), id("human"), id("service_account"),
+        ))
         .unwrap();
     let (port, _child) = serve_any_port(&dir);
     let after = identities(&dir);
-    assert!(svc.iter().all(|l| after.contains(l)), "existing ids kept");
+    assert!(
+        before.iter().all(|l| after.contains(l)),
+        "{before:?} {after:?}"
+    );
     // One tenant, one service account (alpha's is reused), two bindings.
-    assert_eq!(after.len(), svc.len() + 1 + 1 + 2, "{after:?}");
+    assert_eq!(after.len(), before.len() + 1 + 1 + 2, "{after:?}");
     assert_eq!(ingest(port, &cred), 200);
+}
+
+/// P1 permissions become explicit grants without widening any credential, and
+/// revoked credentials contribute none.
+#[test]
+fn p1_permissions_upgrade_to_grants_without_widening() {
+    let root = TempDir::new();
+    let dir = root.0.join("state");
+    ok("init", &dir);
+    let (port, child) = serve_any_port(&dir);
+    let owner = field(&bootstrap(port, &ticket(&dir)), "token");
+    create(port, &owner, "alpha");
+    let scoped = |service: &str, permission: &str| {
+        let body = format!(r#"{{"service":"{service}","permissions":["{permission}"]}}"#);
+        post_json(port, "/api/v1/tenants/alpha/credentials", &body, &owner)
+    };
+    // Two credentials that become one service account, with different rights.
+    let logs = field(&scoped("api", "ingest_logs"), "token");
+    let spans = field(&scoped("api", "ingest_spans"), "token");
+    let gone = scoped("old", "ingest_logs");
+    let path = format!("/api/v1/tenants/alpha/credentials/{}", field(&gone, "id"));
+    assert_eq!(delete_json(port, &path, &owner).status, 204);
+    crash(child);
+    downgrade_to_p1(&dir);
+
+    let (port, _child) = serve_any_port(&dir);
+    let span = |token: &str| {
+        let body = traces_request(vec![make_span(1)], vec![]);
+        post_spans(port, token, body).status
+    };
+    assert_eq!((ingest(port, &logs), span(&logs)), (200, 403));
+    assert_eq!((ingest(port, &spans), span(&spans)), (403, 200));
+    status(port, &logs);
+    status(port, &spans);
+    assert_eq!(ingest(port, &field(&gone, "token")), 401);
+    let conn = db(&dir);
+    let mut stmt = conn
+        .prepare(
+            "SELECT p.name||' '||COALESCE(t.name,'-')||' '||g.action||' '||g.resource
+             FROM grants g JOIN principals p ON p.id=g.principal_id
+             LEFT JOIN tenants t ON t.id=g.tenant_id ORDER BY 1",
+        )
+        .unwrap();
+    let grants: Vec<String> = stmt
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        grants,
+        [
+            "api alpha ingest logs",
+            "api alpha ingest spans",
+            "api alpha read status",
+            "owner - create tenants",
+            "owner alpha issue credentials",
+            "owner alpha revoke credentials",
+        ]
+    );
+    // The upgraded owner manages the existing tenant.
+    assert_eq!(issue(port, &owner, "alpha", "new").status, 201);
+}
+
+/// An older server cannot use the new format, so a running one blocks the
+/// upgrade instead of being broken by it.
+#[test]
+fn upgrade_waits_for_a_running_server_to_stop() {
+    let root = TempDir::new();
+    let dir = root.0.join("state");
+    let (_, child, ..) = start_full(&dir, "full");
+    crash(child);
+    downgrade_to_p1(&dir);
+    let published = ticket(&dir);
+    let lock = std::fs::File::open(dir.join("server.lock")).unwrap();
+    lock.try_lock().unwrap();
+    for op in ["init", "recover-owner"] {
+        refused(op, &dir);
+        assert_eq!((format(&dir), ticket(&dir)), (0, published.clone()));
+    }
+    drop(lock);
+    ok("init", &dir);
+    assert_eq!(format(&dir), 2);
 }
 
 #[test]
@@ -414,10 +532,19 @@ fn inconsistent_or_newer_authority_fails_closed() {
     crash(child);
 
     // An authority from a newer release is not touched.
-    db(&dir).execute_batch("PRAGMA user_version=2").unwrap();
-    let before = (identities(&dir), ticket(&dir));
+    db(&dir).execute_batch("PRAGMA user_version=3").unwrap();
+    let files = || -> Vec<_> {
+        let mut all: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap())
+            .map(|e| (e.file_name(), std::fs::read(e.path()).unwrap()))
+            .collect();
+        all.sort();
+        all
+    };
+    let before = files();
     for op in ["init", "serve", "recover-owner"] {
         refused(op, &dir);
+        assert!(files() == before, "{op} changed the state directory");
     }
-    assert_eq!((identities(&dir), ticket(&dir)), before);
 }

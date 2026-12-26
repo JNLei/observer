@@ -6,7 +6,7 @@
 use crate::{
     admission::Lane,
     api::api,
-    authority::{Action, Capture, Grant, Key},
+    authority::{Action, Capture, CommitCheck, Grant, Key},
     capture::{self, RedactionConfig},
     otlp::{self, Limits},
     stored::{self, CaptureStatus, StoredBatch},
@@ -88,7 +88,8 @@ pub struct App {
 
 impl App {
     /// Open the authority (already provisioned) and both signal logs, wiring
-    /// the authority as the pre-commit revocation guard for both.
+    /// the authority as the pre-commit authorization check for both. A server
+    /// must hold [`crate::authority::lock_server`] first.
     pub fn open(dir: &Path, cfg: Config) -> Result<Self> {
         Self::open_with_failpoint(dir, cfg, None, None)
     }
@@ -104,6 +105,9 @@ impl App {
         spans_failpoint: Option<observer_ingest_log::failpoint::FailpointConfig>,
     ) -> Result<Self> {
         let authority = Arc::new(crate::authority::Authority::open(dir, false)?);
+        // Before the logs: a newer authority is refused without touching them,
+        // and the classifier below needs the current format.
+        authority.upgrade()?;
         // A batch payload is the sanitized envelope: bounded by the decoded
         // limit plus a small sidecar margin.
         //
@@ -113,11 +117,11 @@ impl App {
         // The ingest-log core has no authority knowledge, so the classifier is
         // supplied here.
         let classifier_authority = authority.clone();
-        let make_opts = |failpoint| {
+        let make_opts = |action, failpoint| {
             let classifier = classifier_authority.clone();
             let authority = authority.clone();
             observer_ingest_log::OpenOptions {
-                commit_guard: authority,
+                commit_guard: Arc::new(CommitCheck { authority, action }),
                 legacy_hold_class: Arc::new(move |tenant, credential| {
                     match classifier.credential_active(tenant, credential) {
                         Ok(true) => observer_ingest_log::LegacyClass::Active,
@@ -132,12 +136,18 @@ impl App {
             }
         };
         let logs = Arc::new(
-            SqliteLog::open(&dir.join("logs.sqlite"), &make_opts(logs_failpoint))
-                .map_err(log_open)?,
+            SqliteLog::open(
+                &dir.join("logs.sqlite"),
+                &make_opts(Action::IngestLogs, logs_failpoint),
+            )
+            .map_err(log_open)?,
         );
         let spans = Arc::new(
-            SqliteLog::open(&dir.join("spans.sqlite"), &make_opts(spans_failpoint))
-                .map_err(log_open)?,
+            SqliteLog::open(
+                &dir.join("spans.sqlite"),
+                &make_opts(Action::IngestSpans, spans_failpoint),
+            )
+            .map_err(log_open)?,
         );
         let admission = Lane::new(
             cfg.admission_global_requests,
@@ -159,8 +169,6 @@ impl App {
             decoders: Arc::new(Semaphore::new(cfg.max_decoders.max(1))),
             cfg,
         };
-        // Both log locks are held here, so no other server uses this state.
-        app.authority.upgrade()?;
         // A crash between revoke and hold leaves already-committed batches
         // Pending; reconcile them so a revoke that committed before the crash
         // still ends up held.
@@ -219,8 +227,7 @@ impl App {
     /// authority hold is position-free and idempotent, so this both finishes an
     /// interrupted revoke and is a no-op on a clean reopen.
     fn reconcile_holds(&self) -> Result<()> {
-        let revoked = self.authority.revoked_credentials()?;
-        for (tenant, credential) in revoked {
+        for (tenant, credential) in self.authority.inactive_credentials()? {
             self.logs
                 .hold_authority(tenant, credential)
                 .map_err(|_| Error::Internal)?;
@@ -247,10 +254,9 @@ impl App {
             .clone()
             .try_acquire_owned()
             .map_err(|_| Error::Unavailable)?;
-        let (tenant_id, credential_id) = self.authority.resolve(tenant, public_id)?;
         // Durable revoke first: the commit guard rechecks every later commit,
         // so no new batch from this credential can commit after this point.
-        self.authority.revoke(key, tenant, public_id)?;
+        let (tenant_id, credential_id) = self.authority.revoke(key, tenant, public_id)?;
 
         let held = self
             .logs

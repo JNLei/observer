@@ -67,7 +67,7 @@ fn authority_state(dir: &Path) -> (bool, bool) {
         rusqlite::Connection::open(dir.join("authority.sqlite"))
             .unwrap()
             .query_row(
-                "SELECT ticket IS NOT NULL, owner IS NOT NULL,
+                "SELECT ticket IS NOT NULL, owner_digest IS NOT NULL,
                  EXISTS(SELECT 1 FROM principals WHERE first_owner=1) FROM meta",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
@@ -450,12 +450,14 @@ fn init_refuses_an_unprovisioned_authority_over_retained_batches() {
         assert_eq!(status["signals"][signal]["committed"], 1, "{status}");
     }
 
-    // `serve` before `init` leaves unused logs behind; that is not a loss.
+    // Logs that never stored a batch are not a loss.
     let dir = root.0.join("unused");
-    std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    ok("init", &dir);
+    let (_, child) = serve_any_port(&dir);
+    crash(child);
+    assert!(dir.join("logs.sqlite").exists());
     empty(&dir.join("authority.sqlite"));
     refused("serve", &dir);
-    assert!(dir.join("logs.sqlite").exists());
     ok("init", &dir);
     let (port, _child) = serve_any_port(&dir);
     owner_token(&bootstrap(port, &ticket(&dir)));
