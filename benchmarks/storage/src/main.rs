@@ -20,19 +20,25 @@ use storage_bench::victoriatraces_proofs;
 use storage_bench::victoriatraces_server::VictoriaTracesServer;
 
 const USAGE: &str = "usage: storage-bench --store loki|clickhouse|victoriatraces --bin <server> \
-                     [--config <loki.yaml>] --out <report.json>";
+                     [--config <loki.yaml>] [--recovery] --out <report.json>";
 
 struct Arguments {
     store: String,
     binary: PathBuf,
     config: Option<PathBuf>,
     out: PathBuf,
+    recovery: bool,
 }
 
 fn arguments() -> Result<Arguments> {
     let (mut store, mut binary, mut config, mut out) = (None, None, None, None);
+    let mut recovery = false;
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
+        if flag == "--recovery" {
+            recovery = true;
+            continue;
+        }
         let value = args.next().context(USAGE)?;
         match flag.as_str() {
             "--store" => store = Some(value),
@@ -50,6 +56,7 @@ fn arguments() -> Result<Arguments> {
         binary,
         config,
         out,
+        recovery,
     })
 }
 
@@ -114,6 +121,25 @@ async fn main() -> Result<()> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
     // Short, because a Unix socket path has to fit in about 100 bytes.
     let directory = std::env::temp_dir().join(format!("obs-st-{}", std::process::id()));
+    if arguments.recovery {
+        let document = storage_bench::recovery::run(
+            &arguments.store,
+            &arguments.binary,
+            arguments.config.as_deref(),
+            &directory,
+        )
+        .await?;
+        std::fs::write(&arguments.out, format!("{document:#}\n"))?;
+        ensure!(
+            document["passed"] == true,
+            "recovery failed; see {} and {}",
+            arguments.out.display(),
+            directory.display()
+        );
+        std::fs::remove_dir_all(&directory)?;
+        println!("recovery passed; report in {}", arguments.out.display());
+        return Ok(());
+    }
     let mut spans_only = Json::Null;
     let config = Config {
         namespace: format!("s{}", now.as_secs()),

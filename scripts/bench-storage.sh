@@ -3,8 +3,16 @@
 # ClickHouse and VictoriaTraces binaries, then against each negative control, and
 # for ClickHouse and VictoriaTraces the proofs the suite cannot make. The last
 # two are pinned for macOS arm64 only and are skipped elsewhere. Not part of CI;
-# the offline tests of storage-bench run there.
+# the offline tests of storage-bench run there. With --recovery, run only the
+# Observer-to-store recovery cases with the same pins.
 set -eu
+
+case "${1:-}" in
+    '') mode=storage ;;
+    --recovery) mode=storage-recovery ;;
+    *) printf 'usage: %s [--recovery]\n' "$0" >&2; exit 2 ;;
+esac
+[ "$#" -le 1 ] || exit 2
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$ROOT"
@@ -62,21 +70,21 @@ fi
 cargo build --release --locked -p storage-bench
 RUNNER="$ROOT/target/release/storage-bench"
 
-result_dir=$(mktemp -d "$ROOT/benchmarks/ingest/results/storage.XXXXXX")
+result_dir=$(mktemp -d "$ROOT/benchmarks/ingest/results/$mode.XXXXXX")
 printf 'commit %s\n' "$(git rev-parse HEAD)"
 shasum -a 256 "$LOKI" ${CLICKHOUSE:+"$CLICKHOUSE"} ${VICTORIATRACES:+"$VICTORIATRACES"} "$RUNNER" | tee "$result_dir/binaries.sha256"
 
 # Run every store even if an earlier one fails, and fail if any did.
 status=0
-"$RUNNER" --store loki --bin "$LOKI" --config "$ROOT/benchmarks/storage/loki.yaml" \
+"$RUNNER" "$@" --store loki --bin "$LOKI" --config "$ROOT/benchmarks/storage/loki.yaml" \
     --out "$result_dir/loki.json" || status=1
 if [ -n "$CLICKHOUSE" ]; then
-    "$RUNNER" --store clickhouse --bin "$CLICKHOUSE" --out "$result_dir/clickhouse.json" || status=1
+    "$RUNNER" "$@" --store clickhouse --bin "$CLICKHOUSE" --out "$result_dir/clickhouse.json" || status=1
 else
     printf 'ClickHouse NOT RUN: pinned for macOS arm64 only\n'
 fi
 if [ -n "$VICTORIATRACES" ]; then
-    "$RUNNER" --store victoriatraces --bin "$VICTORIATRACES" \
+    "$RUNNER" "$@" --store victoriatraces --bin "$VICTORIATRACES" \
         --out "$result_dir/victoriatraces.json" || status=1
 else
     printf 'VictoriaTraces NOT RUN: pinned for macOS arm64 only\n'

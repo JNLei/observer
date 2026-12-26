@@ -225,7 +225,7 @@ impl ClickHouseServer {
         Ok(())
     }
 
-    async fn spawn(&mut self) -> Result<()> {
+    pub(crate) async fn spawn(&mut self) -> Result<()> {
         let log = OpenOptions::new()
             .create(true)
             .append(true)
@@ -264,7 +264,7 @@ impl ClickHouseServer {
         }
     }
 
-    fn kill(&mut self) -> Result<()> {
+    pub(crate) fn kill(&mut self) -> Result<()> {
         if let Some(mut child) = self.child.take() {
             child.kill()?;
             child.wait()?;

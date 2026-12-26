@@ -108,7 +108,7 @@ impl LokiHarness {
         self.directory.join("relay")
     }
 
-    async fn spawn(&mut self) -> Result<()> {
+    pub(crate) async fn spawn(&mut self) -> Result<()> {
         let socket = self.directory.join("loki-http:0");
         if socket.exists() {
             std::fs::remove_file(&socket)?;
@@ -150,7 +150,7 @@ impl LokiHarness {
         }
     }
 
-    fn kill(&mut self) -> Result<()> {
+    pub(crate) fn kill(&mut self) -> Result<()> {
         if let Some(mut child) = self.child.take() {
             child.kill()?;
             child.wait()?;
