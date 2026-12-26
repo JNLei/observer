@@ -172,21 +172,40 @@ pub(crate) fn check_private(path: &Path, directory: bool) -> Result<()> {
     Ok(())
 }
 
+/// True if `path` exists; any doubt (e.g. an I/O error) is an error.
+fn present(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(Error::Internal),
+    }
+}
+
 impl Authority {
+    /// Open the authority in `dir`, creating it first when `initialize` is set.
+    /// Refuses to create one beside existing ingest logs: they are keyed by
+    /// tenant ids the lost authority assigned, which a new one would reuse.
     pub fn open(dir: &Path, initialize: bool) -> Result<Self> {
         if !dir.is_absolute() {
             return Err(Error::Internal);
         }
         if initialize {
-            if let Err(err) = DirBuilder::new().mode(0o700).create(dir) {
-                if err.kind() != std::io::ErrorKind::AlreadyExists {
-                    return Err(Error::Internal);
-                }
+            match DirBuilder::new().mode(0o700).create(dir) {
+                // Make the new directory entry itself durable.
+                Ok(()) => File::open(dir.parent().ok_or(Error::Internal)?)?.sync_all()?,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+                Err(_) => return Err(Error::Internal),
             }
         }
         check_private(dir, true)?;
         let path = dir.join("authority.sqlite");
         if initialize {
+            // Logs first: they only appear after an authority exists, so a
+            // concurrent init + serve cannot look like a lost authority.
+            let logs = present(&dir.join("logs.sqlite"))? || present(&dir.join("spans.sqlite"))?;
+            if logs && !present(&path)? {
+                return Err(Error::Internal);
+            }
             match OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -215,9 +234,14 @@ impl Authority {
     /// Create the schema and, on first provision, a bootstrap ticket whose
     /// raw token is published to a private file (`bootstrap.token`) before its
     /// hash is committed. `recover` re-publishes a fresh ticket for an
-    /// already-provisioned authority (local owner recovery).
+    /// already-provisioned authority (local owner recovery) and withdraws the
+    /// current owner. On error the published ticket may be unusable; re-run.
     pub fn provision(&self, dir: &Path, recover: bool) -> Result<()> {
         let mut db = self.db()?;
+        // Recovery runs beside a live server: wait out its short locks, since
+        // failing at COMMIT would strand the ticket published just before it.
+        db.busy_timeout(Duration::from_millis(2000))
+            .map_err(|_| Error::Internal)?;
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| Error::Internal)?;

@@ -172,6 +172,38 @@ attribute or `x-scope-orgid` value selects a tenant; client-supplied
 `observer.tenant`/`bench.tenant` attributes are ignored (and redacted if they
 carry a blocked value).
 
+## First-owner bootstrap and recovery (M3 slice 1, spec §26 S12)
+
+The trust root is the operator's Unix account (and root on that host). Whoever
+can read the private state directory (mode 0700) can become the owner. There is
+no default credential, and no UI or hosted service is involved.
+
+1. `observer-observe init STATE_DIR` creates the authority and writes one ticket
+   to `STATE_DIR/bootstrap.token` (mode 0600). Repeated or concurrent `init`
+   succeeds and changes nothing, before or after the owner exists.
+2. `observer-observe serve STATE_DIR`, then
+   `POST /api/v1/bootstrap` with `Authorization: Bearer <ticket>` and an empty
+   body. `201` returns the owner token once. Creating the owner and consuming the
+   ticket are one durable update, so of any number of racing requests one gets
+   `201` and the rest get `401`. A used ticket never works again; its file stays
+   but is inert.
+3. The owner token creates tenants and credentials.
+
+**Recovery.** If the owner token is lost (including a `201` that never arrived),
+or the ticket is lost, run `observer-observe recover-owner STATE_DIR`, with or
+without a running server, and repeat step 2 with the new ticket. The previous
+owner token and any unused ticket stop working as soon as it succeeds, *before* a
+new owner exists. Tenants, credentials and intake are unaffected. If the command
+fails, run it again: the ticket file may already have been replaced by one that
+was not committed.
+
+**Lost authority.** `init` refuses a state directory that has ingest logs but no
+`authority.sqlite`, because a new authority would reuse the tenant ids that own
+the retained data. Restore the file from a backup.
+
+Limits: tickets do not expire; there is one owner with no recorded identity
+beyond the token digest; bootstrap and recovery are not audited.
+
 ## Admission order (spec §27.2)
 
 ```
@@ -287,6 +319,9 @@ exactly (`application/json`), so `application/json; charset=utf-8` is a 415.
 loopback sockets, disposable 0o700 temp dirs and owned child processes; no
 host fault injection, disk fill, real data or untrusted network exposure.
 
+- `bootstrap.rs` — toward TEST-053, through the real subcommands and HTTP API:
+  concurrent `init`, racing and unauthorized bootstrap, replay, restart, SIGKILL
+  around bootstrap, recovery, and refusal of untrusted or lost authority state.
 - `intake.rs` — TEST-030 response meanings, unauthorized never stored,
   TEST-043 tenant-from-authority (not client attributes), partial success, JSON
   path.
