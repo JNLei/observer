@@ -236,13 +236,12 @@ current routes still address tenants by it and it stays unique.
 | Principal | Scope | Created by |
 | --- | --- | --- |
 | Human, the first owner | Installation | The first successful bootstrap, in the same transaction that consumes the ticket. Recovery replaces its token, not the principal |
-| Service account | One tenant | The first credential issued for a `service` in that tenant. Later credentials for the same tenant and service share it |
+| Service account | One tenant | [Its own route](#creating-service-accounts-and-rotating-credentials-m3-slice-5), or the first credential issued for a `service` in that tenant. Later credentials for the same tenant and service share it |
 
 Replies gain fields and lose none: bootstrap and credential issue return
 `principal`, tenant creation returns `id`.
 
-Limits: there is no route to rename or disable principals or to create one
-without a credential.
+Limits: there is no route to rename or disable principals.
 
 ## Authorization (M3 slice 3, ADR-026)
 
@@ -274,7 +273,8 @@ and one kind of resource. Without it the request is refused.
   capture policy, and never moves back. Each batch records the one it was
   authorized under. An unrelated change does not refuse a batch in progress.
 - **Unreadable authority.** Ingest and status return `503` and store nothing.
-  Listings return `503`, other management requests `500`.
+  Routes under `/api/v1/tenant-ids` and tenant listing return `503`, other
+  management requests `500`.
 - **Stored batches.** Batches of a revoked credential or a disabled service
   account are held, not sent. Removing only a grant does not affect batches
   already accepted under it.
@@ -338,6 +338,79 @@ the total number of tenants.
 | `403` | The bearer is not the current owner token, or the owner is disabled |
 | `404` | No such tenant, or no grant for its service accounts. The two are identical |
 | `503` + `Retry-After` | Authority unreadable, or too many concurrent reads. The limit is shared with `GET /v1/status` |
+
+## Creating service accounts and rotating credentials (M3 slice 5)
+
+Both routes take the owner token and address everything by public id.
+
+| Route | Body | Needs, on that tenant | `201` reply |
+| --- | --- | --- | --- |
+| `POST /api/v1/tenant-ids/{id}/service-accounts` | `{"name":"api"}` | `issue credentials` | `id`, `name`, `state`, `policy_revision` |
+| `POST /api/v1/tenant-ids/{id}/credentials/{credential}/rotate` | Empty | `issue credentials` and `revoke credentials` | `id`, `token`, `principal`, as when issuing |
+
+```
+$ curl -H "Authorization: Bearer $OWNER" -H "Content-Type: application/json" \
+    -d '{"name":"api"}' http://127.0.0.1:4318/api/v1/tenant-ids/03c2…/service-accounts
+{"id":"5e90…","name":"api","policy_revision":8,"state":"active"}
+
+$ curl -X POST -H "Authorization: Bearer $OWNER" \
+    http://127.0.0.1:4318/api/v1/tenant-ids/03c2…/credentials/71ab…/rotate
+{"id":"c4d2…","principal":"5e90…","token":"…"}
+```
+
+**Creation grants nothing.** A new account has no grant and no credential.
+Issuing a credential by tenant and service name, as before, gives it both. The
+name follows the same rules as `service`, is unique in the tenant and cannot be
+changed.
+
+**Rotation adds a replacement and ends nothing.** The replacement acts for the
+same service account with exactly the same scope. No grant changes, so a
+permission withdrawn from the account stays withdrawn. **The original stays valid
+until you revoke it:**
+
+1. Rotate, and store the new token.
+2. Switch the service to it and make sure nothing still sends with the old one.
+3. Let the [sink consumer](#sink-consumer-p1-i3b) work through the stored
+   batches, because any still undelivered when the original is revoked are held
+   for good. For each signal that has a sink configured, note `committed` in
+   `GET /v1/status`, then wait until `indexed` reaches it.
+   - This shows that no batch up to there is still open, **not that all were
+     delivered**: `indexed` also passes quarantined and held batches. Check
+     `completeness` and the `quarantined` and `held` counts. All of these cover
+     the whole tenant, not one credential.
+   - `indexed` stops advancing if the consumer has stopped on a failure.
+   - A signal without a sink delivers nothing, so do not wait for it. Revoking
+     holds all of the original's stored batches there, and a sink configured
+     later will not receive them.
+4. Revoke the original:
+   `DELETE /api/v1/tenants/{name}/credentials/{credential}`.
+
+If the token has leaked, skip step 3 and revoke as soon as the service has
+switched, or at once if an interruption is acceptable.
+
+**Lost replies.** The token is shown once.
+
+- *Rotation:* the original still works, so rotate it again. The first replacement
+  may exist, unused. Its id was in the lost reply and no route lists credentials,
+  so it cannot be revoked through the API. Do not issue by service name instead:
+  that grants the requested permissions again, including withdrawn ones.
+- *Creation:* a repeat returns `409` if the first one succeeded. Find the id by
+  [listing](#listing-tenants-and-service-accounts-m3-slice-4).
+
+Each request and its policy revision are one transaction, so a change is made
+completely or not at all. A `503` does not say which: usually nothing changed, but
+if the commit itself failed the change may have been made. Treat it as a lost
+reply.
+
+| Reply | When |
+| --- | --- |
+| `400` | Malformed body or name, or any query string |
+| `401` | No bearer, or a malformed one |
+| `403` | The bearer is not the current owner token, or the owner is disabled |
+| `404` | No such tenant, a grant is missing, or the credential is not in that tenant. All are identical |
+| `409` | The name is taken, even by a disabled account; or the credential to rotate is revoked or its account disabled |
+| `413` | A rotation request with a body |
+| `503` + `Retry-After` | Authority unavailable. If the commit itself failed, the change may still have been made |
 
 ## Authority upgrade and rollback
 
@@ -495,6 +568,11 @@ host fault injection, disk fill, real data or untrusted network exposure.
 - `discovery.rs` — bounded, complete pages without secrets; access changed
   between pages; hidden and missing tenants alike; tenant isolation; unreadable
   authority; upgrade from the slice 3 format without restoring withdrawn access.
+- `service_accounts.rs` — creation grants nothing and fits the P1 issue route;
+  hidden and missing tenants alike; failed creation leaves nothing.
+- `rotation.rs` — overlap until explicit revocation, which still holds batches;
+  same scope and no regained rights; both grants needed; tenant isolation; failed
+  rotation leaves the original working.
 - `intake.rs` — TEST-030 response meanings, unauthorized never stored,
   TEST-043 tenant-from-authority (not client attributes), partial success, JSON
   path.

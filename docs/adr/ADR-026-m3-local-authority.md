@@ -38,6 +38,12 @@ Consequences of 1 and 3:
   policy, which has already shaped the payload.
 - Seeing a tenant or its service accounts needs its own grant, apart from
   managing them. Every page of a listing is a new decision.
+- Issuing is separate from granting on the public-id routes: creating a service
+  account or rotating a credential changes no grant. The P1 issue route still
+  grants what it is asked for.
+- Rotation overlaps (owner decision, 2026-12-26). The original credential stays
+  valid until it is revoked explicitly, because revoking permanently holds its
+  undelivered batches.
 - Older binaries cannot enforce this, so the upgraded format deliberately stops
   them. There is no rollback in place.
 
@@ -65,11 +71,17 @@ engine would add a component without removing one.
 
 ## Still open
 
-Delegation, policy changes through the management API, ticket expiry, bootstrap audit, stale-backup
-detection and production revocation timing. Storage engines stay with G2
-([ADR-025](ADR-025-g2-engine-decision.md)).
+- Delegation, and policy changes through the management API.
+- Credential discovery: no route lists credentials, so one whose id was lost
+  cannot be revoked through the API.
+- Audit of bootstrap and of credential rotation.
+- Linking a replacement credential to its original. Only their shared service
+  account is recorded.
+- Ticket expiry, stale-backup detection and production revocation timing.
+
+Storage engines stay with G2 ([ADR-025](ADR-025-g2-engine-decision.md)).
 
 ## Validation
 
-`backend/observe/tests/bootstrap.rs`, `principals.rs`, `authorization.rs` and
-`discovery.rs`, toward TEST-053, TEST-005 and TEST-006. None of the three is complete.
+`backend/observe/tests/bootstrap.rs`, `principals.rs`, `authorization.rs`,
+`discovery.rs`, `service_accounts.rs` and `rotation.rs`, toward TEST-053, TEST-005 and TEST-006. None of the three is complete.
