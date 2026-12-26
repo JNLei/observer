@@ -31,6 +31,13 @@ After that date this run is reproducible only from a saved copy or a new pin.
 The build was not reproduced independently. The binary ran unmodified as a
 separate process and no OpenObserve code was copied.
 
+An independent review (Claude Opus 5.6) recomputed the executable digest, found
+the source commit embedded in the binary, and confirmed the OSS build type from
+the running server's `/config`. It did **not** independently re-verify the
+artifact or tarball digests, the workflow metadata (run, GitHub's digest record,
+the `.sha256sum` artifact and cargo flags), the sign-in requirement or the expiry
+date. Those rest on the implementer's record.
+
 ### Settings and their defaults
 
 Read from the source at the pinned commit:
@@ -131,6 +138,12 @@ The ClickHouse adapter returns its one lossless copy of each record, so its row
 shows that the copy survived. It does not show that every promoted column is
 typed correctly; the adapter suite checks that separately.
 
+The Observer arm's read query also deduplicates, with
+`LIMIT 1 BY time_ns, record_id, payload`, so its zero duplicate rows cannot by
+itself rule out identical repeats in the table. The sink's count does that
+separately: across both signals it wrote 74,520, 74,180 and 74,360 records in the
+three trials, equal to the rows returned, with no sink errors.
+
 OpenObserve's differences were the same in all trials and in both its arms:
 
 | Signal | Lost (absent) | Changed | Same value, other type or lower precision |
@@ -139,8 +152,10 @@ OpenObserve's differences were the same in all trials and in both its arms:
 | Spans | trace state, scope name and version, resource schema URL | flags returned as `1` (every value sent had low byte 1); byte attributes that are not valid UTF-8 returned as `""` (37,672 of 38,000 per trial) | numbers and booleans as text in attributes, events and `kind`; arrays as JSON text; duration cut to µs |
 
 These are the results of OpenObserve's default OTLP mapping with no stream or
-pipeline configuration. Dropped counts were zero and the logs' and links' trace
-state empty in this corpus, so their handling was not tested.
+pipeline configuration. OTLP log records have no trace state. In this corpus
+dropped counts were zero, link trace state was empty, link flags were 0, the
+scope schema URL was empty and scopes had no attributes, so their handling was
+not tested.
 
 ### Resources
 
@@ -162,7 +177,7 @@ loopback sink and the adapter.
 
 Disk at the end of an arm (both signals): observer-clickhouse 1,309–1,348 MiB,
 both OpenObserve arms 36 MiB. **These are not live data sizes and must not be
-compared as compression or storage cost.** One extra Observer-arm sample
+compared as compression or storage cost.** A sample from the third run below
 ([disk-sample.txt](peer-openobserve/disk-sample.txt)) puts 663 MiB and 573 MiB in
 ClickHouse's two record tables, 83 MiB in its query and part logs and 25 MiB in
 Observer's state. Each table took about 1,800 inserts of 20 rows, and the run is
@@ -197,5 +212,14 @@ writes were not examined.
 - OpenObserve ran with its root account for both tenants. Organisation separation
   held for these reads, which is not an authorization test.
 
-A second full three-arm trial run at the same commit, made to sample disk use,
-gave values within or next to the ranges above. It is not in the tables.
+Two further runs at the same commit were made to sample disk use. Neither is in
+the tables, and their reports are only in the ignored results folder.
+
+- **Second run,** one full three-arm trial. Many figures fall within the ranges
+  above and others fall outside, mostly by less than 10%. The larger departures
+  are OpenObserve default burst reply p99 (2.64 ms for logs against 1.1–1.3, and
+  4.23 ms for spans against 1.1–1.4), Observer log search p99 (76.9 ms against
+  59.3–62.6) and OpenObserve default spans time to all searchable (0.041 s
+  against 0.035).
+- **Third run,** Observer arm only: the runner was stopped once that arm's report
+  was written. The disk sample comes from it.
