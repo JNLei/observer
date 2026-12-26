@@ -19,3 +19,6 @@ ingest log (not an owner approval).
 ADR-025 is a PROPOSED draft for gate G2 (log, span and metric engines). It
 selects no engine and records the owner choices still unanswered; see the
 [G2 evidence pack](../implementation/p2-g2-evidence.md).
+
+ADR-026 records the five owner-approved choices for the M3 local authority
+(ACCEPTED) and which of them are implemented.

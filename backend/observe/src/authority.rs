@@ -12,6 +12,12 @@
 //!   committed batches stay attributable (held, never dropped);
 //! * a per-tenant `policy_version` is recorded with every grant and stored on
 //!   each committed batch.
+//!
+//! Identity model (M3, ADR-026): tenants and principals have an immutable
+//! numeric key, a random opaque public id and a name that is only a label.
+//! Numeric tenant keys scope the ingest logs and never change. A principal is
+//! an installation-wide human (so far only the first owner) or a service
+//! account belonging to one tenant; every credential acts for a service account.
 
 use crate::{now_ns, Error, Result};
 use hyper::header::{HeaderMap, AUTHORIZATION};
@@ -131,8 +137,11 @@ pub struct CredentialConfig {
 pub struct Credential {
     pub id: String,
     pub token: String,
+    /// Opaque public id of the principal the token acts for.
+    pub principal: String,
 }
 
+/// Format 0 (P1). [`UPGRADE`] is always applied on top.
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (
     slot INTEGER PRIMARY KEY CHECK(slot=1),
@@ -157,6 +166,69 @@ CREATE TABLE IF NOT EXISTS credentials (
     policy_version INTEGER NOT NULL
 );
 "#;
+
+/// Authority format, in `PRAGMA user_version`. A newer one is refused.
+const FORMAT: i64 = 1;
+
+/// Format 0 to 1. The new columns stay nullable so that an older binary can
+/// still write after a rollback; [`BACKFILL`] then completes its rows.
+const UPGRADE: &str = r#"
+CREATE TABLE principals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    public_id TEXT NOT NULL UNIQUE,
+    kind TEXT NOT NULL CHECK(kind IN ('human','service_account')),
+    tenant_id INTEGER REFERENCES tenants(id),
+    name TEXT NOT NULL,
+    first_owner INTEGER NOT NULL DEFAULT 0 CHECK(first_owner IN (0,1)),
+    CHECK((kind='human') = (tenant_id IS NULL)),
+    CHECK(first_owner=0 OR kind='human'),
+    UNIQUE(tenant_id, name)
+);
+CREATE UNIQUE INDEX principals_first_owner ON principals(first_owner) WHERE first_owner=1;
+ALTER TABLE tenants ADD COLUMN public_id TEXT;
+CREATE UNIQUE INDEX tenants_public_id ON tenants(public_id);
+ALTER TABLE credentials ADD COLUMN principal_id INTEGER REFERENCES principals(id);
+PRAGMA user_version=1;
+"#;
+
+/// Whether any row still lacks its format 1 identity.
+const INCOMPLETE: &str = "SELECT EXISTS(SELECT 1 FROM tenants WHERE public_id IS NULL)
+    OR EXISTS(SELECT 1 FROM credentials WHERE principal_id IS NULL)
+    OR (EXISTS(SELECT 1 FROM meta WHERE owner IS NOT NULL)
+        AND NOT EXISTS(SELECT 1 FROM principals WHERE first_owner=1))";
+
+/// Give every row lacking one its identity, leaving existing ones alone.
+/// Credentials of one tenant with the same `service` share a service account.
+const BACKFILL: &str = r#"
+UPDATE tenants SET public_id=lower(hex(randomblob(16))) WHERE public_id IS NULL;
+INSERT INTO principals(public_id,kind,tenant_id,name)
+    SELECT lower(hex(randomblob(16))),'service_account',tenant_id,service
+    FROM (SELECT DISTINCT tenant_id,service FROM credentials WHERE principal_id IS NULL)
+    WHERE true ON CONFLICT(tenant_id,name) DO NOTHING;
+UPDATE credentials SET principal_id=(SELECT p.id FROM principals p
+        WHERE p.tenant_id=credentials.tenant_id AND p.name=credentials.service)
+    WHERE principal_id IS NULL;
+INSERT INTO principals(public_id,kind,name,first_owner)
+    SELECT lower(hex(randomblob(16))),'human','owner',1
+    WHERE EXISTS(SELECT 1 FROM meta WHERE owner IS NOT NULL)
+    ON CONFLICT(first_owner) WHERE first_owner=1 DO NOTHING;
+"#;
+
+fn format(db: &Connection) -> Result<i64> {
+    Ok(db.query_row("PRAGMA user_version", [], |r| r.get(0))?)
+}
+
+/// Bring the authority to [`FORMAT`] inside the caller's transaction. Safe to
+/// repeat: existing identities are never replaced.
+fn upgrade(tx: &Transaction<'_>) -> Result<()> {
+    match format(tx)? {
+        0 => tx.execute_batch(UPGRADE)?,
+        FORMAT => (),
+        _ => return Err(Error::Internal),
+    }
+    tx.execute_batch(BACKFILL)?;
+    Ok(())
+}
 
 pub struct Authority(Mutex<Connection>);
 
@@ -337,8 +409,10 @@ impl Authority {
             })
             .map_err(|_| Error::Internal)?;
         if exists && !recover {
-            return Ok(());
+            drop(tx);
+            return Self::ensure_current(&db);
         }
+        upgrade(&tx)?;
         if !exists {
             if recover {
                 return Err(Error::Internal);
@@ -355,7 +429,8 @@ impl Authority {
             None => Ticket::write(dir)?,
         };
         tx.execute(
-            "INSERT OR REPLACE INTO meta(slot,ticket,owner) VALUES(1,?1,NULL)",
+            "INSERT INTO meta(slot,ticket,owner) VALUES(1,?1,NULL)
+             ON CONFLICT(slot) DO UPDATE SET ticket=excluded.ticket,owner=NULL",
             [Key::from_secret(ticket.token.as_bytes()).0.as_slice()],
         )
         .map_err(|_| Error::Internal)?;
@@ -365,11 +440,30 @@ impl Authority {
         Ok(())
     }
 
-    /// Consume the bootstrap ticket and mint the owner credential.
+    /// Upgrade an authority written by an older binary. A current one is only
+    /// read, so ordinary restarts take no write lock.
+    pub(crate) fn upgrade(&self) -> Result<()> {
+        let db = self.db()?;
+        Self::ensure_current(&db)
+    }
+
+    fn ensure_current(db: &Connection) -> Result<()> {
+        if format(db)? == FORMAT && !db.query_row(INCOMPLETE, [], |r| r.get(0))? {
+            return Ok(());
+        }
+        let tx = begin_exclusive(db)?;
+        upgrade(&tx)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Consume the bootstrap ticket and mint the owner credential. The first
+    /// use also creates the owner principal; after recovery it is reused.
     pub fn bootstrap(&self, key: &Key) -> Result<Credential> {
         let token = random_hex::<32>()?;
-        let count = self
-            .db()?
+        let mut db = self.db()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let count = tx
             .execute(
                 "UPDATE meta SET ticket=NULL,owner=?1 WHERE slot=1 AND ticket=?2",
                 params![
@@ -381,9 +475,21 @@ impl Authority {
         if count != 1 {
             return Err(Error::Unauthenticated);
         }
+        tx.execute(
+            "INSERT INTO principals(public_id,kind,name,first_owner) VALUES(?1,'human','owner',1)
+             ON CONFLICT(first_owner) WHERE first_owner=1 DO NOTHING",
+            [random_hex::<16>()?],
+        )?;
+        let principal = tx.query_row(
+            "SELECT public_id FROM principals WHERE first_owner=1",
+            [],
+            |r| r.get(0),
+        )?;
+        tx.commit()?;
         Ok(Credential {
             id: "owner".into(),
             token,
+            principal,
         })
     }
 
@@ -407,7 +513,8 @@ impl Authority {
         Self::require_owner(&db, key)
     }
 
-    pub fn create_tenant(&self, key: &Key, spec: TenantConfig) -> Result<()> {
+    /// Create a tenant and return its opaque public id.
+    pub fn create_tenant(&self, key: &Key, spec: TenantConfig) -> Result<String> {
         let mut db = self.db()?;
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -416,20 +523,23 @@ impl Authority {
         if !name_ok(&spec.tenant) {
             return Err(Error::Invalid);
         }
+        let id = random_hex::<16>()?;
         let changed = tx
             .execute(
-                "INSERT INTO tenants(name,capture,policy_version) VALUES(?1,?2,1)
+                "INSERT INTO tenants(name,capture,policy_version,public_id) VALUES(?1,?2,1,?3)
                  ON CONFLICT(name) DO NOTHING",
-                params![spec.tenant, spec.capture == Capture::Full],
+                params![spec.tenant, spec.capture == Capture::Full, id],
             )
             .map_err(|_| Error::Internal)?;
         if changed == 0 {
             return Err(Error::Conflict);
         }
         tx.commit().map_err(|_| Error::Internal)?;
-        Ok(())
+        Ok(id)
     }
 
+    /// Issue a credential for the tenant's service account named `service`,
+    /// creating that principal on first use.
     pub fn issue(&self, key: &Key, tenant: &str, spec: CredentialConfig) -> Result<Credential> {
         let mut db = self.db()?;
         let tx = db
@@ -443,27 +553,46 @@ impl Authority {
         {
             return Err(Error::Invalid);
         }
+        let (tenant_id, policy_version): (i64, i64) = tx
+            .query_row(
+                "SELECT id,policy_version FROM tenants WHERE name=?1",
+                [tenant],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .ok_or(Error::Missing)?;
+        tx.execute(
+            "INSERT INTO principals(public_id,kind,tenant_id,name)
+             VALUES(?1,'service_account',?2,?3) ON CONFLICT(tenant_id,name) DO NOTHING",
+            params![random_hex::<16>()?, tenant_id, spec.service],
+        )?;
+        let (principal_id, principal): (i64, String) = tx.query_row(
+            "SELECT id,public_id FROM principals WHERE tenant_id=?1 AND name=?2",
+            params![tenant_id, spec.service],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
         let id = random_hex::<16>()?;
         let token = random_hex::<32>()?;
-        let changed = tx
-            .execute(
-                "INSERT INTO credentials(public_id,digest,tenant_id,service,ingest_logs,ingest_spans,policy_version)
-                 SELECT ?1,?2,id,?3,?4,?5,t.policy_version FROM tenants t WHERE t.name=?6",
-                params![
-                    id,
-                    Key::from_secret(token.as_bytes()).0.as_slice(),
-                    spec.service,
-                    spec.permissions.contains(&Action::IngestLogs),
-                    spec.permissions.contains(&Action::IngestSpans),
-                    tenant
-                ],
-            )
-            .map_err(|_| Error::Internal)?;
-        if changed == 0 {
-            return Err(Error::Missing);
-        }
-        tx.commit().map_err(|_| Error::Internal)?;
-        Ok(Credential { id, token })
+        tx.execute(
+            "INSERT INTO credentials(public_id,digest,tenant_id,service,ingest_logs,ingest_spans,policy_version,principal_id)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![
+                id,
+                Key::from_secret(token.as_bytes()).0.as_slice(),
+                tenant_id,
+                spec.service,
+                spec.permissions.contains(&Action::IngestLogs),
+                spec.permissions.contains(&Action::IngestSpans),
+                policy_version,
+                principal_id
+            ],
+        )?;
+        tx.commit()?;
+        Ok(Credential {
+            id,
+            token,
+            principal,
+        })
     }
 
     /// Resolve a tenant name and public credential id to their numeric
@@ -568,8 +697,8 @@ impl Authority {
     }
 
     /// Authorize an ingest action and produce the trusted grant. Default-deny:
-    /// unknown digest, revoked credential, tenant mismatch or missing action
-    /// all fail.
+    /// unknown digest, revoked credential, a principal that is not a service
+    /// account of the same tenant, or a missing action all fail.
     pub fn authorize(&self, key: &Key, action: Action) -> Result<Grant> {
         let db = self.db()?;
         let (grant, ingest_logs, ingest_spans) = db
@@ -577,6 +706,7 @@ impl Authority {
                 "SELECT c.id AS credential_id, c.public_id, c.tenant_id AS tenant_id,
                         c.service, t.capture, t.policy_version, c.ingest_logs, c.ingest_spans
                  FROM credentials c JOIN tenants t ON t.id = c.tenant_id
+                 JOIN principals p ON p.id = c.principal_id AND p.tenant_id = c.tenant_id
                  WHERE c.digest = ?1 AND c.revoked_at IS NULL",
                 [key.0.as_slice()],
                 |row| {
@@ -622,6 +752,7 @@ impl Authority {
             "SELECT c.id AS credential_id, c.public_id, c.tenant_id AS tenant_id,
                     c.service, t.capture, t.policy_version
              FROM credentials c JOIN tenants t ON t.id = c.tenant_id
+             JOIN principals p ON p.id = c.principal_id AND p.tenant_id = c.tenant_id
              WHERE c.digest = ?1 AND c.revoked_at IS NULL",
             [key.0.as_slice()],
             |row| {

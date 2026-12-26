@@ -60,16 +60,21 @@ fn owner_token(r: &Response) -> String {
     json_value(r)["token"].as_str().unwrap().to_string()
 }
 
-/// `(ticket pending, owner present)`: exactly one holds once provisioned.
+/// `(ticket pending, owner present)`: exactly one holds once provisioned. An
+/// owner always has its principal.
 fn authority_state(dir: &Path) -> (bool, bool) {
-    rusqlite::Connection::open(dir.join("authority.sqlite"))
-        .unwrap()
-        .query_row(
-            "SELECT ticket IS NOT NULL, owner IS NOT NULL FROM meta",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .unwrap()
+    let (pending, owned, principal): (bool, bool, bool) =
+        rusqlite::Connection::open(dir.join("authority.sqlite"))
+            .unwrap()
+            .query_row(
+                "SELECT ticket IS NOT NULL, owner IS NOT NULL,
+                 EXISTS(SELECT 1 FROM principals WHERE first_owner=1) FROM meta",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+    assert!(principal || !owned, "owner without a principal");
+    (pending, owned)
 }
 
 #[test]
