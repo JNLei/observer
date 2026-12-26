@@ -3,12 +3,11 @@
 //! code. Loopback and temporary directories only.
 
 mod gen;
-mod reconcile;
-mod record;
 mod registry;
 mod routes;
 mod sink;
-mod wire;
+
+use p1_bench::{reconcile, record, wire};
 
 use anyhow::{anyhow, bail, Result};
 use std::collections::HashMap;

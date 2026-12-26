@@ -1,0 +1,62 @@
+# The storage trial's Loki, single process. It is ../ingest/otlp/loki.yaml with
+# three changes, marked CHANGED. That file stays as it is for the recovery trial.
+auth_enabled: true
+analytics:
+  reporting_enabled: false
+server:
+  http_listen_network: unix
+  http_listen_address: "${TRIAL_DIR}/loki-http"
+  http_listen_port: 0
+  grpc_listen_address: 127.0.0.1
+  grpc_listen_port: ${LOKI_GRPC_PORT}
+  log_level: warn
+  # CHANGED from 4 MiB: the querier returns a result to the frontend in one
+  # message, and a larger one is reported to the client as a timeout.
+  grpc_server_max_recv_msg_size: 16777216
+  grpc_server_max_send_msg_size: 16777216
+common:
+  instance_addr: 127.0.0.1
+  path_prefix: "${TRIAL_DIR}/loki"
+  replication_factor: 1
+  storage:
+    filesystem:
+      chunks_directory: "${TRIAL_DIR}/loki/chunks"
+      rules_directory: "${TRIAL_DIR}/loki/rules"
+  ring:
+    kvstore:
+      store: inmemory
+ingester:
+  lifecycler:
+    min_ready_duration: 0s
+  # CHANGED from 52h: within one stream Loki rejects an entry older than the
+  # newest one by more than half of this. 100h covers the 48h age limit.
+  max_chunk_age: 100h
+  wal:
+    enabled: true
+    dir: "${TRIAL_DIR}/loki/wal"
+    flush_on_shutdown: false
+    replay_memory_ceiling: 128MB
+schema_config:
+  configs:
+    - from: "2020-01-01"
+      store: tsdb
+      object_store: filesystem
+      schema: v13
+      index:
+        prefix: m1_
+        period: 24h
+limits_config:
+  query_timeout: 2s
+  allow_structured_metadata: true
+  reject_old_samples: true
+  reject_old_samples_max_age: 48h
+  unordered_writes: true
+querier:
+  max_concurrent: 2
+  query_ingesters_within: 52h
+  # CHANGED: lets one query ask for a shorter time limit than query_timeout.
+  per_request_limits_enabled: true
+query_range:
+  cache_results: false
+compactor:
+  working_directory: "${TRIAL_DIR}/loki/compactor"

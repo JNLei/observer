@@ -496,6 +496,29 @@ pub fn span(corpus: Corpus, seed: u64, tenant: &str, seq: u64, run: &str) -> Spa
     span
 }
 
+/// Move a generated record's timestamps forward by `base_ns`. The generator's own
+/// times are near 1970; a store with an age limit needs them near now. Zero
+/// changes nothing, and an absent (zero) time stays absent.
+pub fn rebase_log(record: &mut LogRecord, base_ns: u64) {
+    rebase(&mut record.time_unix_nano, base_ns);
+    rebase(&mut record.observed_time_unix_nano, base_ns);
+}
+
+/// [`rebase_log`] for a span and its events.
+pub fn rebase_span(span: &mut Span, base_ns: u64) {
+    rebase(&mut span.start_time_unix_nano, base_ns);
+    rebase(&mut span.end_time_unix_nano, base_ns);
+    for event in &mut span.events {
+        rebase(&mut event.time_unix_nano, base_ns);
+    }
+}
+
+fn rebase(time: &mut u64, base_ns: u64) {
+    if *time != 0 {
+        *time = time.saturating_add(base_ns);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Canonical JSON. Deterministic, field-stable fingerprint of a typed record.
 // ---------------------------------------------------------------------------

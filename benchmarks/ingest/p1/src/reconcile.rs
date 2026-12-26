@@ -79,7 +79,20 @@ fn key(t: &str, s: &str, seq: u64) -> String {
     format!("{t}/{s}/{seq}")
 }
 
+#[cfg(test)]
 fn expected_content(
+    corpus: Corpus,
+    seed: u64,
+    run: &str,
+    tenant: &str,
+    signal: &str,
+    seq: u64,
+) -> Json {
+    expected_content_at(0, corpus, seed, run, tenant, signal, seq)
+}
+
+fn expected_content_at(
+    time_base_ns: u64,
     corpus: Corpus,
     seed: u64,
     run: &str,
@@ -90,20 +103,24 @@ fn expected_content(
     let resource = record::resource_attributes();
     let scope = ScopeInfo::canonical();
     if signal == "logs" {
+        let mut log = record::log_record(corpus, seed, tenant, seq, run);
+        record::rebase_log(&mut log, time_base_ns);
         record::canonical_log_content(
             &resource,
             &scope,
             record::SCHEMA_URL,
             record::SCOPE_SCHEMA_URL,
-            &record::log_record(corpus, seed, tenant, seq, run),
+            &log,
         )
     } else {
+        let mut span = record::span(corpus, seed, tenant, seq, run);
+        record::rebase_span(&mut span, time_base_ns);
         record::canonical_span_content(
             &resource,
             &scope,
             record::SCHEMA_URL,
             record::SCOPE_SCHEMA_URL,
-            &record::span(corpus, seed, tenant, seq, run),
+            &span,
         )
     }
 }
@@ -206,6 +223,25 @@ const OBSERVER_REDACTED: &str = "[REDACTED]";
 
 #[allow(clippy::too_many_arguments)]
 pub fn reconcile(
+    seed: u64,
+    arm: &str,
+    run: &str,
+    intents: &[Intent],
+    results: &[ResultLine],
+    deliveries: &[Delivery],
+    rejections: &[Rejection],
+    corpus: Corpus,
+) -> Verdict {
+    reconcile_rebased(
+        0, seed, arm, run, intents, results, deliveries, rejections, corpus,
+    )
+}
+
+/// [`reconcile`] for a corpus whose times were moved by
+/// [`record::rebase_log`] or [`record::rebase_span`].
+#[allow(clippy::too_many_arguments)]
+pub fn reconcile_rebased(
+    time_base_ns: u64,
     seed: u64,
     arm: &str,
     run: &str,
@@ -346,7 +382,8 @@ pub fn reconcile(
             v.duplicate_deliveries
                 .push(key(&d.tenant, &d.signal, d.seq));
         }
-        let expected = expected_content(corpus, seed, run, &d.tenant, &d.signal, d.seq);
+        let expected =
+            expected_content_at(time_base_ns, corpus, seed, run, &d.tenant, &d.signal, d.seq);
         let raw_secret = record::secret(seed, &d.tenant, &d.signal, d.seq);
         let stored = parsed(&d.content);
         let (stored_stripped, expected_stripped) = if is_a3 {
