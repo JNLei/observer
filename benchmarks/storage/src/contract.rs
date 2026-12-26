@@ -267,8 +267,9 @@ pub struct Declarations {
     pub signals: &'static [Signal],
     /// A successful write is visible to the next query.
     pub visible_on_success: bool,
-    /// Writing the same batch again adds no row to a query's result. Says
-    /// nothing about rows within one batch, or about copies the store keeps.
+    /// Writing the same batch again adds no row to a query's result, whether
+    /// the store drops the replay or reads collapse it. Says nothing about rows
+    /// within one batch, or about copies the store keeps.
     pub batch_dedup: bool,
     /// How many later batches the store remembers a batch ID through. `None`:
     /// the store does not deduplicate by batch ID.
@@ -327,7 +328,8 @@ pub trait Adapter {
     /// differ are all kept (spec 27.7). A batch holds one signal. A batch ID
     /// stands for its rows: a store that deduplicates by it drops other rows
     /// sent under an ID it remembers. After `TimedOut` or `Indeterminate` the
-    /// batch may be stored; write it again under the same ID.
+    /// batch may be stored; write it again under the same ID, and `Ok` then
+    /// means its rows are stored, however the first try ended.
     async fn write(&self, call: Call<'_>, batch: &BatchId, rows: &[Row]) -> Result<(), StoreError>;
 
     async fn time_range(
@@ -367,8 +369,8 @@ pub trait Adapter {
     }
 
     /// Delete every version of each record ID in the tenant. `Ok` means the
-    /// store applied it; unknown IDs are not an error. After `TimedOut` or
-    /// `Indeterminate` it may still be applied; ask again.
+    /// store applied it; unknown IDs are not an error. After an error some or
+    /// all of them may be deleted, or may yet be; ask again.
     async fn delete(
         &self,
         _call: Call<'_>,

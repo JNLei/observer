@@ -7,15 +7,20 @@
 //! lossless copy. The adapter sends only the fixed statements below, with every
 //! caller value bound as a query parameter or sent as row data.
 //!
-//! Identical repeats are collapsed when reading (`LIMIT 1 BY` time, ID and
-//! record bytes), so versions of one ID that differ are all returned. A batch is
-//! one `INSERT` of at most [`MAX_WRITE_BYTES`], which the server takes as one
-//! block, under the deduplication token `tenant:batch`. The tenant is part of the
-//! token because the server matches tokens across a whole table.
+//! Identical repeats are collapsed by every read, aggregates included
+//! (`LIMIT 1 BY` time, record ID and record bytes), so versions of one ID that
+//! differ are all returned. A batch is one `INSERT` of at most
+//! [`MAX_WRITE_BYTES`], which the server takes as one block.
+//!
+//! The server's own batch deduplication is off and no token is sent. It is not
+//! safe across a crash: a server killed during an insert could remember the
+//! token without the rows, then acknowledge the retry and store nothing. A
+//! replayed batch is stored again instead, and collapsed when read.
 
 use crate::contract::{
-    Adapter, Aggregate, AggregateQuery, AggregateResult, BatchId, Call, Data, Declarations,
-    LogData, Page, RecordId, Row, Signal, SpanData, StoreError, StoredRow, TraceId, Window,
+    Adapter, Aggregate, AggregateQuery, AggregateResult, AttemptId, BatchId, Call, Data,
+    Declarations, LogData, Page, RecordId, Row, Signal, SpanData, StoreError, StoredRow, TenantId,
+    TraceId, Window,
 };
 use crate::promote::{promote, Field, Promoted, Value, LOG_FIELDS, SPAN_FIELDS, VERSION};
 use bytes::Bytes;
@@ -39,13 +44,14 @@ use tokio::time::timeout;
 pub const QUERY_LIMIT: Duration = Duration::from_secs(2);
 /// The same for an insert or a delete.
 pub const WRITE_LIMIT: Duration = Duration::from_secs(10);
-/// Later batches, of any tenant, that the server remembers a token through.
-pub const DEDUP_WINDOW: u32 = 100;
 /// Connections each user may have open.
 pub const POOL_SIZE: usize = 4;
 pub const MAX_WRITE_BYTES: usize = 16 << 20;
 const MAX_REPLY_BYTES: usize = 64 << 20;
 const MAX_ROWS: usize = 10_000;
+/// The record IDs of one `DELETE` travel in its URL, which the HTTP library
+/// caps at 64 KB.
+const MAX_ID_LIST_BYTES: usize = 48 << 10;
 /// Longer than every server limit, so a slow call is reported by the server.
 const TRANSPORT_TIMEOUT: Duration = Duration::from_secs(30);
 const TIMEOUT_EXCEEDED: u32 = 159;
@@ -55,7 +61,8 @@ const DECLARATIONS: Declarations = Declarations {
     signals: &[Signal::Logs, Signal::Spans],
     visible_on_success: true,
     batch_dedup: true,
-    batch_dedup_window: Some(DEDUP_WINDOW),
+    // Replays are collapsed on read; the store remembers no batch ID.
+    batch_dedup_window: None,
     synced_before_ack: true,
     durability: "configured: async_insert=0, fsync_after_insert, fsync_part_directory and fsync \
                  of every merged part; unproven, and macOS fsync may leave data in the drive cache",
@@ -77,12 +84,15 @@ const DECLARATIONS: Declarations = Declarations {
         "tenant separation is the adapter's: a reader user reads every tenant of its signal, and \
          a writer user can delete any tenant's rows",
         "one server process serves both signals: merges, memory, threads and disk are shared",
-        "the dedup window is per table, so one tenant's batches push out another's tokens",
-        "a remembered batch ID sent with other rows drops them without saying so",
+        "the store keeps every replay and only reads collapse them: anything computed inside \
+         the store, such as a materialized view or a rollup, would count them again",
+        "a deleted record comes back if its batch is written again",
         "a timed-out insert or delete may still be applied",
         "quantiles hold every value in server memory",
         "no skip index or trace-ID table: trace and record lookups scan the tenant's window",
         "passwords cross the loopback connection in plain HTTP",
+        "a delete of many IDs is several statements, each with its own time limit",
+        "a writer user's other settings, such as its memory and result limits, are not fixed",
     ],
 };
 
@@ -230,12 +240,18 @@ fn answer(reply: Reply) -> Result<Bytes, StoreError> {
     }
 }
 
+/// The server's name for a call's statement. Attempt IDs are the caller's, so
+/// two tenants may choose the same one; neither part can hold a colon.
+pub fn query_id(tenant: &TenantId, attempt: &AttemptId) -> String {
+    format!("{}:{}", tenant.as_str(), attempt.as_str())
+}
+
 /// The URL parameters that carry a call's name and limit. The server refuses a
 /// limit over the user's maximum, so a longer one is shortened here.
 fn call_params(call: Call<'_>, maximum: Duration) -> Vec<(&'static str, String)> {
     let mut params = Vec::new();
     if let Some(attempt) = call.attempt {
-        params.push(("query_id", attempt.as_str().to_owned()));
+        params.push(("query_id", query_id(call.tenant, attempt)));
     }
     if let Some(limit) = call.time_limit {
         let limit = limit.clamp(Duration::from_millis(1), maximum);
@@ -675,7 +691,13 @@ impl Adapter for ClickHouse {
         DECLARATIONS
     }
 
-    async fn write(&self, call: Call<'_>, batch: &BatchId, rows: &[Row]) -> Result<(), StoreError> {
+    // The batch ID is not sent to the server: see the module's note.
+    async fn write(
+        &self,
+        call: Call<'_>,
+        _batch: &BatchId,
+        rows: &[Row],
+    ) -> Result<(), StoreError> {
         let Some(first) = rows.first() else {
             return Ok(());
         };
@@ -691,10 +713,6 @@ impl Adapter for ClickHouse {
             return Err(StoreError::Invalid("batch too large"));
         }
         let mut params = call_params(call, WRITE_LIMIT);
-        params.push((
-            "insert_deduplication_token",
-            format!("{}:{}", call.tenant.as_str(), batch.as_str()),
-        ));
         params.push(("query", insert_statement(signal)));
         let reply = self.pool(signal, Role::Writer).send(&params, body).await?;
         answer(reply).map(drop)
@@ -763,28 +781,62 @@ impl Adapter for ClickHouse {
         signal: Signal,
         ids: &[RecordId],
     ) -> Result<(), StoreError> {
-        if ids.is_empty() {
-            return Ok(());
-        }
         if ids.len() > MAX_ROWS {
             return Err(StoreError::Invalid("too many record IDs"));
         }
-        // Record IDs cannot hold a quote or a backslash.
-        let list: Vec<String> = ids.iter().map(|id| format!("'{}'", id.as_str())).collect();
-        let mut params = call_params(call, WRITE_LIMIT);
-        params.push(("param_tenant", call.tenant.as_str().to_owned()));
-        params.push(("param_ids", format!("[{}]", list.join(","))));
         let statement = format!(
             "DELETE FROM {}.records WHERE tenant = {{tenant:String}} \
              AND record_id IN {{ids:Array(String)}}",
             database(signal)
         );
-        let reply = self
-            .pool(signal, Role::Writer)
-            .send(&params, statement.into_bytes())
-            .await?;
-        answer(reply).map(drop)
+        // A long list takes several statements, each with its own time limit.
+        // One that fails leaves the earlier ones applied.
+        for (part, list) in id_lists(ids).into_iter().enumerate() {
+            let mut params = call_params(call, WRITE_LIMIT);
+            // The server may still hold the name of the statement just answered.
+            if let Some((_, name)) = params.iter_mut().find(|p| p.0 == "query_id") {
+                if part > 0 {
+                    name.push_str(&format!(":{}", part + 1));
+                }
+            }
+            params.push(("param_tenant", call.tenant.as_str().to_owned()));
+            params.push(("param_ids", list));
+            let reply = self
+                .pool(signal, Role::Writer)
+                .send(&params, statement.clone().into_bytes())
+                .await?;
+            answer(reply)?;
+        }
+        Ok(())
     }
+}
+
+/// `ids` as array literals, each at most [`MAX_ID_LIST_BYTES`] once encoded
+/// into a URL. Record IDs cannot hold a quote or a backslash.
+fn id_lists(ids: &[RecordId]) -> Vec<String> {
+    let encoded = |text: &str| -> usize {
+        utf8_percent_encode(text, NON_ALPHANUMERIC)
+            .map(str::len)
+            .sum()
+    };
+    let mut lists = Vec::new();
+    let (mut list, mut bytes) = (String::new(), 0);
+    for id in ids {
+        let item = format!("'{}',", id.as_str());
+        let length = encoded(&item);
+        if bytes + length > MAX_ID_LIST_BYTES && !list.is_empty() {
+            lists.push(std::mem::take(&mut list));
+            bytes = 0;
+        }
+        list.push_str(&item);
+        bytes += length;
+    }
+    lists.push(list);
+    lists
+        .into_iter()
+        .filter(|list| !list.is_empty())
+        .map(|list| format!("[{}]", list.trim_end_matches(',')))
+        .collect()
 }
 
 #[cfg(test)]
@@ -904,9 +956,44 @@ mod tests {
 
     #[test]
     fn a_call_cannot_ask_for_more_than_the_declared_limit() {
-        let tenant = crate::contract::TenantId::new("t").unwrap();
+        let tenant = TenantId::new("t").unwrap();
         let params = |limit| call_params(Call::within(&tenant, limit), QUERY_LIMIT);
         assert_eq!(params(Duration::from_secs(60))[0].1, "2.000");
         assert_eq!(params(Duration::ZERO)[0].1, "0.001");
+    }
+
+    #[test]
+    fn one_attempt_id_names_a_different_query_in_each_tenant() {
+        let attempt = AttemptId::new("a").unwrap();
+        for name in ["t1", "t2"] {
+            let tenant = TenantId::new(name).unwrap();
+            let params = call_params(Call::new(&tenant).named(&attempt), QUERY_LIMIT);
+            assert_eq!(params, [("query_id", format!("{name}:a"))]);
+        }
+    }
+
+    #[test]
+    fn a_long_id_list_is_split_to_fit_a_url_and_loses_nothing() {
+        // The longest ID, of characters that each take three bytes encoded.
+        let ids: Vec<RecordId> = (0..MAX_ROWS)
+            .map(|n| RecordId::new(format!("{n:-<128}")).unwrap())
+            .collect();
+        let lists = id_lists(&ids);
+        for list in &lists {
+            let encoded: usize = utf8_percent_encode(list, NON_ALPHANUMERIC)
+                .map(str::len)
+                .sum();
+            assert!(encoded < 50_000, "{encoded}");
+        }
+        let joined: Vec<&str> = lists
+            .iter()
+            .flat_map(|l| l[1..l.len() - 1].split(','))
+            .collect();
+        assert_eq!(joined.len(), ids.len());
+        assert!(joined
+            .iter()
+            .zip(&ids)
+            .all(|(item, id)| item.trim_matches('\'') == id.as_str()));
+        assert!(id_lists(&[]).is_empty());
     }
 }

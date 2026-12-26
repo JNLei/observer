@@ -4,8 +4,7 @@
 //! and only their hashes are written, inside the private directory.
 
 use crate::clickhouse::{
-    database, fields, user, ClickHouse, Pool, Role, DEDUP_WINDOW, QUERY_LIMIT, ROLES, SIGNALS,
-    WRITE_LIMIT,
+    database, fields, user, ClickHouse, Pool, Role, QUERY_LIMIT, ROLES, SIGNALS, WRITE_LIMIT,
 };
 use crate::contract::Signal;
 use crate::promote::Field;
@@ -178,7 +177,7 @@ impl ClickHouseServer {
         .await?;
         self.admin(&format!(
             "CREATE SETTINGS PROFILE obs_writer SETTINGS async_insert = 0 READONLY, \
-             insert_deduplicate = 1 READONLY, lightweight_deletes_sync = 2 READONLY, \
+             lightweight_deletes_sync = 2 READONLY, \
              max_execution_time = {write} MIN 0.001 MAX {write}"
         ))
         .await?;
@@ -280,7 +279,7 @@ fn table(signal: Signal) -> String {
         "CREATE TABLE {}.records (tenant LowCardinality(String), time_ns UInt64, \
          record_id String, list_version UInt16, present UInt32, rejected UInt32, {columns}\
          payload String) ENGINE = MergeTree ORDER BY (tenant, service, time_ns) \
-         SETTINGS non_replicated_deduplication_window = {DEDUP_WINDOW}, \
+         SETTINGS non_replicated_deduplication_window = 0, \
          fsync_after_insert = 1, fsync_part_directory = 1, \
          min_rows_to_fsync_after_merge = 1, min_compressed_bytes_to_fsync_after_merge = 1",
         database(signal)

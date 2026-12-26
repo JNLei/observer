@@ -2,25 +2,27 @@
 //! ClickHouse declarations that need the store's own view, and the isolation of
 //! the reader users and of the two signals' quotas and pools.
 
-use crate::clickhouse::{database, user, ClickHouse, Pool, Role, DEDUP_WINDOW, SIGNALS};
+use crate::clickhouse::{database, query_id, user, ClickHouse, Pool, Role, SIGNALS};
 use crate::clickhouse_server::{ClickHouseServer, QUOTA_QUERIES};
 use crate::contract::{
-    Adapter, AttemptId, BatchId, Call, Data, LogData, RecordId, Row, Signal, SpanData, StoreError,
-    TenantId, Window,
+    Adapter, AggregateQuery, AggregateResult, AttemptId, BatchId, Call, Data, LogData, RecordId,
+    Row, Signal, SpanData, StoreError, TenantId, Window,
 };
+use crate::promote::Field;
 use crate::suite::Harness;
 use anyhow::{ensure, Context, Result};
 use opentelemetry_proto::tonic::logs::v1::LogRecord;
 use opentelemetry_proto::tonic::trace::v1::Span;
 use serde::Serialize;
+use std::collections::BTreeSet;
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout, Instant};
 
 #[derive(Debug, Serialize)]
 pub struct Proof {
@@ -91,13 +93,18 @@ async fn kept(server: &ClickHouseServer, tenant: &TenantId, settings: &str) -> R
 }
 
 /// One column of the finished query-log row of an attempt.
-async fn logged(server: &ClickHouseServer, attempt: &AttemptId, column: &str) -> Result<String> {
+async fn logged(
+    server: &ClickHouseServer,
+    tenant: &TenantId,
+    attempt: &AttemptId,
+    column: &str,
+) -> Result<String> {
     server.admin("SYSTEM FLUSH LOGS").await?;
     server
         .admin(&format!(
             "SELECT {column} FROM system.query_log WHERE query_id = '{}' \
              AND type != 'QueryStart' ORDER BY event_time_microseconds DESC LIMIT 1",
-            attempt.as_str()
+            query_id(tenant, attempt)
         ))
         .await
 }
@@ -158,6 +165,7 @@ async fn durability(server: &ClickHouseServer, adapter: &ClickHouse) -> Result<S
         .await?;
     let counts = logged(
         server,
+        &tenant,
         &attempt,
         "concat(toString(ProfileEvents['FileSync']), ' ', toString(ProfileEvents['DirectorySync']))",
     )
@@ -181,7 +189,7 @@ async fn attempts_and_limits(server: &ClickHouseServer, adapter: &ClickHouse) ->
     let write = AttemptId::new("proof-write")?;
     let call = Call::new(&tenant).named(&write);
     adapter.write(call, &BatchId::new("b1")?, &rows).await?;
-    let kind = logged(server, &write, "query_kind").await?;
+    let kind = logged(server, &tenant, &write, "query_kind").await?;
     ensure!(kind == "Insert", "insert logged as {kind:?}");
 
     let slow_read = AttemptId::new("proof-slow-read")?;
@@ -195,8 +203,22 @@ async fn attempts_and_limits(server: &ClickHouseServer, adapter: &ClickHouse) ->
     let written = adapter.write(call, &BatchId::new("b2")?, &rows).await;
     ensure!(written == Err(StoreError::TimedOut), "write: {written:?}");
     for attempt in [&slow_read, &slow_write] {
-        let code = logged(server, attempt, "exception_code").await?;
+        let code = logged(server, &tenant, attempt, "exception_code").await?;
         ensure!(code == "159", "{attempt:?} ended with code {code:?}");
+    }
+    // Two tenants choosing one attempt ID, with both inserts running at once.
+    let other = TenantId::new("proof-limit-other")?;
+    let shared = AttemptId::new("proof-shared")?;
+    let batch = BatchId::new("shared")?;
+    let (first, second) = tokio::join!(
+        adapter.write(Call::new(&tenant).named(&shared), &batch, &rows),
+        adapter.write(Call::new(&other).named(&shared), &batch, &rows),
+    );
+    first.context("the first tenant")?;
+    second.context("the second tenant")?;
+    for tenant in [&tenant, &other] {
+        let kind = logged(server, tenant, &shared, "query_kind").await?;
+        ensure!(kind == "Insert", "{tenant:?}: {kind:?}");
     }
     // Without a per-call limit the user's own maximum still applies.
     for (role, limit) in [(Role::Reader, "2"), (Role::Writer, "10")] {
@@ -214,77 +236,189 @@ async fn attempts_and_limits(server: &ClickHouseServer, adapter: &ClickHouse) ->
         }
     }
     Ok(
-        "query_log holds the attempt IDs; 1 ms ends a read and an insert with server code 159; \
-        users default to 2 s and 10 s and cannot raise them"
+        "query_log holds tenant:attempt; two tenants' inserts under one attempt ID both ran; \
+        1 ms ends a read and an insert with server code 159; users default to 2 s and 10 s and \
+        cannot raise them"
             .into(),
     )
 }
 
-/// The token, its tenant scope, its persistence and its finite window, counted
-/// in the rows the server holds.
-async fn dedup(server: &mut ClickHouseServer, adapter: &ClickHouse) -> Result<String> {
-    let tenant = TenantId::new("proof-dedup")?;
+/// A batch written again is stored again and read once, by aggregates too,
+/// because the store is set to remember no batch.
+async fn replay(server: &mut ClickHouseServer, adapter: &ClickHouse) -> Result<String> {
+    for signal in SIGNALS {
+        let ddl = server
+            .admin(&format!(
+                "SHOW CREATE TABLE {}.records FORMAT TSVRaw",
+                database(signal)
+            ))
+            .await?;
+        ensure!(
+            ddl.contains("non_replicated_deduplication_window = 0"),
+            "{signal:?} deduplicates blocks: {ddl}"
+        );
+    }
+    let tenant = TenantId::new("proof-replay")?;
     let call = Call::new(&tenant);
     let rows = logs(3, 8)?;
-    let first = BatchId::new("first")?;
-    adapter.write(call, &first, &rows).await?;
-    adapter.write(call, &first, &rows).await?;
-    let once = kept(server, &tenant, "").await?;
-    ensure!(once == 3, "one token twice kept {once}");
-    adapter.write(call, &first, &[log("other", 9, 8)?]).await?;
-    let same_token = kept(server, &tenant, "").await?;
-    ensure!(
-        same_token == 3,
-        "other rows under one token kept {same_token}"
-    );
-
+    let batch = BatchId::new("first")?;
+    let count = AggregateQuery::Count {
+        group_by: Field::Service,
+    };
+    let three = AggregateResult::Count(vec![(None, 3)]);
+    adapter.write(call, &batch, &rows).await?;
+    adapter.write(call, &batch, &rows).await?;
     server.restart().await?;
-    adapter.write(call, &first, &rows).await?;
-    let restarted = kept(server, &tenant, "").await?;
-    ensure!(
-        restarted == 3,
-        "replay after a killed server kept {restarted}"
-    );
-
-    adapter.write(call, &BatchId::new("second")?, &rows).await?;
+    adapter.write(call, &batch, &rows).await?;
     let stored = kept(server, &tenant, "").await?;
-    let logical = seen(adapter, &tenant, Signal::Logs).await?;
+    let read = seen(adapter, &tenant, Signal::Logs).await?;
+    let counted = adapter
+        .aggregate(call, Signal::Logs, count, EVERYTHING)
+        .await?;
     ensure!(
-        (stored, logical) == (6, 3),
-        "the same rows as a new batch: {stored} stored, {logical} read"
+        (stored, read) == (9, 3) && counted == three,
+        "three writes of three rows: {stored} stored, {read} read, counted {counted:?}"
+    );
+    // Other rows under a batch ID already used are not dropped.
+    adapter.write(call, &batch, &[log("other", 9, 8)?]).await?;
+    let read = seen(adapter, &tenant, Signal::Logs).await?;
+    ensure!(read == 4, "other rows under a used batch ID: {read} read");
+    Ok(
+        "three writes of one batch, one after a killed server, are stored three times and read \
+        and counted once; other rows under the same batch ID are kept"
+            .into(),
+    )
+}
+
+/// Kills the crash check makes, unless it runs out of time first.
+const KILLS: u64 = 60;
+/// Fewer than this, or fewer inserts caught in flight, proves too little.
+const FEWEST_KILLS: u64 = 30;
+/// No new kill starts after this long.
+const KILL_BUDGET: Duration = Duration::from_secs(90);
+
+/// Kill the server while inserts are in flight, restart it, write every batch
+/// that was not acknowledged once more under its own ID, and require every
+/// batch's row. Losing one here is losing a record the caller was told is
+/// stored.
+async fn crash_retry(server: &mut ClickHouseServer) -> Result<String> {
+    let tenant = TenantId::new("proof-crash")?;
+    let started = Instant::now();
+    let next = Arc::new(AtomicU64::new(1));
+    let (mut kills, mut unacknowledged, mut stored_before_retry) = (0, 0, 0);
+    let (mut lost_after_ok, mut lost_after_retry) = (0, 0);
+    while kills < KILLS && started.elapsed() < KILL_BUDGET {
+        let first = next.load(Ordering::SeqCst);
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut writers = JoinSet::new();
+        // Twelve at once, over three adapters' pools.
+        for _ in 0..3 {
+            let adapter = Arc::new(server.adapter());
+            for _ in 0..4 {
+                let (adapter, tenant) = (adapter.clone(), tenant.clone());
+                let (next, stop) = (next.clone(), stop.clone());
+                writers.spawn(async move {
+                    let mut done = Vec::new();
+                    while !stop.load(Ordering::SeqCst) {
+                        let n = next.fetch_add(1, Ordering::SeqCst);
+                        let (batch, row) = crash_batch(n)?;
+                        let written = adapter.write(Call::new(&tenant), &batch, &[row]).await;
+                        done.push((n, written.is_ok()));
+                        if written.is_err() {
+                            break;
+                        }
+                    }
+                    anyhow::Ok(done)
+                });
+            }
+        }
+        // A different point in the writers' work each time.
+        sleep(Duration::from_millis(40 + (kills * 17) % 40)).await;
+        stop.store(true, Ordering::SeqCst);
+        server.restart().await?;
+        kills += 1;
+        let mut written = Vec::new();
+        while let Some(done) = writers.join_next().await {
+            written.extend(done??);
+        }
+
+        let adapter = server.adapter();
+        let window = Window {
+            start_ns: first,
+            end_ns: next.load(Ordering::SeqCst),
+        };
+        let found = times(&adapter, &tenant, window).await?;
+        for (n, acknowledged) in &written {
+            if *acknowledged {
+                lost_after_ok += u64::from(!found.contains(n));
+                continue;
+            }
+            unacknowledged += 1;
+            stored_before_retry += u64::from(found.contains(n));
+            let (batch, row) = crash_batch(*n)?;
+            adapter
+                .write(Call::new(&tenant), &batch, &[row])
+                .await
+                .context("retry")?;
+        }
+        let found = times(&adapter, &tenant, window).await?;
+        lost_after_retry += written
+            .iter()
+            .filter(|(n, acknowledged)| !acknowledged && !found.contains(n))
+            .count() as u64;
+    }
+    let counts = format!(
+        "{kills} kills, {unacknowledged} unacknowledged inserts written again \
+         ({stored_before_retry} were already stored), {lost_after_retry} rows missing after an \
+         acknowledged retry, {lost_after_ok} missing after an acknowledged first write"
+    );
+    ensure!(lost_after_retry == 0 && lost_after_ok == 0, "{counts}");
+    ensure!(
+        kills >= FEWEST_KILLS && unacknowledged >= FEWEST_KILLS,
+        "too few to prove anything: {counts}"
     );
 
-    // `first` is one token behind. Fill the window but one, and it is still
-    // remembered; one more batch pushes it out.
-    let filler = TenantId::new("proof-dedup-filler")?;
-    for n in 0..DEDUP_WINDOW - 2 {
-        let batch = BatchId::new(format!("f{n}"))?;
-        adapter
-            .write(Call::new(&filler), &batch, &[log("f", 1, 8)?])
-            .await?;
-    }
-    adapter.write(call, &first, &rows).await?;
-    let inside = kept(server, &tenant, "").await?;
-    ensure!(inside == 6, "a replay inside the window kept {inside}");
-    adapter
-        .write(
-            Call::new(&filler),
-            &BatchId::new("last")?,
-            &[log("f", 1, 8)?],
-        )
+    // The batches stored twice by these retries are one record each to an
+    // aggregate too.
+    let batches = next.load(Ordering::SeqCst) - 1;
+    let window = Window {
+        start_ns: 1,
+        end_ns: batches + 1,
+    };
+    let count = AggregateQuery::Count {
+        group_by: Field::Service,
+    };
+    let got = server
+        .adapter()
+        .aggregate(Call::new(&tenant), Signal::Logs, count, window)
         .await?;
-    adapter.write(call, &first, &rows).await?;
-    let outside = kept(server, &tenant, "").await?;
-    let logical = seen(adapter, &tenant, Signal::Logs).await?;
     ensure!(
-        (outside, logical) == (9, 3),
-        "a replay past the window: {outside} stored, {logical} read"
+        got == AggregateResult::Count(vec![(None, batches)]),
+        "{batches} records counted as {got:?}"
     );
-    Ok(format!(
-        "a token is skipped while it is among the last {DEDUP_WINDOW} batches of the table, any \
-         tenant's, also after a killed server; past that the replay is stored again and \
-         collapsed on read; other rows under a remembered token are dropped silently"
+    Ok(counts)
+}
+
+/// The batch and row numbered `n`, the same each time they are asked for.
+fn crash_batch(n: u64) -> Result<(BatchId, Row)> {
+    Ok((
+        BatchId::new(format!("c{n}"))?,
+        log(&format!("c{n}"), n, 200)?,
     ))
+}
+
+/// The times of the log rows a query returns; no record may come back twice.
+async fn times(adapter: &ClickHouse, tenant: &TenantId, window: Window) -> Result<BTreeSet<u64>> {
+    let page = adapter
+        .time_range(Call::new(tenant), Signal::Logs, window, 9000)
+        .await?;
+    ensure!(!page.truncated, "too many rows to check");
+    let times: BTreeSet<u64> = page.rows.iter().map(|r| r.time_ns).collect();
+    ensure!(
+        times.len() == page.rows.len(),
+        "a record was returned twice"
+    );
+    Ok(times)
 }
 
 /// What the deletion method leaves behind, and what a timed-out one does.
@@ -320,9 +454,28 @@ async fn deletion(server: &ClickHouseServer, adapter: &ClickHouse) -> Result<Str
         .await?;
     let repeated = kept(server, &tenant, "").await?;
     ensure!(repeated == 1998, "after asking again {repeated}");
+
+    // As many IDs as are allowed, each as long as one may be, with a row at
+    // each end of the list and one in the middle.
+    let long = |n: usize| format!("{n:-<128}");
+    let spread = [0, 5000, 9999];
+    let rows: Vec<Row> = spread
+        .iter()
+        .map(|n| log(&long(*n), 5000 + *n as u64, 8))
+        .collect::<Result<_>>()?;
+    adapter.write(call, &BatchId::new("long")?, &rows).await?;
+    let ids: Vec<RecordId> = (0..10_000)
+        .map(|n| RecordId::new(long(n)))
+        .collect::<Result<_, _>>()?;
+    adapter
+        .delete(call, Signal::Logs, &ids)
+        .await
+        .context("10,000 IDs")?;
+    let left = kept(server, &tenant, "").await?;
+    ensure!(left == 1998, "after 10,000 IDs {left}");
     Ok(format!(
         "a deleted row is hidden at once while its bytes remain; a delete that returned TimedOut \
-         {} applied a second later",
+         {} applied a second later; 10,000 IDs of 128 characters are accepted",
         if after == 1998 { "was" } else { "was not" }
     ))
 }
@@ -568,7 +721,8 @@ pub async fn run(server: &mut ClickHouseServer) -> Vec<Proof> {
         "attempts_and_limits",
         attempts_and_limits(server, &adapter).await,
     );
-    record("batch_dedup", dedup(server, &adapter).await);
+    record("batch_replay", replay(server, &adapter).await);
+    record("crash_retry", crash_retry(server).await);
     record("deletion", deletion(server, &adapter).await);
     record("reader_isolation", isolation(server, &adapter).await);
     record(
