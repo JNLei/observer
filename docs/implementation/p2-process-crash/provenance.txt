@@ -1,0 +1,8 @@
+commit d13766a9e2c7a2afe638de735138ddc0c52f3cc7
+Darwin 24.6.0 arm64
+93a42457a30a682cecc9e6d1bd94b6abe81eb1d176b795791c6a2d811136f597  <repo>/benchmarks/ingest/bin/loki
+e991ddbd16ad7d85c00372ad28529ea30c2a09b71d5d23ef02a018c0a6865059  <repo>/benchmarks/ingest/bin/loki-darwin-arm64.zip
+dc713c366a0a25bd8681b4fba41ec4ab4bb5dadf1532e42523f972e326d10100  <repo>/benchmarks/ingest/bin/clickhouse
+ac8c3ee49c2ff8d51358353f843a92c06d112922b1f731717f5c3139d7cf7e05  <repo>/benchmarks/ingest/bin/victoria-traces
+d7f528a3625199ec6c67b63b9edba40a7d05e311b97728ee9ff4e7a8ff822639  <repo>/target/release/storage-crash
+2f4c7b11ef74b4b13f794f87a781000673c557ed96b51a9e67921f6eff711144  benchmarks/storage/loki.yaml
