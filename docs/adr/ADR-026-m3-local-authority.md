@@ -136,5 +136,6 @@ Storage engines stay with G2 ([ADR-025](ADR-025-g2-engine-decision.md)).
 
 `backend/observe/tests/bootstrap.rs`, `principals.rs`, `authorization.rs`,
 `discovery.rs`, `service_accounts.rs`, `rotation.rs`, `commit_order.rs`,
-`grant_changes.rs`, `policy_api.rs`, `agents.rs` and `agent_tasks.rs`, toward TEST-053, TEST-005 and
-TEST-006. None of the three is complete.
+`grant_changes.rs`, `policy_api.rs`, `agents.rs`, `agent_tasks.rs` and
+`acceptance.rs`, toward TEST-053, TEST-005 and TEST-006. None of the three is complete;
+see [what the acceptance flow shows](../implementation/otlp-intake.md#m3-acceptance-flow).
