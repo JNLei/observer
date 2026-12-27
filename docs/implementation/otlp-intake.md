@@ -255,6 +255,7 @@ and one kind of resource. Without it the request is refused.
 | issue, revoke credentials | Each tenant separately | The owner who created the tenant |
 | create tenants | Installation | The first owner |
 | discover tenant, discover service accounts | Each tenant separately | The owner who created the tenant; see [listing](#listing-tenants-and-service-accounts-m3-slice-4) |
+| change grants | Each tenant separately | Nobody yet; see [changing grants](#changing-a-service-accounts-grants-m3-slice-7-internal) |
 
 - **Credential scope.** A credential can use only the permissions it was issued
   with, even if its service account holds more through another credential.
@@ -432,8 +433,8 @@ or owner recovery.
 
 **There is no rollback in place.** Older binaries cannot enforce grants, so
 their `serve` and `recover-owner` fail on an upgraded authority and leave it
-unchanged. This includes the slice 3 binary, which does not know the listing
-grants. Going back means restoring the backup, with the limits described under
+unchanged. This includes every binary before slice 7, even though the only thing it
+cannot store is a grant that nobody holds yet. Going back means restoring the backup, with the limits described under
 [Restoring a backup](#first-owner-bootstrap-and-recovery-m3-slice-1-spec-26-s12).
 This binary likewise refuses a newer format, before opening the logs.
 
@@ -555,6 +556,43 @@ held before `DELETE` returns, or at the next start, and is never delivered.
 Limits: only changes made inside the server process are ordered, not direct edits
 of the database. 250 ms is a default, not a production revocation time (G6).
 
+## Changing a service account's grants (M3 slice 7, internal)
+
+`App::change_grants` adds and removes grants of one service account. **No route
+or command calls it, and nobody holds the `change grants` permission it needs**,
+so an installation behaves as before.
+
+- **Input.** The owner token, the public ids of the tenant and the account, the
+  policy revision the change is based on, and what to add and remove. Only
+  `ingest logs`, `ingest spans` and `read status` can be named, each once.
+- **Decision.** The caller, its `change grants` on that tenant, the account and
+  the revision are checked in the transaction that makes the change. An account of
+  another tenant looks like a missing one.
+- **All or nothing.** Everything removed must be held and everything added must
+  not be. The tenant's revision advances and the new one is returned.
+- **Order.** A change that names an ingest permission uses the
+  [ordering above](#order-of-authority-changes-and-commits-m3-slice-6-internal) for
+  that signal. A request that is bound to fail is refused before it holds up any
+  commit.
+- **Stored batches.** Those already accepted stay deliverable. Revoking a
+  credential still holds its batches.
+
+| Result | When |
+| --- | --- |
+| `Denied` | Not the current owner token, or the owner is disabled |
+| `Invalid` | Nothing named, or a permission named twice |
+| `Missing` | No such tenant or account, or no `change grants` there |
+| `Conflict` | Stale revision, inexact change, or a disabled account |
+| `Unavailable` | A commit or another change is in the way, or the authority is unavailable. Repeating it with the same revision cannot apply it twice |
+
+**Before a route can expose this**, these need a decision:
+
+- *Who gets `change grants`*, for new tenants and on existing installations.
+- *Issuing by service name*, which grants the requested permissions again and so
+  would undo a withdrawal.
+- *Reading grants.* No route shows what an account holds, which an exact change
+  has to know.
+
 ## Revocation
 
 `revoke` sets `revoked_ns` (never deletes, idempotent: a retried revoke never
@@ -623,6 +661,10 @@ host fault injection, disk fill, real data or untrusted network exposure.
   changes nothing; bounded stall; successive changes do not overtake a waiting
   commit; one change at a time, without affecting revocation; restart. Turns under
   steady slow traffic are tested in `ingest-log/tests/revocation.rs`.
+- `grant_changes.rs` — withdrawal and return on each signal; an explicit grant
+  needed and given to nobody; tenant isolation; stale, inexact and concurrent
+  changes; policy moving on during the wait; rollback; restart; a checked batch
+  stays accepted (needs `failpoints`).
 - `intake.rs` — TEST-030 response meanings, unauthorized never stored,
   TEST-043 tenant-from-authority (not client attributes), partial success, JSON
   path.

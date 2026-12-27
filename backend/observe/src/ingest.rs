@@ -6,7 +6,9 @@
 use crate::{
     admission::Lane,
     api::api,
-    authority::{Action, Capture, CommitCheck, Grant, Key},
+    authority::{
+        AccountPermission, Action, Authority, Capture, CommitCheck, Grant, GrantChange, Key,
+    },
     capture::{self, RedactionConfig},
     otlp::{self, Limits},
     stored::{self, CaptureStatus, StoredBatch},
@@ -265,9 +267,10 @@ impl App {
     /// authorization decision there. If a commit in progress outlasts `wait`
     /// (normally [`ORDER_WAIT`], shared by both signals), another ordered change
     /// is in progress, or the authority is unavailable, the result is
-    /// `Unavailable`; in the first two cases `change` never ran. Locks are always taken in the order logs, spans, authority, and are
-    /// all released on return, so a caller that then holds batches does not wait
-    /// for a writer it is itself blocking.
+    /// `Unavailable`; in the first two cases `change` never ran. Locks are always
+    /// taken in the order logs, spans, authority, and are all released on return,
+    /// so a caller that then holds batches does not wait for a writer it is itself
+    /// blocking.
     ///
     /// [`Self::revoke_and_hold`] stays outside on purpose: it must work while a
     /// writer is stalled, and its hold catches a batch that slips in. Changes
@@ -276,7 +279,7 @@ impl App {
     /// This blocks its thread for the wait and the transaction: a route must run
     /// it in `spawn_blocking`, never on an async worker.
     ///
-    /// No route makes such a change yet; tests call this directly.
+    /// No route makes such a change yet; [`Self::change_grants`] and tests do.
     #[doc(hidden)]
     pub fn order_change<T>(
         &self,
@@ -303,6 +306,44 @@ impl App {
             ),
         };
         self.authority.write(change)
+    }
+
+    /// Change the grants of the service account with public id `account` in the
+    /// tenant with public id `tenant`, and return the tenant's new policy revision.
+    ///
+    /// The caller needs `change:grants` on that tenant, which nobody is given yet.
+    /// The caller, its grant, the tenant, the account and the expected revision are
+    /// checked in the transaction that makes the change. They are also checked
+    /// before it, so that a request bound to fail does not hold up commits.
+    ///
+    /// Batches already accepted are not affected. After `Unavailable` the change
+    /// was not made, unless the authority's own commit failed; repeating it is safe
+    /// because the expected revision is then stale.
+    ///
+    /// Blocks like [`Self::order_change`]. Not exposed by any route: issuing a
+    /// credential by service name still restores grants removed here.
+    #[doc(hidden)]
+    pub fn change_grants(
+        &self,
+        key: &Key,
+        tenant: &str,
+        account: &str,
+        change: &GrantChange,
+    ) -> Result<i64> {
+        self.authority
+            .read(|db| Authority::check_grant_change(db, key, tenant, account, change))?;
+        let apply = |db: &_| Authority::change_grants(db, key, tenant, account, change);
+        let affects = match (
+            change.names(AccountPermission::IngestLogs),
+            change.names(AccountPermission::IngestSpans),
+        ) {
+            (true, true) => Affects::Both,
+            (true, false) => Affects::Logs,
+            (false, true) => Affects::Spans,
+            // No commit depends on the right to read status.
+            (false, false) => return self.authority.write(apply),
+        };
+        self.order_change(affects, ORDER_WAIT, apply)
     }
 
     /// Revoke a credential across both signals: durably mark it revoked (the

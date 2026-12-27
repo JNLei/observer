@@ -47,6 +47,9 @@ Consequences of 1 and 3:
 - Issuing is separate from granting on the public-id routes: creating a service
   account or rotating a credential changes no grant. The P1 issue route still
   grants what it is asked for.
+- Changing grants needs its own grant, `change:grants`, and names the policy
+  revision it is based on. A stale revision changes nothing. It is stored but given
+  to nobody, and no route uses it yet.
 - Rotation overlaps (owner decision, 2026-12-26). The original credential stays
   valid until it is revoked explicitly, because revoking permanently holds its
   undelivered batches.
@@ -77,7 +80,17 @@ engine would add a component without removing one.
 
 ## Still open
 
-- Delegation, and policy changes through the management API.
+- Delegation.
+- Policy changes through the management API. Two owner decisions come first:
+  - *Who holds `change:grants`.* (a) The owner, for each tenant it creates and, on
+    upgrade, each tenant where it can still issue; (b) the owner, only through an
+    explicit local operator command; (c) new tenants as in (a), existing ones as in
+    (b). Recommended: (c), so an upgrade widens nobody's rights.
+  - *What issuing by service name does to an existing account.* (a) Keep granting
+    again, which undoes withdrawals; (b) grant only when it creates the account, and
+    refuse permissions the account lacks; (c) as (b), but issue the credential
+    without them. Recommended: (b). It breaks callers that add a permission by
+    issuing again.
 - Credential discovery: no route lists credentials, so one whose id was lost
   cannot be revoked through the API.
 - Audit of bootstrap and of credential rotation.
@@ -90,5 +103,5 @@ Storage engines stay with G2 ([ADR-025](ADR-025-g2-engine-decision.md)).
 ## Validation
 
 `backend/observe/tests/bootstrap.rs`, `principals.rs`, `authorization.rs`,
-`discovery.rs`, `service_accounts.rs`, `rotation.rs` and `commit_order.rs`,
-toward TEST-053, TEST-005 and TEST-006. None of the three is complete.
+`discovery.rs`, `service_accounts.rs`, `rotation.rs`, `commit_order.rs` and
+`grant_changes.rs`, toward TEST-053, TEST-005 and TEST-006. None of the three is complete.
