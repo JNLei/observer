@@ -95,12 +95,11 @@
 //!
 //! Each batch is attributed to a tenant and a credential. A [`CommitGuard`]
 //! is rechecked inside the group transaction immediately before COMMIT.
-//! [`SqliteLog::commit_barrier`] / [`SqliteLog::revoke_barrier`] expose the
-//! shared/exclusive lock discipline: the writer holds the read (shared) side
-//! across the recheck-and-commit, and I3's revocation holds the write
-//! (exclusive) side while it flips credential state, so once revocation
-//! returns no new batch from that credential can commit. Already-committed
-//! batches carry a [`BatchState`] (`Pending`/`Held`); retirement never drops
+//! The writer holds the shared side of a barrier across the recheck-and-commit.
+//! A change that must not fall between the two is made under the exclusive side
+//! ([`SqliteLog::exclude_commits`], bounded). Credential revocation does not
+//! need it: a batch that slips in is held by [`SqliteLog::hold_authority`],
+//! which the same writer runs later. Already-committed batches carry a [`BatchState`] (`Pending`/`Held`); retirement never drops
 //! held batches.
 //!
 //! # Failpoints

@@ -53,6 +53,19 @@ enum Signal {
     Spans,
 }
 
+/// The signals whose commit decisions an authority change can affect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Affects {
+    Logs,
+    Spans,
+    Both,
+}
+
+/// Longest wait of an [`App::order_change`] for commits in progress. Commits of
+/// the affected signals, for every tenant, can be delayed by this much plus the
+/// authority transaction itself.
+pub const ORDER_WAIT: Duration = Duration::from_millis(250);
+
 /// Decoded, validated, captured and redacted batch, ready to commit.
 struct Prepared {
     payload: Vec<u8>,
@@ -236,6 +249,52 @@ impl App {
                 .map_err(|_| Error::Internal)?;
         }
         Ok(())
+    }
+
+    /// Make an authority change that takes ingest rights away or changes capture,
+    /// so that on every affected signal each batch is checked and committed
+    /// wholly before it or is decided under it. **Such changes must go through
+    /// here**: without it one could commit between a batch's final check and the
+    /// batch's own commit, and return while that batch is still being accepted.
+    ///
+    /// `change` runs in one authority transaction and must make its own
+    /// authorization decision there. If a commit in progress outlasts `wait`
+    /// (normally [`ORDER_WAIT`], shared by both signals), or the authority is
+    /// unavailable, the result is `Unavailable`; in the first case `change` never
+    /// ran. Locks are always taken in the order logs, spans, authority, and are
+    /// all released on return, so a caller that then holds batches does not wait
+    /// for a writer it is itself blocking.
+    ///
+    /// [`Self::revoke_and_hold`] stays outside on purpose: it must work while a
+    /// writer is stalled, and its hold catches a batch that slips in. Changes
+    /// made by another process are not ordered.
+    ///
+    /// No route makes such a change yet; tests call this directly.
+    #[doc(hidden)]
+    pub fn order_change<T>(
+        &self,
+        affects: Affects,
+        wait: Duration,
+        change: impl FnOnce(&rusqlite::Connection) -> Result<T>,
+    ) -> Result<T> {
+        let deadline = std::time::Instant::now() + wait;
+        let _logs = match affects {
+            Affects::Spans => None,
+            _ => Some(
+                self.logs
+                    .exclude_commits(deadline)
+                    .ok_or(Error::Unavailable)?,
+            ),
+        };
+        let _spans = match affects {
+            Affects::Logs => None,
+            _ => Some(
+                self.spans
+                    .exclude_commits(deadline)
+                    .ok_or(Error::Unavailable)?,
+            ),
+        };
+        self.authority.write(change)
     }
 
     /// Revoke a credential across both signals: durably mark it revoked (the

@@ -11,8 +11,8 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{mpsc, Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{
     params, Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior,
@@ -427,6 +427,9 @@ struct Inner {
     /// Queued payload bytes currently in the command channel (soft bound).
     queued_bytes: AtomicU64,
     barrier: RwLock<()>,
+    /// Passed by the writer before it takes `barrier` for a group, and held while
+    /// waiting for the exclusive side, so a busy writer cannot starve that wait.
+    barrier_gate: Mutex<()>,
     group_max_requests: usize,
     group_max_bytes: usize,
     group_linger: Duration,
@@ -770,6 +773,7 @@ impl SqliteLog {
             faulted: AtomicBool::new(false),
             queued_bytes: AtomicU64::new(0),
             barrier: RwLock::new(()),
+            barrier_gate: Mutex::new(()),
             group_max_requests: options.group_max_requests.max(1),
             group_max_bytes: options.group_max_bytes.max(1),
             group_linger: options.group_linger,
@@ -873,14 +877,27 @@ impl SqliteLog {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Exclusive side of the commit/revoke lock. **Test-only I3 seam** (see
-    /// [`SqliteLog::commit_barrier`]): production revocation does not use it.
-    /// Delete in S7.
+    /// Exclusive side of the commit/revoke lock, waiting without bound.
+    /// **Test-only seam** to stall the writer; authority changes use
+    /// [`SqliteLog::exclude_commits`].
     pub fn revoke_barrier(&self) -> RwLockWriteGuard<'_, ()> {
         self.inner
             .barrier
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Keep every commit of this log out while the result is held: each group is
+    /// checked by the commit guard and committed either wholly before or wholly
+    /// after. `None` if a group in progress has not finished by `deadline`.
+    ///
+    /// New groups wait from the start of this call, so it delays all of this
+    /// log's commits, for every tenant, until `deadline` at most and then for as
+    /// long as the result is held. Drop it before waiting for the writer (e.g.
+    /// [`SqliteLog::hold_authority`]), which would otherwise never answer.
+    pub fn exclude_commits(&self, deadline: Instant) -> Option<RwLockWriteGuard<'_, ()>> {
+        let _gate = lock_by(deadline, || self.inner.barrier_gate.try_lock())?;
+        lock_by(deadline, || self.inner.barrier.try_write())
     }
 
     /// Mark batches for one credential up to `position` as held (`auth_hold =
@@ -1910,9 +1927,9 @@ fn writer_main(mut conn: Connection, rx: mpsc::Receiver<Command>, inner: Arc<Inn
             && group.len() < inner.group_max_requests
             && group_bytes < inner.group_max_bytes
         {
-            let deadline = std::time::Instant::now() + inner.group_linger;
+            let deadline = Instant::now() + inner.group_linger;
             loop {
-                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining == Duration::ZERO {
                     break;
                 }
@@ -2005,9 +2022,31 @@ fn wal_size(inner: &Inner) -> u64 {
         .unwrap_or(0)
 }
 
+/// Retry `attempt` until it gets its lock, but not past `deadline`.
+fn lock_by<G>(
+    deadline: Instant,
+    attempt: impl Fn() -> std::result::Result<G, TryLockError<G>>,
+) -> Option<G> {
+    loop {
+        match attempt() {
+            Ok(guard) => return Some(guard),
+            Err(TryLockError::Poisoned(e)) => return Some(e.into_inner()),
+            Err(TryLockError::WouldBlock) if Instant::now() >= deadline => return None,
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(1)),
+        }
+    }
+}
+
 fn commit_group(conn: &mut Connection, group: Vec<Command>, inner: &Arc<Inner>) {
-    // The shared/exclusive commit/revoke barrier spans both sub-transactions
-    // so I3 revocation stays atomic with respect to the whole group.
+    // The shared/exclusive commit/revoke barrier spans both sub-transactions,
+    // so an authority change made under the exclusive side cannot fall between
+    // the commit guard's check and COMMIT.
+    drop(
+        inner
+            .barrier_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+    );
     let _barrier = inner
         .barrier
         .read()
