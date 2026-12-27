@@ -444,7 +444,7 @@ fn many_hidden_tenants_do_not_hold_up_the_authority() {
     assert!(took < std::time::Duration::from_secs(1), "{took:?}");
 }
 
-/// Put `grants` back as format 2 had it: no discovery or policy grants, nor room
+/// Put `grants` back from format 5 as format 2 had it: no discovery or policy grants, nor room
 /// for them.
 const TO_FORMAT_2: &str = "
     DROP INDEX principals_page;
@@ -488,7 +488,7 @@ fn upgrade_adds_discovery_only_where_management_remains() {
     sql(
         &dir,
         &format!(
-            "{TO_FORMAT_2}
+            "{TO_FORMAT_5}{TO_FORMAT_2}
              DELETE FROM grants WHERE action='issue' AND {};
              DELETE FROM grants WHERE action='revoke' AND {};
              DELETE FROM grants WHERE resource='credentials' AND {};",
@@ -518,7 +518,7 @@ fn upgrade_adds_discovery_only_where_management_remains() {
     assert_eq!(version(&dir), 2);
 
     let (port, child) = serve_any_port(&dir);
-    assert_eq!(version(&dir), 5);
+    assert_eq!(version(&dir), 6);
     assert_eq!([kept, identities].map(|q| column(&dir, q)), before);
     let number = |line: &String| line.split(' ').nth(1).unwrap().parse::<i64>().unwrap();
     for (old, new) in old_revisions.iter().zip(column(&dir, revisions)) {

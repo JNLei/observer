@@ -232,7 +232,36 @@ pub fn gzip(data: &[u8]) -> Vec<u8> {
 // Provisioning
 // ---------------------------------------------------------------------------
 
-/// Turns a current authority back into format 3: no `change:grants`, nor room for
+/// Turns a current authority back into format 5: no agents, nor room for them, and
+/// names unique per tenant alone.
+pub const TO_FORMAT_5: &str = "
+    PRAGMA foreign_keys=OFF;
+    BEGIN;
+    CREATE TABLE kept AS SELECT * FROM principals WHERE kind<>'agent';
+    DROP TABLE principals;
+    CREATE TABLE principals (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        public_id TEXT NOT NULL UNIQUE,
+        kind TEXT NOT NULL CHECK(kind IN ('human','service_account')),
+        tenant_id INTEGER REFERENCES tenants(id),
+        name TEXT NOT NULL,
+        first_owner INTEGER NOT NULL DEFAULT 0 CHECK(first_owner IN (0,1)),
+        disabled_at INTEGER,
+        CHECK((kind='human') = (tenant_id IS NULL)),
+        CHECK(first_owner=0 OR kind='human'),
+        UNIQUE(tenant_id, name)
+    );
+    INSERT INTO principals SELECT * FROM kept;
+    DROP TABLE kept;
+    CREATE UNIQUE INDEX principals_first_owner ON principals(first_owner) WHERE first_owner=1;
+    CREATE INDEX principals_page ON principals(tenant_id, public_id);
+    CREATE TRIGGER policy_principal AFTER UPDATE ON principals WHEN NEW.tenant_id IS NOT NULL
+        BEGIN UPDATE tenants SET policy_version=policy_version+1 WHERE id=NEW.tenant_id; END;
+    PRAGMA user_version=5;
+    COMMIT;
+    PRAGMA foreign_keys=ON;";
+
+/// Turns a format 5 authority back into format 3: no `change:grants`, nor room for
 /// it, and no audit.
 pub const TO_FORMAT_3: &str = "
     DROP TABLE grant_audit;

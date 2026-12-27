@@ -23,9 +23,13 @@ SQLite authority, numeric tenant keys in the ingest logs, and a bootstrap ticket
 Consequences of 2 for the data model:
 
 - The first owner is an installation-wide human principal that survives owner
-  recovery. Other humans, agents and delegation are not modelled yet.
+  recovery. Other humans and delegation are not modelled yet.
 - A service account belongs to exactly one tenant. Credentials act for it, so
   rotating a credential does not change who acted.
+- An agent also belongs to exactly one tenant. Names are unique per tenant and kind,
+  and every decision names the kind it expects, so an agent is never taken for a
+  service account. So far agents are inert: they have no route, credential, grant or
+  delegation.
 
 Consequences of 1 and 3:
 
@@ -93,7 +97,8 @@ engine would add a component without removing one.
 
 ## Still open
 
-- Delegation, and changes to the owner's own grants.
+- Who may create agents, how they authenticate, and delegation to them.
+- Changes to the owner's own grants.
 - Whether issuing should refuse an account that lacks `read:status`. It cannot be
   requested, so for now issuing succeeds and the credential cannot read status.
 - Reading the audit through the API, and how long to keep it.
@@ -111,5 +116,5 @@ Storage engines stay with G2 ([ADR-025](ADR-025-g2-engine-decision.md)).
 
 `backend/observe/tests/bootstrap.rs`, `principals.rs`, `authorization.rs`,
 `discovery.rs`, `service_accounts.rs`, `rotation.rs`, `commit_order.rs`,
-`grant_changes.rs` and `policy_api.rs`, toward TEST-053, TEST-005 and TEST-006. None
-of the three is complete.
+`grant_changes.rs`, `policy_api.rs` and `agents.rs`, toward TEST-053, TEST-005 and
+TEST-006. None of the three is complete.

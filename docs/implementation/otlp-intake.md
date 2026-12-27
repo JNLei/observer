@@ -237,6 +237,7 @@ current routes still address tenants by it and it stays unique.
 | --- | --- | --- |
 | Human, the first owner | Installation | The first successful bootstrap, in the same transaction that consumes the ticket. Recovery replaces its token, not the principal |
 | Service account | One tenant | [Its own route](#creating-service-accounts-and-rotating-credentials-m3-slice-5), or the first credential issued for a `service` in that tenant. Later credentials for the same tenant and service share it |
+| Agent | One tenant | Nothing yet; see [agents](#agents-m3-slice-8-internal) |
 
 Replies gain fields and lose none: bootstrap and credential issue return
 `principal`, tenant creation returns `id`.
@@ -282,8 +283,8 @@ and one kind of resource. Without it the request is refused.
 
 Limits: grants bind kinds of resource, not single credentials. No route
 yet disables a principal, changes the owner's grants or changes the capture policy;
-the rules for those states are enforced and tested on the database directly. Environments,
-agents and delegation are not modelled.
+the rules for those states are enforced and tested on the database directly. Environments
+and delegation are not modelled, and agents are only identities.
 
 ## Listing tenants and service accounts (M3 slice 4)
 
@@ -448,6 +449,10 @@ withdrawn grants back. The format number goes from 3 to 5, because an unreleased
 build used 4. Going back means restoring the backup, with the limits described under
 [Restoring a backup](#first-owner-bootstrap-and-recovery-m3-slice-1-spec-26-s12).
 This binary likewise refuses a newer format, before opening the logs.
+
+**Format 6 is not released yet.** It only makes room for
+[agents](#agents-m3-slice-8-internal) and changes no row, right or revision, but it
+is as final as the others: binaries up to slice 7 refuse it.
 
 ## Admission order (spec §27.2)
 
@@ -674,6 +679,36 @@ Limits: refused requests, issued and rotated credentials and bootstrap are not
 audited, and audit records are never removed. The owner's own grants and the
 grants of a disabled account cannot be changed here.
 
+## Agents (M3 slice 8, internal)
+
+An agent is a principal of one tenant with its own public id and name, like a
+service account. **It is only an identity.** No route or command creates, lists or
+changes one, no credential can act for it, nothing grants it anything, and nobody
+can delegate to it. `Authority::create_agent` and `Authority::agent` exist for tests
+and later slices. They make no authorization decision, so no route may call them as
+they are.
+
+- **Names** are unique per tenant and kind, so an agent and a service account may
+  share one. Creating the same agent again is a conflict and changes nothing.
+- **Existing routes see service accounts only.** An agent is not listed, its public
+  id looks like a missing account to the grant routes, and issuing by service name
+  uses or creates the service account, whatever agents exist.
+- **Existing credentials cannot reach one.** A credential works only for a service
+  account. If the database were edited to bind one to an agent, or to give an agent
+  grants, it would still be refused.
+- **Revision.** Creating or disabling an agent advances the tenant's policy
+  revision, as for a service account, so a grant change based on an older revision
+  has to be repeated.
+
+**Before a release.** Storing agents needs authority format 6, a one-way
+[upgrade](#authority-upgrade-and-rollback) that by itself gives an operator nothing.
+Ship it together with the first usable agent function:
+
+- Do not run this build on an installation that must be able to go back.
+- If that function needs more schema, add it to the 5 to 6 step while no
+  installation has format 6. Once any has, or if a build that accepts 6 could
+  mishandle the new state, take the next number instead, as slice 7 did with 4.
+
 ## Revocation
 
 `revoke` sets `revoked_ns` (never deletes, idempotent: a retried revoke never
@@ -748,6 +783,9 @@ host fault injection, disk fill, real data or untrusted network exposure.
 - `policy_api.rs` — the grant routes and the operator command: default and opt-in
   rights, upgrade from format 3, identical refusals, issuing by name, audit records
   and their atomicity, withdrawal under traffic with competing owners.
+- `agents.rs` — durable identity, tenant and kind isolation, same labels, refusal
+  through edited credentials and grants, and the format 5 to 6 upgrade: every row,
+  reference and rule kept, all or nothing.
 - `intake.rs` — TEST-030 response meanings, unauthorized never stored,
   TEST-043 tenant-from-authority (not client attributes), partial success, JSON
   path.

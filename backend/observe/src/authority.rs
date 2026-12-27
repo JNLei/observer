@@ -16,8 +16,9 @@
 //! Identity model (M3, ADR-026): tenants and principals have an immutable
 //! numeric key, a random opaque public id and a name that is only a label.
 //! Numeric tenant keys scope the ingest logs and never change. A principal is
-//! an installation-wide human (so far only the first owner) or a service
-//! account belonging to one tenant; every credential acts for a service account.
+//! an installation-wide human (so far only the first owner), or a service account
+//! or agent belonging to one tenant; every credential acts for a service account.
+//! Agents are only identities so far: nothing can act as one or grant it anything.
 //!
 //! Decisions: each needs an explicit grant binding principal, tenant, action and
 //! resource, read together with the current credential and principal state in one
@@ -364,6 +365,16 @@ pub(crate) struct CreatedServiceAccount {
     pub policy_revision: i64,
 }
 
+/// An agent's identity. It carries no right.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Agent {
+    /// Opaque public id.
+    pub id: String,
+    /// Label, unique among the tenant's agents.
+    pub name: String,
+    pub disabled: bool,
+}
+
 /// Whether `s` has the form of a public id: 32 lowercase hex digits.
 pub(crate) fn public_id_ok(s: &str) -> bool {
     s.len() == 32 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
@@ -396,7 +407,7 @@ CREATE TABLE IF NOT EXISTS credentials (
 "#;
 
 /// Authority format, in `PRAGMA user_version`. A newer one is refused.
-const FORMAT: i64 = 5;
+const FORMAT: i64 = 6;
 
 /// Format 0 to 1: identities. A P1 binary could still write to format 1, so its
 /// rows may lack them until [`BACKFILL`].
@@ -595,6 +606,41 @@ CREATE TRIGGER grant_audit_unchanged BEFORE UPDATE ON grant_audit
 PRAGMA user_version=5;
 "#;
 
+/// Format 5 to 6: agents, and names unique per tenant and kind, so that an agent
+/// and a service account may share one. No row changes.
+///
+/// SQLite can change neither constraint in place, and other tables refer to this
+/// one. So their foreign keys are checked at COMMIT instead, and the rows go back
+/// into a table of the same name, which settles them. Dropping the old table fires
+/// no trigger. Older binaries tell principals apart by name alone and are stopped.
+///
+/// Not released yet: see "Agents" in `docs/implementation/otlp-intake.md`.
+const UPGRADE_6: &str = r#"
+PRAGMA defer_foreign_keys=ON;
+CREATE TABLE principals_old AS SELECT * FROM principals;
+DROP TABLE principals;
+CREATE TABLE principals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    public_id TEXT NOT NULL UNIQUE,
+    kind TEXT NOT NULL CHECK(kind IN ('human','service_account','agent')),
+    tenant_id INTEGER REFERENCES tenants(id),
+    name TEXT NOT NULL,
+    first_owner INTEGER NOT NULL DEFAULT 0 CHECK(first_owner IN (0,1)),
+    disabled_at INTEGER,
+    CHECK((kind='human') = (tenant_id IS NULL)),
+    CHECK(first_owner=0 OR kind='human'),
+    UNIQUE(tenant_id, kind, name)
+);
+INSERT INTO principals(id,public_id,kind,tenant_id,name,first_owner,disabled_at)
+    SELECT id,public_id,kind,tenant_id,name,first_owner,disabled_at FROM principals_old;
+DROP TABLE principals_old;
+CREATE UNIQUE INDEX principals_first_owner ON principals(first_owner) WHERE first_owner=1;
+CREATE INDEX principals_page ON principals(tenant_id, kind, public_id);
+CREATE TRIGGER policy_principal AFTER UPDATE ON principals WHEN NEW.tenant_id IS NOT NULL
+    BEGIN UPDATE tenants SET policy_version=policy_version+1 WHERE id=NEW.tenant_id; END;
+PRAGMA user_version=6;
+"#;
+
 fn format(db: &Connection) -> Result<i64> {
     Ok(db.query_row("PRAGMA user_version", [], |r| r.get(0))?)
 }
@@ -619,6 +665,9 @@ fn upgrade(tx: &Transaction<'_>) -> Result<()> {
     }
     if from < 5 {
         tx.execute_batch(UPGRADE_5)?;
+    }
+    if from < 6 {
+        tx.execute_batch(UPGRADE_6)?;
     }
     Ok(())
 }
@@ -1142,19 +1191,13 @@ impl Authority {
             let id = random_hex::<16>()?;
             let created = db.execute(
                 "INSERT INTO principals(public_id,kind,tenant_id,name)
-                 VALUES(?1,'service_account',?2,?3) ON CONFLICT(tenant_id,name) DO NOTHING",
+                 VALUES(?1,'service_account',?2,?3) ON CONFLICT(tenant_id,kind,name) DO NOTHING",
                 params![id, tenant, spec.name],
             )?;
             if created == 0 {
                 return Err(Error::Conflict);
             }
-            // The triggers cover a new principal only through its credential.
-            let policy_revision = db.query_row(
-                "UPDATE tenants SET policy_version=policy_version+1 WHERE id=?1
-                 RETURNING policy_version",
-                [tenant],
-                |r| r.get(0),
-            )?;
+            let policy_revision = Self::advance(db, tenant)?;
             Ok(CreatedServiceAccount {
                 account: ServiceAccountEntry {
                     id,
@@ -1163,6 +1206,76 @@ impl Authority {
                 },
                 policy_revision,
             })
+        })
+    }
+
+    /// Advance a tenant's policy revision for a new principal. The triggers cover
+    /// one only through its credential.
+    fn advance(db: &Connection, tenant: i64) -> Result<i64> {
+        Ok(db.query_row(
+            "UPDATE tenants SET policy_version=policy_version+1 WHERE id=?1
+             RETURNING policy_version",
+            [tenant],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Create an agent in the tenant with public id `tenant`. It is an identity
+    /// only: no credential can act for it and nothing grants it anything.
+    ///
+    /// Makes no authorization decision, so no route may call it: who may create
+    /// agents is not decided.
+    #[doc(hidden)]
+    pub fn create_agent(&self, tenant: &str, name: &str) -> Result<Agent> {
+        if !name_ok(name) {
+            return Err(Error::Invalid);
+        }
+        self.write(|db| {
+            let tenant: i64 = db
+                .query_row("SELECT id FROM tenants WHERE public_id=?1", [tenant], |r| {
+                    r.get(0)
+                })
+                .optional()?
+                .ok_or(Error::Missing)?;
+            let id = random_hex::<16>()?;
+            let created = db.execute(
+                "INSERT INTO principals(public_id,kind,tenant_id,name)
+                 VALUES(?1,'agent',?2,?3) ON CONFLICT(tenant_id,kind,name) DO NOTHING",
+                params![id, tenant, name],
+            )?;
+            if created == 0 {
+                return Err(Error::Conflict);
+            }
+            Self::advance(db, tenant)?;
+            Ok(Agent {
+                id,
+                name: name.to_owned(),
+                disabled: false,
+            })
+        })
+    }
+
+    /// The agent with public id `agent` in the tenant with public id `tenant`.
+    /// Principals of another tenant or kind look like missing ones. Makes no
+    /// authorization decision either.
+    #[doc(hidden)]
+    pub fn agent(&self, tenant: &str, agent: &str) -> Result<Agent> {
+        self.read(|db| {
+            db.query_row(
+                "SELECT p.public_id, p.name, p.disabled_at IS NOT NULL
+                 FROM principals p JOIN tenants t ON t.id=p.tenant_id
+                 WHERE t.public_id=?1 AND p.public_id=?2 AND p.kind='agent'",
+                params![tenant, agent],
+                |r| {
+                    Ok(Agent {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        disabled: r.get(2)?,
+                    })
+                },
+            )
+            .optional()?
+            .ok_or(Error::Missing)
         })
     }
 
@@ -1453,12 +1566,12 @@ impl Authority {
         let tenant_id = Self::managed_tenant(&tx, manager, tenant, Permission::IssueCredential)?;
         let created = tx.execute(
             "INSERT INTO principals(public_id,kind,tenant_id,name)
-             VALUES(?1,'service_account',?2,?3) ON CONFLICT(tenant_id,name) DO NOTHING",
+             VALUES(?1,'service_account',?2,?3) ON CONFLICT(tenant_id,kind,name) DO NOTHING",
             params![random_hex::<16>()?, tenant_id, spec.service],
         )? == 1;
         let (principal_id, principal, disabled): (i64, String, bool) = tx.query_row(
             "SELECT id,public_id,disabled_at IS NOT NULL FROM principals
-             WHERE tenant_id=?1 AND name=?2",
+             WHERE tenant_id=?1 AND kind='service_account' AND name=?2",
             params![tenant_id, spec.service],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
