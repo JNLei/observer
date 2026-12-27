@@ -1,6 +1,6 @@
-//! Changing a service account's grants (M3, ADR-026), through the internal
-//! `App::change_grants`. No route calls it and nobody is given `change:grants`,
-//! so the tests write that grant to the authority database themselves.
+//! Changing a service account's grants (M3, ADR-026) through `App::change_grants`:
+//! decisions, order against commits, and failures. The routes, the operator
+//! command and the audit are in `policy_api.rs`.
 
 mod common;
 
@@ -13,8 +13,6 @@ use observer_observe::{Action, Config, CredentialConfig, Error, Key, TenantConfi
 use std::path::Path;
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
-
-const OWNER: &str = "(SELECT id FROM principals WHERE first_owner=1)";
 
 fn sql(dir: &Path, statement: &str) {
     let db = rusqlite::Connection::open(dir.join("authority.sqlite")).unwrap();
@@ -39,18 +37,9 @@ fn state(dir: &Path) -> Vec<String> {
          UNION ALL SELECT 'principal '||id||' '||COALESCE(disabled_at,'-') FROM principals
          UNION ALL SELECT 'credential '||id||' '||COALESCE(revoked_ns,'-')||ingest_logs
              ||ingest_spans FROM credentials
+         UNION ALL SELECT 'audit '||id FROM grant_audit
          ORDER BY 1",
     )
-}
-
-fn allow(dir: &Path, tenant: &str) {
-    sql(
-        dir,
-        &format!(
-            "INSERT INTO grants(principal_id,tenant_id,action,resource)
-             SELECT {OWNER},id,'change','grants' FROM tenants WHERE name='{tenant}'"
-        ),
-    );
 }
 
 struct Fixture {
@@ -62,11 +51,9 @@ struct Fixture {
 }
 
 /// Tenant alpha with service account `svc`, which holds all three permissions.
-/// The owner also gets `change:grants`, which a real installation gives nobody.
 fn fixture() -> Fixture {
     let dir = TempDir::new();
     let p = provision(&dir.0, Capture::Full);
-    allow(&dir.0, "alpha");
     Fixture {
         owner: Key::from_token(&p.owner_token).unwrap(),
         tenant: tenant_id(&dir.0, "alpha"),
@@ -252,6 +239,11 @@ fn only_an_explicit_grant_reaches_a_tenants_own_accounts() {
         permissions: vec![Action::IngestLogs, Action::IngestSpans],
     };
     auth.issue(&f.owner, "bravo", spec()).unwrap();
+    sql(
+        dir,
+        "DELETE FROM grants WHERE action='change'
+             AND tenant_id=(SELECT id FROM tenants WHERE name='bravo')",
+    );
     let (bravo, other) = (tenant_id(dir, "bravo"), account_id(dir, "bravo"));
     let owner = column(dir, "SELECT public_id FROM principals WHERE first_owner=1").remove(0);
     let bravo_revision = "SELECT ''||policy_version FROM tenants WHERE name='bravo'";
@@ -266,7 +258,7 @@ fn only_an_explicit_grant_reaches_a_tenants_own_accounts() {
             change(revision, &[], &[ReadStatus]),
         ] {
             for (tenant, account) in [
-                // The creator of bravo manages it, but was not given this.
+                // The creator of bravo manages it, but no longer has this.
                 (&bravo, &other),
                 (&nothing, &other),
                 // Another tenant's account, a human, and no account at all.
@@ -541,57 +533,4 @@ fn a_change_does_not_overtake_a_checked_batch() {
         let refused = lane(&app, spans).append(f.batch(&app)).unwrap_err();
         assert_eq!(refused.kind, ErrorKind::Rejected);
     }
-}
-
-/// Upgrading makes room for `change:grants` and gives it to nobody, nor does
-/// anything else an operator or the owner can do.
-#[test]
-fn nobody_is_given_the_right_to_change_grants() {
-    let dir = TempDir::new();
-    let p = provision(&dir.0, Capture::Full);
-    let owner = Key::from_token(&p.owner_token).unwrap();
-    // Back to format 3, which cannot store it.
-    sql(
-        &dir.0,
-        "PRAGMA writable_schema=ON;
-         UPDATE sqlite_master SET sql=replace(sql,',''change:grants''','') WHERE name='grants';
-         PRAGMA writable_schema=RESET;
-         PRAGMA user_version=3;",
-    );
-    let insert = format!(
-        "INSERT INTO grants(principal_id,tenant_id,action,resource)
-         VALUES({OWNER},1,'change','grants')"
-    );
-    let old = rusqlite::Connection::open(dir.0.join("authority.sqlite")).unwrap();
-    assert!(old.execute_batch(&insert).is_err());
-    drop(old);
-    let before = state(&dir.0);
-
-    let app = App::open(&dir.0, Config::default()).unwrap();
-    assert_eq!(
-        column(&dir.0, "SELECT ''||user_version FROM pragma_user_version"),
-        ["4"]
-    );
-    assert_eq!(state(&dir.0), before);
-    let given = "SELECT ''||count(*) FROM grants WHERE action='change'";
-    assert_eq!(column(&dir.0, given), ["0"]);
-    let (tenant, account) = (tenant_id(&dir.0, "alpha"), account_id(&dir.0, "alpha"));
-    let revision = |dir: &Path| -> i64 {
-        column(dir, "SELECT ''||policy_version FROM tenants")[0]
-            .parse()
-            .unwrap()
-    };
-    let wanted = change(revision(&dir.0), &[], &[IngestLogs]);
-    let refused = app.change_grants(&owner, &tenant, &account, &wanted);
-    assert_eq!(refused, Err(Error::Missing));
-
-    // The rebuilt table still counts, and still refuses updates.
-    allow(&dir.0, "alpha");
-    let now = revision(&dir.0);
-    assert!(now > wanted.expected_revision);
-    let wanted = change(now, &[], &[IngestLogs]);
-    let changed = app.change_grants(&owner, &tenant, &account, &wanted);
-    assert_eq!(changed, Ok(now + 1));
-    let db = rusqlite::Connection::open(dir.0.join("authority.sqlite")).unwrap();
-    assert!(db.execute("UPDATE grants SET tenant_id=1", []).is_err());
 }

@@ -279,7 +279,7 @@ impl App {
     /// This blocks its thread for the wait and the transaction: a route must run
     /// it in `spawn_blocking`, never on an async worker.
     ///
-    /// No route makes such a change yet; [`Self::change_grants`] and tests do.
+    /// So far only [`Self::change_grants`] makes such a change.
     #[doc(hidden)]
     pub fn order_change<T>(
         &self,
@@ -311,8 +311,7 @@ impl App {
     /// Change the grants of the service account with public id `account` in the
     /// tenant with public id `tenant`, and return the tenant's new policy revision.
     ///
-    /// The caller needs `change:grants` on that tenant, which nobody is given yet.
-    /// The caller, its grant, the tenant, the account and the expected revision are
+    /// The caller needs `change:grants` on that tenant. The caller, its grant, the tenant, the account and the expected revision are
     /// checked in the transaction that makes the change. They are also checked
     /// before it, so that a request bound to fail does not hold up commits.
     ///
@@ -320,9 +319,7 @@ impl App {
     /// was not made, unless the authority's own commit failed; repeating it is safe
     /// because the expected revision is then stale.
     ///
-    /// Blocks like [`Self::order_change`]. Not exposed by any route: issuing a
-    /// credential by service name still restores grants removed here.
-    #[doc(hidden)]
+    /// Blocks like [`Self::order_change`].
     pub fn change_grants(
         &self,
         key: &Key,
@@ -331,7 +328,7 @@ impl App {
         change: &GrantChange,
     ) -> Result<i64> {
         self.authority
-            .read(|db| Authority::check_grant_change(db, key, tenant, account, change))?;
+            .check_grant_change(key, tenant, account, change)?;
         let apply = |db: &_| Authority::change_grants(db, key, tenant, account, change);
         let affects = match (
             change.names(AccountPermission::IngestLogs),

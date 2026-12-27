@@ -250,12 +250,12 @@ and one kind of resource. Without it the request is refused.
 
 | Grant | Tenant | Held by |
 | --- | --- | --- |
-| ingest logs, ingest spans | Its own | A service account, for the permissions its credentials were issued with |
-| read status | Its own | Every service account with a credential, as in P1 |
+| ingest logs, ingest spans | Its own | A service account, from its first credential or an explicit [change](#changing-a-service-accounts-grants-m3-slice-7) |
+| read status | Its own | A service account, likewise. The first credential brings it without being asked |
 | issue, revoke credentials | Each tenant separately | The owner who created the tenant |
 | create tenants | Installation | The first owner |
 | discover tenant, discover service accounts | Each tenant separately | The owner who created the tenant; see [listing](#listing-tenants-and-service-accounts-m3-slice-4) |
-| change grants | Each tenant separately | Nobody yet; see [changing grants](#changing-a-service-accounts-grants-m3-slice-7-internal) |
+| change grants | Each tenant separately | The owner who created the tenant; on older tenants, only after the [operator command](#changing-a-service-accounts-grants-m3-slice-7) |
 
 - **Credential scope.** A credential can use only the permissions it was issued
   with, even if its service account holds more through another credential.
@@ -280,9 +280,9 @@ and one kind of resource. Without it the request is refused.
   account are held, not sent. Removing only a grant does not affect batches
   already accepted under it.
 
-Limits: grants bind kinds of resource, not single credentials. No route yet
-changes grants, disables a principal or changes the capture policy; the rules for
-those states are enforced and tested on the database directly. Environments,
+Limits: grants bind kinds of resource, not single credentials. No route
+yet disables a principal, changes the owner's grants or changes the capture policy;
+the rules for those states are enforced and tested on the database directly. Environments,
 agents and delegation are not modelled.
 
 ## Listing tenants and service accounts (M3 slice 4)
@@ -360,8 +360,9 @@ $ curl -X POST -H "Authorization: Bearer $OWNER" \
 ```
 
 **Creation grants nothing.** A new account has no grant and no credential.
-Issuing a credential by tenant and service name, as before, gives it both. The
-name follows the same rules as `service`, is unique in the tenant and cannot be
+[Add grants](#changing-a-service-accounts-grants-m3-slice-7), then issue a
+credential by tenant and service name; before that, issuing returns `409`. The name
+follows the same rules as `service`, is unique in the tenant and cannot be
 changed.
 
 **Rotation adds a replacement and ends nothing.** The replacement acts for the
@@ -393,8 +394,7 @@ switched, or at once if an interruption is acceptable.
 
 - *Rotation:* the original still works, so rotate it again. The first replacement
   may exist, unused. Its id was in the lost reply and no route lists credentials,
-  so it cannot be revoked through the API. Do not issue by service name instead:
-  that grants the requested permissions again, including withdrawn ones.
+  so it cannot be revoked through the API.
 - *Creation:* a repeat returns `409` if the first one succeeded. Find the id by
   [listing](#listing-tenants-and-service-accounts-m3-slice-4).
 
@@ -431,10 +431,21 @@ grants: any of them shows the tenant, and `issue credentials` also shows its
 service accounts. Withdrawn access is not given back by the upgrade, a restart
 or owner recovery.
 
+**After upgrading to slice 7:**
+
+1. Nobody can change grants in existing tenants yet. For each tenant where the
+   owner should, run
+   [`allow-grant-changes`](#changing-a-service-accounts-grants-m3-slice-7).
+2. Change anything that adds a permission by issuing again for an existing service:
+   it now gets `409`. Add the grant first, then issue. The same goes for service
+   accounts created without a credential.
+3. Take the new backup after the last of these, or repeat them after a restore.
+
 **There is no rollback in place.** Older binaries cannot enforce grants, so
 their `serve` and `recover-owner` fail on an upgraded authority and leave it
-unchanged. This includes every binary before slice 7, even though the only thing it
-cannot store is a grant that nobody holds yet. Going back means restoring the backup, with the limits described under
+unchanged. This includes every binary before slice 7: its issue route would give
+withdrawn grants back. The format number goes from 3 to 5, because an unreleased
+build used 4. Going back means restoring the backup, with the limits described under
 [Restoring a backup](#first-owner-bootstrap-and-recovery-m3-slice-1-spec-26-s12).
 This binary likewise refuses a newer format, before opening the logs.
 
@@ -517,7 +528,8 @@ A batch is checked for the last time just before its log commits. A change that
 withdraws a grant, disables an account or alters capture must not take effect
 between those two steps, or it could return while a batch it forbids is still
 being accepted. `App::order_change` is the one internal function for such
-changes. **No route makes one yet; later routes must use it.**
+changes. [Changing grants](#changing-a-service-accounts-grants-m3-slice-7) uses it;
+any later route that makes such a change must too.
 
 1. Let a commit that is already waiting go first. Then wait until none is in
    progress on the affected signals, logs before spans, and keep new ones out.
@@ -546,8 +558,8 @@ change lets a waiting group of commits go first. A commit waits for the change i
 progress and for at most one more, if its group had already formed when it
 arrived.
 
-`App::order_change` blocks its thread for that time. A route must run it off the
-async workers (`spawn_blocking`).
+`App::order_change` blocks its thread for that time, so routes run it off the async
+workers (`spawn_blocking`).
 
 **Credential revocation is deliberately not part of this.** `DELETE` must work
 while a writer is stalled, so it takes effect at once. A batch that slips in is
@@ -556,42 +568,109 @@ held before `DELETE` returns, or at the next start, and is never delivered.
 Limits: only changes made inside the server process are ordered, not direct edits
 of the database. 250 ms is a default, not a production revocation time (G6).
 
-## Changing a service account's grants (M3 slice 7, internal)
+## Changing a service account's grants (M3 slice 7)
 
-`App::change_grants` adds and removes grants of one service account. **No route
-or command calls it, and nobody holds the `change grants` permission it needs**,
-so an installation behaves as before.
+Both routes take the owner token and need `change grants` on that tenant, also to
+read.
 
-- **Input.** The owner token, the public ids of the tenant and the account, the
-  policy revision the change is based on, and what to add and remove. Only
-  `ingest logs`, `ingest spans` and `read status` can be named, each once.
-- **Decision.** The caller, its `change grants` on that tenant, the account and
-  the revision are checked in the transaction that makes the change. An account of
-  another tenant looks like a missing one.
-- **All or nothing.** Everything removed must be held and everything added must
-  not be. The tenant's revision advances and the new one is returned.
-- **Order.** A change that names an ingest permission uses the
-  [ordering above](#order-of-authority-changes-and-commits-m3-slice-6-internal) for
-  that signal. A request that is bound to fail is refused before it holds up any
-  commit.
-- **Stored batches.** Those already accepted stay deliverable. Revoking a
-  credential still holds its batches.
+| Route | Body | `200` reply |
+| --- | --- | --- |
+| `GET /api/v1/tenant-ids/{id}/service-accounts/{account}/grants` | None | `grants`, `state`, `policy_revision` |
+| `POST` on the same path | `expected_revision`, and `add`, `remove` or both | The new `policy_revision` |
 
-| Result | When |
+```
+$ GRANTS=http://127.0.0.1:4318/api/v1/tenant-ids/03c2…/service-accounts/5e90…/grants
+$ curl -H "Authorization: Bearer $OWNER" $GRANTS
+{"grants":["ingest_logs","ingest_spans","read_status"],"policy_revision":9,"state":"active"}
+
+$ curl -H "Authorization: Bearer $OWNER" -H "Content-Type: application/json" \
+    -d '{"expected_revision":9,"remove":["ingest_logs"]}' $GRANTS
+{"policy_revision":10}
+```
+
+**Who may.** The owner gets `change grants` with each tenant it creates. Tenants
+that existed before the upgrade need the local operator, once per tenant:
+
+```
+$ observer-observe allow-grant-changes STATE_DIR TENANT_ID
+ALLOWED
+```
+
+`TENANT_ID` is the public id shown by
+[listing](#listing-tenants-and-service-accounts-m3-slice-4). As with owner
+recovery, whoever can open the private state directory may do this, and it works
+beside a running server. An authority in an older format is upgraded first, which
+needs the server stopped. Repeating the command prints `ALREADY ALLOWED` and
+changes and records nothing. It is refused while the owner is disabled or not yet
+created. Neither a restart, `init` nor `recover-owner` gives the right or takes it
+away, and no command withdraws it.
+
+**A change is exact.** Only `ingest_logs`, `ingest_spans` and `read_status` can be
+named, each once. Everything removed must be held and everything added must not be;
+otherwise nothing changes. `expected_revision` is the tenant's current
+`policy_revision`, so any other change in the tenant makes it stale. Use the
+returned value for the next change: it can grow by more than one.
+
+**Effect.** It applies to every credential of the account, each within the
+permissions it was issued with. So giving a right back also revives older
+credentials that were issued with it and never revoked. A change that names an
+ingest permission is [ordered against commits](#order-of-authority-changes-and-commits-m3-slice-6-internal)
+of that signal: once it returns, nothing the withdrawn right would have allowed is
+accepted. Batches accepted before stay deliverable; revoking a credential still
+holds its batches.
+
+**Issuing by service name** (`POST /api/v1/tenants/{name}/credentials`) no longer
+gives rights to an existing account:
+
+| Account | Result |
 | --- | --- |
-| `Denied` | Not the current owner token, or the owner is disabled |
-| `Invalid` | Nothing named, or a permission named twice |
-| `Missing` | No such tenant or account, or no `change grants` there |
-| `Conflict` | Stale revision, inexact change, or a disabled account |
-| `Unavailable` | A commit or another change is in the way, or the authority is unavailable. Repeating it with the same revision cannot apply it twice |
+| Does not exist | Created, and granted the requested permissions and `read_status`, as before |
+| Holds every requested permission | `201`; no grant changes |
+| Lacks any of them | `409`; nothing is issued. Add the missing ones here first |
 
-**Before a route can expose this**, these need a decision:
+- The `409` also applies to an account made by
+  [creating it](#creating-service-accounts-and-rotating-credentials-m3-slice-5),
+  which holds nothing, and to one whose credentials had all been revoked before the
+  upgrade to grants.
+- `read_status` cannot be requested when issuing, so lacking it never refuses the
+  request and is never repaired by it. The new credential then gets `403` from
+  `GET /v1/status` until `read_status` is added here. An account that is only given
+  ingest permissions here also has no status access.
 
-- *Who gets `change grants`*, for new tenants and on existing installations.
-- *Issuing by service name*, which grants the requested permissions again and so
-  would undo a withdrawal.
-- *Reading grants.* No route shows what an account holds, which an exact change
-  has to know.
+**Audit.** Each grant added or removed is recorded in `authority.sqlite`, table
+`grant_audit`, in the same transaction; if it cannot be recorded, nothing changes.
+This covers these routes, the operator command, and the grants made when a tenant
+or an account is created. A record holds the time, the source, the acting principal
+(none for the operator), the tenant, the principal whose grant changed, the grant
+and the resulting revision, by internal key. It holds no token, digest or name.
+Records cannot be updated or deleted through the database's own rules, though
+whoever controls the file can. No route returns them; the operator can read them:
+
+```
+$ sqlite3 -readonly STATE_DIR/authority.sqlite "SELECT a.at_ns, a.source,
+    b.public_id AS actor, t.public_id AS tenant, p.public_id AS principal,
+    a.change, a.action, a.resource, a.policy_revision
+  FROM grant_audit a JOIN tenants t ON t.id=a.tenant_id
+  JOIN principals p ON p.id=a.principal_id
+  LEFT JOIN principals b ON b.id=a.actor_id ORDER BY a.id"
+```
+
+| Reply | When |
+| --- | --- |
+| `400` | Malformed body, unknown field or permission, nothing named, or one named twice |
+| `401` | No bearer, or a malformed one |
+| `403` | The bearer is not the current owner token, or the owner is disabled |
+| `404` | No such tenant or account, the account belongs to another tenant, or no `change grants` there. All are identical |
+| `409` | Stale revision, inexact change, or a disabled account |
+| `503` + `Retry-After` | Too many concurrent reads, a commit or another change is in the way, or the authority is unavailable |
+
+After a `503` nothing has usually changed, but if the commit itself failed the
+change may have been made. Repeating it with the same revision cannot apply it
+twice; if the answer is `409`, read the grants again.
+
+Limits: refused requests, issued and rotated credentials and bootstrap are not
+audited, and audit records are never removed. The owner's own grants and the
+grants of a disabled account cannot be changed here.
 
 ## Revocation
 
@@ -661,10 +740,12 @@ host fault injection, disk fill, real data or untrusted network exposure.
   changes nothing; bounded stall; successive changes do not overtake a waiting
   commit; one change at a time, without affecting revocation; restart. Turns under
   steady slow traffic are tested in `ingest-log/tests/revocation.rs`.
-- `grant_changes.rs` — withdrawal and return on each signal; an explicit grant
-  needed and given to nobody; tenant isolation; stale, inexact and concurrent
-  changes; policy moving on during the wait; rollback; restart; a checked batch
-  stays accepted (needs `failpoints`).
+- `grant_changes.rs` — withdrawal and return on each signal; tenant isolation;
+  stale, inexact and concurrent changes; policy moving on during the wait; rollback;
+  restart; a checked batch stays accepted (needs `failpoints`).
+- `policy_api.rs` — the grant routes and the operator command: default and opt-in
+  rights, upgrade from format 3, identical refusals, issuing by name, audit records
+  and their atomicity, withdrawal under traffic with competing owners.
 - `intake.rs` — TEST-030 response meanings, unauthorized never stored,
   TEST-043 tenant-from-authority (not client attributes), partial success, JSON
   path.

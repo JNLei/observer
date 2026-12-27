@@ -185,9 +185,9 @@ and spending) is an entry condition for P7. See the
   [service-account creation and credential rotation](otlp-intake.md#creating-service-accounts-and-rotating-credentials-m3-slice-5)
   by public id and is merged (PR #57). Slice 6, the internal
   [order of authority changes and commits](otlp-intake.md#order-of-authority-changes-and-commits-m3-slice-6-internal)
-  that policy-change routes will need, is merged (PR #58). Slice 7, an internal
-  [change of a service account's grants](otlp-intake.md#changing-a-service-accounts-grants-m3-slice-7-internal)
-  without a route, awaits independent review. They work toward TEST-005, TEST-006
+  that policy-change routes will need, is merged (PR #58). Slice 7 lets the owner
+  [read and change a service account's grants](otlp-intake.md#changing-a-service-accounts-grants-m3-slice-7)
+  under an audit record, and awaits independent review. They work toward TEST-005, TEST-006
   and TEST-053; none is complete. Agents and delegation, environments, the rest of
   the management API and all other M3 tests remain open.
 

@@ -120,7 +120,7 @@ pub(crate) enum Permission {
     RevokeCredential,
     DiscoverTenant,
     DiscoverServiceAccounts,
-    /// Change service accounts' grants. Storable, but nothing grants it yet.
+    /// See and change service accounts' grants.
     ChangeGrants,
 }
 
@@ -174,11 +174,16 @@ impl From<Action> for Permission {
 
 /// What a [`GrantChange`] can add or remove: only what a service account's
 /// credentials can use, never a management permission.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
 pub enum AccountPermission {
     IngestLogs,
     IngestSpans,
     ReadStatus,
+}
+
+impl AccountPermission {
+    const ALL: [Self; 3] = [Self::IngestLogs, Self::IngestSpans, Self::ReadStatus];
 }
 
 impl From<AccountPermission> for Permission {
@@ -193,11 +198,14 @@ impl From<AccountPermission> for Permission {
 
 /// A strict change to one service account's grants: everything in `remove` must
 /// be held and nothing in `add`, or none of it is made.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GrantChange {
     /// The tenant's policy revision that the caller based this change on.
     pub expected_revision: i64,
+    #[serde(default)]
     pub add: Vec<AccountPermission>,
+    #[serde(default)]
     pub remove: Vec<AccountPermission>,
 }
 
@@ -211,18 +219,51 @@ impl GrantChange {
                 .filter(|n| **n == p)
                 .count()
         };
-        let counts = [
-            AccountPermission::IngestLogs,
-            AccountPermission::IngestSpans,
-            AccountPermission::ReadStatus,
-        ]
-        .map(named);
+        let counts = AccountPermission::ALL.map(named);
         counts.iter().all(|n| *n <= 1) && counts.contains(&1)
     }
 
     pub(crate) fn names(&self, permission: AccountPermission) -> bool {
         self.add.contains(&permission) || self.remove.contains(&permission)
     }
+}
+
+/// A service account's grants, and the policy revision they were read at.
+#[derive(Serialize)]
+pub(crate) struct AccountGrants {
+    pub policy_revision: i64,
+    pub state: &'static str,
+    pub grants: Vec<AccountPermission>,
+}
+
+/// Who changes a grant and through what, as recorded in `grant_audit`.
+#[derive(Clone, Copy)]
+enum By {
+    TenantCreation(i64),
+    FirstIssue(i64),
+    GrantChange(i64),
+    /// The local operator, who is not a principal.
+    Operator,
+}
+
+impl By {
+    fn parts(self) -> (&'static str, Option<i64>) {
+        match self {
+            Self::TenantCreation(actor) => ("create_tenant", Some(actor)),
+            Self::FirstIssue(actor) => ("issue_credential", Some(actor)),
+            Self::GrantChange(actor) => ("change_grants", Some(actor)),
+            Self::Operator => ("operator", None),
+        }
+    }
+}
+
+/// A service account named by a caller that may change its grants.
+struct PolicyTarget {
+    manager: i64,
+    tenant: i64,
+    account: i64,
+    disabled: bool,
+    revision: i64,
 }
 
 /// SQL: credentials that may act at all. Neither the credential nor its service
@@ -355,7 +396,7 @@ CREATE TABLE IF NOT EXISTS credentials (
 "#;
 
 /// Authority format, in `PRAGMA user_version`. A newer one is refused.
-const FORMAT: i64 = 4;
+const FORMAT: i64 = 5;
 
 /// Format 0 to 1: identities. A P1 binary could still write to format 1, so its
 /// rows may lack them until [`BACKFILL`].
@@ -504,9 +545,13 @@ INSERT INTO grants(principal_id,tenant_id,action,resource)
         WHERE p.first_owner=1 AND g.resource='credentials' AND g.action='issue';
 "#;
 
-/// Format 3 to 4: `grants` can also store `change:grants`, by the same kind of
-/// rebuild. Nobody is given it: who should hold it is not decided.
-const UPGRADE_4: &str = r#"
+/// Format 3 to 5: `grants` can also store `change:grants`, by the same kind of
+/// rebuild, and changes to grants are recorded. Nobody is given the new grant: on
+/// an existing tenant that takes [`Authority::allow_grant_changes`].
+///
+/// This is also what stops older binaries, whose issue route restores withdrawn
+/// grants. Number 4 is skipped because an unreleased build with that route used it.
+const UPGRADE_5: &str = r#"
 CREATE TABLE grants_new (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     principal_id INTEGER NOT NULL REFERENCES principals(id),
@@ -529,7 +574,25 @@ CREATE TRIGGER policy_grant_gone AFTER DELETE ON grants WHEN OLD.tenant_id IS NO
     BEGIN UPDATE tenants SET policy_version=policy_version+1 WHERE id=OLD.tenant_id; END;
 CREATE TRIGGER grants_immutable BEFORE UPDATE ON grants
     BEGIN SELECT RAISE(ABORT,'grants are added or removed, not changed'); END;
-PRAGMA user_version=4;
+CREATE TABLE grant_audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at_ns INTEGER NOT NULL,
+    source TEXT NOT NULL
+        CHECK(source IN ('create_tenant','issue_credential','change_grants','operator')),
+    actor_id INTEGER REFERENCES principals(id),
+    tenant_id INTEGER NOT NULL REFERENCES tenants(id),
+    principal_id INTEGER NOT NULL REFERENCES principals(id),
+    change TEXT NOT NULL CHECK(change IN ('add','remove')),
+    action TEXT NOT NULL,
+    resource TEXT NOT NULL,
+    policy_revision INTEGER NOT NULL,
+    CHECK((actor_id IS NULL) = (source='operator'))
+);
+CREATE TRIGGER grant_audit_kept BEFORE DELETE ON grant_audit
+    BEGIN SELECT RAISE(ABORT,'audit records are only added'); END;
+CREATE TRIGGER grant_audit_unchanged BEFORE UPDATE ON grant_audit
+    BEGIN SELECT RAISE(ABORT,'audit records are only added'); END;
+PRAGMA user_version=5;
 "#;
 
 fn format(db: &Connection) -> Result<i64> {
@@ -554,8 +617,8 @@ fn upgrade(tx: &Transaction<'_>) -> Result<()> {
         tx.execute_batch(UPGRADE_3)?;
         tx.execute_batch(DISCOVERY_GRANTS)?;
     }
-    if from < 4 {
-        tx.execute_batch(UPGRADE_4)?;
+    if from < 5 {
+        tx.execute_batch(UPGRADE_5)?;
     }
     Ok(())
 }
@@ -824,6 +887,35 @@ impl Authority {
         Self::upgrade_locked(db)
     }
 
+    /// Local operator opt-in: let the owner see and change grants in the existing
+    /// tenant with public id `tenant`. False if it already may. Whoever can open the
+    /// private state directory may do this, as with owner recovery, and it works
+    /// beside a live server. Refused while the owner is disabled or not created.
+    pub fn allow_grant_changes(&self, dir: &Path, tenant: &str) -> Result<bool> {
+        let db = self.db()?;
+        Self::upgrade_offline(&db, dir)?;
+        let tx = begin_exclusive(&db)?;
+        // Refuses an authority that a newer binary has upgraded in between.
+        upgrade(&tx)?;
+        let owner = tx
+            .query_row(
+                "SELECT id FROM principals WHERE first_owner=1 AND disabled_at IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or(Error::Denied)?;
+        let tenant = tx
+            .query_row("SELECT id FROM tenants WHERE public_id=?1", [tenant], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .ok_or(Error::Missing)?;
+        let added = Self::grant(&tx, By::Operator, owner, tenant, Permission::ChangeGrants)?;
+        tx.commit()?;
+        Ok(added)
+    }
+
     /// Consume the bootstrap ticket and mint the owner credential. The first
     /// use also creates the owner principal; after recovery it is reused.
     pub fn bootstrap(&self, key: &Key) -> Result<Credential> {
@@ -941,8 +1033,15 @@ impl Authority {
             Permission::RevokeCredential,
             Permission::DiscoverTenant,
             Permission::DiscoverServiceAccounts,
+            Permission::ChangeGrants,
         ] {
-            Self::grant(&tx, manager, tenant, permission)?;
+            Self::grant(
+                &tx,
+                By::TenantCreation(manager),
+                manager,
+                tenant,
+                permission,
+            )?;
         }
         tx.commit().map_err(|_| Error::Internal)?;
         Ok(id)
@@ -1116,35 +1215,90 @@ impl Authority {
         })
     }
 
-    /// Decide whether `key` may make `change` to the service account with public id
-    /// `account` in the tenant with public id `tenant`, and return their keys. A
-    /// tenant without the grant, and an account of another tenant, look exactly
-    /// like missing ones. A stale revision or a disabled account is a conflict.
-    pub(crate) fn check_grant_change(
+    /// The service account with public id `account` in the tenant with public id
+    /// `tenant`, if `key` may change its grants. A tenant without the grant, and an
+    /// account of another tenant, look exactly like missing ones.
+    fn policy_target(
+        db: &Connection,
+        key: &Key,
+        tenant: &str,
+        account: &str,
+    ) -> Result<PolicyTarget> {
+        let manager = Self::manager(db, key)?;
+        let (tenant, revision) = Self::tenant_by_id(db, manager, tenant, Permission::ChangeGrants)?;
+        db.query_row(
+            "SELECT id, disabled_at IS NOT NULL FROM principals
+             WHERE public_id=?1 AND tenant_id=?2 AND kind='service_account'",
+            params![account, tenant],
+            |r| {
+                Ok(PolicyTarget {
+                    manager,
+                    tenant,
+                    account: r.get(0)?,
+                    disabled: r.get(1)?,
+                    revision,
+                })
+            },
+        )
+        .optional()?
+        .ok_or(Error::Missing)
+    }
+
+    /// The grants of one service account, for a caller that may change them.
+    pub(crate) fn account_grants(
+        &self,
+        key: &Key,
+        tenant: &str,
+        account: &str,
+    ) -> Result<AccountGrants> {
+        self.read(|db| {
+            let target = Self::policy_target(db, key, tenant, account)?;
+            let mut grants = Vec::new();
+            for permission in AccountPermission::ALL {
+                if Self::granted(db, target.account, Some(target.tenant), permission.into())? {
+                    grants.push(permission);
+                }
+            }
+            Ok(AccountGrants {
+                policy_revision: target.revision,
+                state: if target.disabled {
+                    "disabled"
+                } else {
+                    "active"
+                },
+                grants,
+            })
+        })
+    }
+
+    /// Decide whether `key` may make `change`, and to what. A stale revision or a
+    /// disabled account is a conflict.
+    fn grant_change_target(
         db: &Connection,
         key: &Key,
         tenant: &str,
         account: &str,
         change: &GrantChange,
-    ) -> Result<(i64, i64)> {
-        let manager = Self::manager(db, key)?;
+    ) -> Result<PolicyTarget> {
         if !change.well_formed() {
             return Err(Error::Invalid);
         }
-        let (tenant, revision) = Self::tenant_by_id(db, manager, tenant, Permission::ChangeGrants)?;
-        let (account, disabled): (i64, bool) = db
-            .query_row(
-                "SELECT id, disabled_at IS NOT NULL FROM principals
-                 WHERE public_id=?1 AND tenant_id=?2 AND kind='service_account'",
-                params![account, tenant],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?
-            .ok_or(Error::Missing)?;
-        if disabled || revision != change.expected_revision {
+        let target = Self::policy_target(db, key, tenant, account)?;
+        if target.disabled || target.revision != change.expected_revision {
             return Err(Error::Conflict);
         }
-        Ok((tenant, account))
+        Ok(target)
+    }
+
+    /// Refuse a change that is bound to fail, before anything waits for it.
+    pub(crate) fn check_grant_change(
+        &self,
+        key: &Key,
+        tenant: &str,
+        account: &str,
+        change: &GrantChange,
+    ) -> Result<()> {
+        self.read(|db| Self::grant_change_target(db, key, tenant, account, change).map(drop))
     }
 
     /// Make `change` in the caller's write transaction, after deciding it there,
@@ -1157,27 +1311,22 @@ impl Authority {
         account: &str,
         change: &GrantChange,
     ) -> Result<i64> {
-        let (tenant, account) = Self::check_grant_change(db, key, tenant, account, change)?;
+        let target = Self::grant_change_target(db, key, tenant, account, change)?;
+        let by = By::GrantChange(target.manager);
         for permission in &change.remove {
-            let (action, resource) = Permission::from(*permission).parts();
-            let removed = db.execute(
-                "DELETE FROM grants
-                 WHERE principal_id=?1 AND tenant_id=?2 AND action=?3 AND resource=?4",
-                params![account, tenant, action, resource],
-            )?;
-            if removed == 0 {
+            if !Self::withdraw(db, by, target.account, target.tenant, (*permission).into())? {
                 return Err(Error::Conflict);
             }
         }
         for permission in &change.add {
-            if !Self::grant(db, account, tenant, (*permission).into())? {
+            if !Self::grant(db, by, target.account, target.tenant, (*permission).into())? {
                 return Err(Error::Conflict);
             }
         }
         // The grant triggers advanced it.
         Ok(db.query_row(
             "SELECT policy_version FROM tenants WHERE id=?1",
-            [tenant],
+            [target.tenant],
             |r| r.get(0),
         )?)
     }
@@ -1197,7 +1346,7 @@ impl Authority {
 
     /// Run `f` on one consistent snapshot of the authority. If that cannot be
     /// read, the answer is a retryable refusal.
-    pub(crate) fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         let snapshot = || {
             let mut db = self.db()?;
             let tx = db.transaction()?;
@@ -1206,21 +1355,88 @@ impl Authority {
         snapshot().map_err(retryable)
     }
 
-    /// Bind `permission` on `tenant` to `principal`. False if it already was.
-    fn grant(db: &Connection, principal: i64, tenant: i64, permission: Permission) -> Result<bool> {
+    /// Bind `permission` on `tenant` to `principal` and record that. False if it
+    /// already was. The caller's transaction covers both.
+    fn grant(
+        db: &Connection,
+        by: By,
+        principal: i64,
+        tenant: i64,
+        permission: Permission,
+    ) -> Result<bool> {
         let (action, resource) = permission.parts();
         let added = db.execute(
             "INSERT INTO grants(principal_id,tenant_id,action,resource)
              VALUES(?1,?2,?3,?4) ON CONFLICT DO NOTHING",
             params![principal, tenant, action, resource],
         )?;
+        if added == 1 {
+            Self::record(db, by, "add", principal, tenant, permission)?;
+        }
         Ok(added == 1)
     }
 
+    /// The opposite of [`Self::grant`]. False if it was not bound.
+    fn withdraw(
+        db: &Connection,
+        by: By,
+        principal: i64,
+        tenant: i64,
+        permission: Permission,
+    ) -> Result<bool> {
+        let (action, resource) = permission.parts();
+        let removed = db.execute(
+            "DELETE FROM grants
+             WHERE principal_id=?1 AND tenant_id=?2 AND action=?3 AND resource=?4",
+            params![principal, tenant, action, resource],
+        )?;
+        if removed == 1 {
+            Self::record(db, by, "remove", principal, tenant, permission)?;
+        }
+        Ok(removed == 1)
+    }
+
+    /// Add one audit record: internal keys and the tenant's revision, no secrets.
+    fn record(
+        db: &Connection,
+        by: By,
+        change: &str,
+        principal: i64,
+        tenant: i64,
+        permission: Permission,
+    ) -> Result<()> {
+        let (source, actor) = by.parts();
+        let (action, resource) = permission.parts();
+        let recorded = db.execute(
+            "INSERT INTO grant_audit(at_ns,source,actor_id,tenant_id,principal_id,change,
+                 action,resource,policy_revision)
+             SELECT ?1,?2,?3,id,?5,?6,?7,?8,policy_version FROM tenants WHERE id=?4",
+            params![
+                now_ns(),
+                source,
+                actor,
+                tenant,
+                principal,
+                change,
+                action,
+                resource
+            ],
+        )?;
+        if recorded == 1 {
+            Ok(())
+        } else {
+            Err(Error::Internal)
+        }
+    }
+
     /// Issue a credential for the tenant's service account named `service`,
-    /// creating that principal on first use. The requested permissions are granted
-    /// to the principal and are also the credential's own scope, so they never
-    /// extend another credential of the same service.
+    /// creating that principal on first use. The requested permissions are the
+    /// credential's own scope, so they never extend another credential.
+    ///
+    /// Only a principal created here is granted them, and reading status with them.
+    /// An existing one must already hold every requested permission, or nothing is
+    /// issued: giving rights back takes [`Self::change_grants`]. Reading status
+    /// cannot be requested, so lacking it refuses nothing and is not repaired.
     pub fn issue(&self, key: &Key, tenant: &str, spec: CredentialConfig) -> Result<Credential> {
         let mut db = self.db()?;
         let tx = db
@@ -1235,11 +1451,11 @@ impl Authority {
             return Err(Error::Invalid);
         }
         let tenant_id = Self::managed_tenant(&tx, manager, tenant, Permission::IssueCredential)?;
-        tx.execute(
+        let created = tx.execute(
             "INSERT INTO principals(public_id,kind,tenant_id,name)
              VALUES(?1,'service_account',?2,?3) ON CONFLICT(tenant_id,name) DO NOTHING",
             params![random_hex::<16>()?, tenant_id, spec.service],
-        )?;
+        )? == 1;
         let (principal_id, principal, disabled): (i64, String, bool) = tx.query_row(
             "SELECT id,public_id,disabled_at IS NOT NULL FROM principals
              WHERE tenant_id=?1 AND name=?2",
@@ -1249,10 +1465,19 @@ impl Authority {
         if disabled {
             return Err(Error::Conflict);
         }
-        for action in &spec.permissions {
-            Self::grant(&tx, principal_id, tenant_id, (*action).into())?;
+        let requested = spec.permissions.iter().map(|action| (*action).into());
+        if created {
+            for permission in requested.chain([Permission::ReadStatus]) {
+                let by = By::FirstIssue(manager);
+                Self::grant(&tx, by, principal_id, tenant_id, permission)?;
+            }
+        } else {
+            for permission in requested {
+                if !Self::granted(&tx, principal_id, Some(tenant_id), permission)? {
+                    return Err(Error::Conflict);
+                }
+            }
         }
-        Self::grant(&tx, principal_id, tenant_id, Permission::ReadStatus)?;
         let id = random_hex::<16>()?;
         let token = random_hex::<32>()?;
         tx.execute(

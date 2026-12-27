@@ -14,7 +14,7 @@ SQLite authority, numeric tenant keys in the ingest logs, and a bootstrap ticket
 
 | | Choice | Implemented |
 | --- | --- | --- |
-| 1 | **Embedded, typed, default-deny grants** in the local service, not an external policy engine | Yes, for the ingest, status, credential and listing routes. Environments, agents and delegation are later slices |
+| 1 | **Embedded, typed, default-deny grants** in the local service, not an external policy engine | Yes, for the ingest, status, credential, listing and grant routes. Environments, agents and delegation are later slices |
 | 2 | **Immutable internal tenant keys plus opaque public ids.** Names are labels. Principals follow the same rule | Yes |
 | 3 | **Transactional policy revisions, read per operation** | Yes, per tenant. The decision is repeated on current state before each commit |
 | 4 | **Deny when current authority is unavailable.** No cached or stale allowance | Each request and commit reads the local authority and fails if it cannot. No timing guarantee is claimed |
@@ -45,11 +45,19 @@ Consequences of 1 and 3:
 - Seeing a tenant or its service accounts needs its own grant, apart from
   managing them. Every page of a listing is a new decision.
 - Issuing is separate from granting on the public-id routes: creating a service
-  account or rotating a credential changes no grant. The P1 issue route still
-  grants what it is asked for.
+  account or rotating a credential changes no grant. The P1 issue route
+  grants only to an account it creates. For an existing one it refuses the whole
+  request if a requested permission is missing (owner decision, 2026-12-27). This
+  breaks callers that add a permission by issuing again, which would otherwise undo
+  a withdrawal.
 - Changing grants needs its own grant, `change:grants`, and names the policy
-  revision it is based on. A stale revision changes nothing. It is stored but given
-  to nobody, and no route uses it yet.
+  revision it is based on. A stale revision changes nothing. The same grant is
+  needed to read an account's grants.
+- The owner gets `change:grants` with each new tenant. On existing tenants only the
+  local operator can give it, one tenant at a time (owner decision, 2026-12-27), so
+  an upgrade widens nobody's rights.
+- Every grant added or removed is recorded in the same transaction, without secrets,
+  or not made.
 - Rotation overlaps (owner decision, 2026-12-26). The original credential stays
   valid until it is revoked explicitly, because revoking permanently holds its
   undelivered batches.
@@ -80,20 +88,14 @@ engine would add a component without removing one.
 
 ## Still open
 
-- Delegation.
-- Policy changes through the management API. Two owner decisions come first:
-  - *Who holds `change:grants`.* (a) The owner, for each tenant it creates and, on
-    upgrade, each tenant where it can still issue; (b) the owner, only through an
-    explicit local operator command; (c) new tenants as in (a), existing ones as in
-    (b). Recommended: (c), so an upgrade widens nobody's rights.
-  - *What issuing by service name does to an existing account.* (a) Keep granting
-    again, which undoes withdrawals; (b) grant only when it creates the account, and
-    refuse permissions the account lacks; (c) as (b), but issue the credential
-    without them. Recommended: (b). It breaks callers that add a permission by
-    issuing again.
+- Delegation, and changes to the owner's own grants.
+- Whether issuing should refuse an account that lacks `read:status`. It cannot be
+  requested, so for now issuing succeeds and the credential cannot read status.
+- Reading the audit through the API, and how long to keep it.
 - Credential discovery: no route lists credentials, so one whose id was lost
   cannot be revoked through the API.
-- Audit of bootstrap and of credential rotation.
+- Audit of bootstrap, of issuing, rotating and revoking credentials, and of refused
+  requests.
 - Linking a replacement credential to its original. Only their shared service
   account is recorded.
 - Ticket expiry, stale-backup detection and production revocation timing.
@@ -103,5 +105,6 @@ Storage engines stay with G2 ([ADR-025](ADR-025-g2-engine-decision.md)).
 ## Validation
 
 `backend/observe/tests/bootstrap.rs`, `principals.rs`, `authorization.rs`,
-`discovery.rs`, `service_accounts.rs`, `rotation.rs`, `commit_order.rs` and
-`grant_changes.rs`, toward TEST-053, TEST-005 and TEST-006. None of the three is complete.
+`discovery.rs`, `service_accounts.rs`, `rotation.rs`, `commit_order.rs`,
+`grant_changes.rs` and `policy_api.rs`, toward TEST-053, TEST-005 and TEST-006. None
+of the three is complete.
