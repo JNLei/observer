@@ -1,12 +1,14 @@
-//! Authority management API (bootstrap, tenants, credentials, revocation, and
-//! listing of tenants and service accounts).
+//! Authority management API (bootstrap, tenants, credentials, revocation, listing
+//! of tenants and service accounts, and service-account grants).
 //!
 //! Port of the v0.3 management endpoints only; the Evidence/query/delivery API
 //! is out of scope for I3a. All writes go through `spawn_blocking` because they
 //! hit the synchronous-FULL authority database.
 
 use crate::{
-    authority::{public_id_ok, Authority, CredentialConfig, ServiceAccountConfig, TenantConfig},
+    authority::{
+        public_id_ok, Authority, CredentialConfig, GrantChange, ServiceAccountConfig, TenantConfig,
+    },
     ingest::{self, json_reply, reply, App, JSON},
     Error, Result,
 };
@@ -105,6 +107,32 @@ pub(crate) async fn api(app: Arc<App>, req: Request<Incoming>, _started: Instant
             .await
             .map_err(|_| Error::Internal)??;
             Ok(json_reply(201, json!(created)))
+        }
+        (
+            &Method::GET,
+            ["api", "v1", "tenant-ids", tenant, "service-accounts", account, "grants"],
+        ) => {
+            let (tenant, account) = ((*tenant).to_string(), (*account).to_string());
+            let held = read(&app, move |authority| {
+                authority.account_grants(&key, &tenant, &account)
+            })
+            .await?;
+            Ok(json_reply(200, json!(held)))
+        }
+        (
+            &Method::POST,
+            ["api", "v1", "tenant-ids", tenant, "service-accounts", account, "grants"],
+        ) => {
+            let change: GrantChange = ingest::json_body(req).await?;
+            let (tenant, account) = ((*tenant).to_string(), (*account).to_string());
+            let app2 = app.clone();
+            // Runs to its end even if the caller leaves.
+            let revision = tokio::task::spawn_blocking(move || {
+                app2.change_grants(&key, &tenant, &account, &change)
+            })
+            .await
+            .map_err(|_| Error::Internal)??;
+            Ok(json_reply(200, json!({"policy_revision": revision})))
         }
         (
             &Method::POST,

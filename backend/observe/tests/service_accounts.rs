@@ -1,5 +1,5 @@
 //! Creating service accounts by tenant public id (M3, ADR-026), through the HTTP
-//! API. No route removes a grant or disables a principal yet, so those states,
+//! API. No route disables a principal or changes the owner's grants yet, so those states,
 //! and the injected failure, are written to the authority database.
 
 mod common;
@@ -129,7 +129,17 @@ fn creation_grants_nothing_and_fits_the_existing_routes() {
     assert!(ids(&alpha).contains(&id) && !ids(&alpha).contains(&other));
     assert_eq!(ids(&bravo), std::slice::from_ref(&other));
 
-    // Issuing by name uses the account instead of making a second one.
+    // Issuing by name does not give the account rights. Once it has them, it uses
+    // the account instead of making a second one.
+    let before = state(&dir);
+    assert_eq!(issue(port, &owner, "alpha", "api").status, 409);
+    assert_eq!(state(&dir), before);
+    let change = format!(
+        r#"{{"expected_revision":{},"add":["ingest_logs","ingest_spans"]}}"#,
+        revision(&dir, "alpha")
+    );
+    let grants = format!("/api/v1/tenant-ids/{alpha}/service-accounts/{id}/grants");
+    assert_eq!(post_json(port, &grants, &change, &owner).status, 200);
     let issued = json_value(&issue(port, &owner, "alpha", "api"));
     assert_eq!(text(&issued, "principal"), id);
     let logs =

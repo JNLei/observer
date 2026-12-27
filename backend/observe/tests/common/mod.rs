@@ -232,6 +232,16 @@ pub fn gzip(data: &[u8]) -> Vec<u8> {
 // Provisioning
 // ---------------------------------------------------------------------------
 
+/// Turns a current authority back into format 3: no `change:grants`, nor room for
+/// it, and no audit.
+pub const TO_FORMAT_3: &str = "
+    DROP TABLE grant_audit;
+    DELETE FROM grants WHERE action='change';
+    PRAGMA writable_schema=ON;
+    UPDATE sqlite_master SET sql=replace(sql,',''change:grants''','') WHERE name='grants';
+    PRAGMA writable_schema=RESET;
+    PRAGMA user_version=3;";
+
 pub struct Provisioned {
     pub tenant: String,
     pub token: String,
@@ -313,8 +323,11 @@ pub fn request(
         req.push_str(&format!("{k}: {v}\r\n"));
     }
     req.push_str("\r\n");
-    stream.write_all(req.as_bytes()).unwrap();
-    stream.write_all(body).unwrap();
+    // In one write: a refusal sent before the body arrives would close the
+    // connection under it, and the client could lose the reply to a reset.
+    let mut req = req.into_bytes();
+    req.extend_from_slice(body);
+    stream.write_all(&req).unwrap();
     stream.flush().unwrap();
     let mut raw = Vec::new();
     stream.read_to_end(&mut raw).unwrap();

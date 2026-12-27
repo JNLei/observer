@@ -2,8 +2,9 @@
 //!
 //! The operator's Unix account is the installation trust root: `init` creates
 //! the authority and publishes a private bootstrap token, `serve` runs the
-//! intake loop, and `recover-owner` re-publishes a fresh bootstrap token for
-//! local owner recovery. Bind is loopback-only.
+//! intake loop, `recover-owner` re-publishes a fresh bootstrap token for local
+//! owner recovery, and `allow-grant-changes` lets the owner change service-account
+//! grants in one existing tenant. Bind is loopback-only.
 
 use std::{env, net::SocketAddr, path::PathBuf, sync::Arc};
 
@@ -18,7 +19,10 @@ use tokio::sync::watch;
 
 fn main() {
     if let Err(e) = run() {
-        eprintln!("observe: {e:?} (usage: observe init|serve|recover-owner ABSOLUTE_STATE_DIR)");
+        eprintln!(
+            "observe: {e:?} (usage: observe init|serve|recover-owner ABSOLUTE_STATE_DIR, \
+             or observe allow-grant-changes ABSOLUTE_STATE_DIR TENANT_ID)"
+        );
         std::process::exit(1);
     }
 }
@@ -30,6 +34,15 @@ fn run() -> Result<()> {
         .and_then(|v| v.into_string().ok())
         .ok_or(Error::Invalid)?;
     let dir = PathBuf::from(args.next().ok_or(Error::Invalid)?);
+    if op == "allow-grant-changes" {
+        let tenant = args.next().and_then(|v| v.into_string().ok());
+        let (Some(tenant), None) = (tenant, args.next()) else {
+            return Err(Error::Invalid);
+        };
+        let added = Authority::open(&dir, false)?.allow_grant_changes(&dir, &tenant)?;
+        println!("{}", if added { "ALLOWED" } else { "ALREADY ALLOWED" });
+        return Ok(());
+    }
     if args.next().is_some() || !matches!(op.as_str(), "init" | "recover-owner" | "serve") {
         return Err(Error::Invalid);
     }

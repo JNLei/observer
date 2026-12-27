@@ -444,9 +444,11 @@ fn many_hidden_tenants_do_not_hold_up_the_authority() {
     assert!(took < std::time::Duration::from_secs(1), "{took:?}");
 }
 
-/// Put `grants` back as format 2 had it: no discovery grants, nor room for them.
+/// Put `grants` back as format 2 had it: no discovery or policy grants, nor room
+/// for them.
 const TO_FORMAT_2: &str = "
     DROP INDEX principals_page;
+    DROP TABLE grant_audit;
     CREATE TABLE old (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         principal_id INTEGER NOT NULL REFERENCES principals(id),
@@ -457,7 +459,7 @@ const TO_FORMAT_2: &str = "
             'create:tenants','issue:credentials','revoke:credentials')),
         CHECK((tenant_id IS NULL) = (resource='tenants'))
     );
-    INSERT INTO old SELECT * FROM grants WHERE action<>'discover';
+    INSERT INTO old SELECT * FROM grants WHERE action NOT IN ('discover','change');
     DROP TABLE grants;
     ALTER TABLE old RENAME TO grants;
     CREATE UNIQUE INDEX grants_binding
@@ -516,7 +518,7 @@ fn upgrade_adds_discovery_only_where_management_remains() {
     assert_eq!(version(&dir), 2);
 
     let (port, child) = serve_any_port(&dir);
-    assert_eq!(version(&dir), 3);
+    assert_eq!(version(&dir), 5);
     assert_eq!([kept, identities].map(|q| column(&dir, q)), before);
     let number = |line: &String| line.split(' ').nth(1).unwrap().parse::<i64>().unwrap();
     for (old, new) in old_revisions.iter().zip(column(&dir, revisions)) {
