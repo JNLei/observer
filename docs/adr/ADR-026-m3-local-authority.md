@@ -56,8 +56,13 @@ Consequences of 1 and 3:
 - The owner gets `change:grants` with each new tenant. On existing tenants only the
   local operator can give it, one tenant at a time (owner decision, 2026-12-27), so
   an upgrade widens nobody's rights.
-- Every grant added or removed is recorded in the same transaction, without secrets,
-  or not made.
+- Changes through the grant route and the operator opt-in are audited: recorded in
+  the same transaction, without secrets, or not made. So are the grants made when a
+  tenant is created and when a service account's first credential creates it.
+- Other grants have no audit record: the first owner's at bootstrap, those an upgrade
+  derives from older credentials and management rights, any that existed before the
+  audit, and direct edits of the database. The audit is therefore not a full history
+  of who holds what.
 - Rotation overlaps (owner decision, 2026-12-26). The original credential stays
   valid until it is revoked explicitly, because revoking permanently holds its
   undelivered batches.
@@ -94,7 +99,7 @@ engine would add a component without removing one.
 - Reading the audit through the API, and how long to keep it.
 - Credential discovery: no route lists credentials, so one whose id was lost
   cannot be revoked through the API.
-- Audit of bootstrap, of issuing, rotating and revoking credentials, and of refused
+- Audit of bootstrap and upgrades, of issuing, rotating and revoking credentials, and of refused
   requests.
 - Linking a replacement credential to its original. Only their shared service
   account is recorded.

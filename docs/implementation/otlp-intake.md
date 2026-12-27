@@ -637,10 +637,12 @@ gives rights to an existing account:
   `GET /v1/status` until `read_status` is added here. An account that is only given
   ingest permissions here also has no status access.
 
-**Audit.** Each grant added or removed is recorded in `authority.sqlite`, table
-`grant_audit`, in the same transaction; if it cannot be recorded, nothing changes.
-This covers these routes, the operator command, and the grants made when a tenant
-or an account is created. A record holds the time, the source, the acting principal
+**Audit.** Each grant added or removed by the `POST` route or the operator command,
+or added when a tenant is created or a first credential creates its service account,
+is recorded in `authority.sqlite`, table `grant_audit`, in the same transaction; if
+it cannot be recorded, nothing changes. Other grants have no record: the first
+owner's at bootstrap, those added by an upgrade, any that existed before the audit,
+and direct edits of the database. A record holds the time, the source, the acting principal
 (none for the operator), the tenant, the principal whose grant changed, the grant
 and the resulting revision, by internal key. It holds no token, digest or name.
 Records cannot be updated or deleted through the database's own rules, though
