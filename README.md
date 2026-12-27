@@ -36,6 +36,21 @@ compilers, put the intended Rust and Go binaries on `PATH` and verify
 If a newly installed rustup toolchain is not yet on your shell `PATH`, run
 `. "$HOME/.cargo/env"` or open a new shell after installing rustup.
 
+The local intake service `observer-observe` issues, recovers and redeems first-owner
+bootstrap tickets only where it can identify the current boot:
+
+- **Linux:** kernel 5.6 or later built with `CONFIG_TIME_NS`, and the kernel's own
+  procfs at `/proc`, not a substitute or one that hides the boot ID or time namespace.
+- **macOS:** the process must be able to read `kern.bootsessionuuid`. A restricted
+  sandbox, such as one that denies everything by default, can block it.
+
+Otherwise `init` cannot issue a first ticket, `recover-owner` fails and redemption is
+refused, all without changing an existing owner or ticket. There is no fallback to the
+wall clock. An owner token that was already claimed does not depend on this check and
+keeps working. See the
+[operator guide](docs/implementation/otlp-intake.md#first-owner-bootstrap-and-recovery-m3-slice-1-spec-26-s12)
+for ticket expiry, recovery and known limits.
+
 ## Run the process liveness endpoint
 
 ```sh

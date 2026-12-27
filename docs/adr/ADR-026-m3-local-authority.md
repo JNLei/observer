@@ -66,6 +66,13 @@ Consequences of 1 and 3:
   derives from older credentials and management rights, any that existed before the
   audit, and direct edits of the database. The audit is therefore not a full history
   of who holds what.
+- A bootstrap ticket lasts 15 minutes (owner decision, 2026-12-27), by the wall clock and
+  by a clock that cannot be set and counts sleep. The latter is stored with the boot, and
+  on Linux the time namespace, in which it was read. A ticket is refused where that does
+  not match or cannot be read, so it does not survive a reboot; the wall clock alone is
+  never enough. An upgrade ends unused tickets that have no such time.
+- Issuing, using, ending and replacing a ticket and owner recovery are audited in the same
+  transaction, without secrets.
 - Rotation overlaps (owner decision, 2026-12-26). The original credential stays
   valid until it is revoked explicitly, because revoking permanently holds its
   undelivered batches.
@@ -124,11 +131,11 @@ engine would add a component without removing one.
 - Reading the audit through the API, and how long to keep it.
 - Credential discovery: no route lists credentials, so one whose id was lost
   cannot be revoked through the API.
-- Audit of bootstrap and upgrades, of issuing, rotating and revoking credentials, and
+- Audit of upgrades, of issuing, rotating and revoking credentials, and
   of refused requests, including refused uses of a task.
 - Linking a replacement credential to its original. Only their shared service
   account is recorded.
-- Ticket expiry, stale-backup detection and production revocation timing.
+- Stale-backup detection and production revocation timing.
 
 Storage engines stay with G2 ([ADR-025](ADR-025-g2-engine-decision.md)).
 

@@ -33,13 +33,17 @@ fn rows(dir: &Path) -> Vec<String> {
         "SELECT name FROM sqlite_master WHERE type='table' ORDER BY 1",
     ) {
         let columns = format!("SELECT name FROM pragma_table_info('{table}') ORDER BY name");
-        let columns = column(dir, &columns);
+        let mut columns = column(dir, &columns);
+        // New in format 8, and empty once there is an owner.
+        columns.retain(|c| !c.starts_with("ticket_"));
         let quoted: Vec<_> = columns.iter().map(|c| format!("quote({c})")).collect();
         let query = format!("SELECT {} FROM {table}", quoted.join("||' '||"));
         let mut stmt = conn.prepare(&query).unwrap();
         let found = stmt.query_map([], |r| r.get::<_, String>(0)).unwrap();
         all.extend(found.map(|row| format!("{table} {columns:?} {}", row.unwrap())));
     }
+    // The counter of a table that is new in format 8 and still empty.
+    all.retain(|row| !row.contains("'bootstrap_audit'"));
     all.sort();
     all
 }
@@ -358,7 +362,7 @@ fn upgrading_keeps_every_row_and_rule() {
          UPDATE sqlite_sequence SET seq=3000 WHERE name='grant_audit';",
     );
     let current = schema(&dir);
-    sql(&dir, TO_FORMAT_5);
+    sql(&dir, &format!("{TO_FORMAT_7}{TO_FORMAT_5}"));
     assert_eq!(version(&dir), "5");
     let highest = "SELECT name||' '||seq FROM sqlite_sequence
         WHERE name IN ('principals','grants','grant_audit') ORDER BY seq";
@@ -399,7 +403,7 @@ fn upgrading_keeps_every_row_and_rule() {
 
     for _ in 0..2 {
         assert!(observe("init", &dir));
-        assert_eq!(version(&dir), "7");
+        assert_eq!(version(&dir), "8");
         assert_eq!(rows(&dir), before);
         assert_eq!(column(&dir, highest), kept);
         assert_eq!(schema(&dir), current);
@@ -457,7 +461,7 @@ fn upgrading_many_principals_takes_no_quadratic_time() {
     let (_, child, ..) = start_full(&dir, "full");
     crash(child);
     let current = schema(&dir);
-    sql(&dir, TO_FORMAT_5);
+    sql(&dir, &format!("{TO_FORMAT_7}{TO_FORMAT_5}"));
     sql(
         &dir,
         "BEGIN;
@@ -481,7 +485,7 @@ fn upgrading_many_principals_takes_no_quadratic_time() {
     assert!(observe("init", &dir));
     let took = start.elapsed();
     eprintln!("upgraded 20000 principals in {took:?}");
-    assert_eq!(version(&dir), "7");
+    assert_eq!(version(&dir), "8");
     assert!(rows(&dir) == before, "a row changed");
     assert_eq!(schema(&dir), current, "nothing temporary is left");
     assert!(took < std::time::Duration::from_secs(5), "{took:?}");
@@ -499,7 +503,7 @@ fn an_unreleased_format_upgrades_too() {
     let old = field(&create_agent(port, &owner, &alpha, "svc"), "id");
     crash(child);
     let current = schema(&dir);
-    sql(&dir, &to_format_6());
+    sql(&dir, &format!("{TO_FORMAT_7}{}", to_format_6()));
     assert_eq!(version(&dir), "6");
     let before = rows(&dir);
 
@@ -510,7 +514,7 @@ fn an_unreleased_format_upgrades_too() {
     assert_eq!(rows(&dir), before);
 
     let (port, _child) = serve_any_port(&dir);
-    assert_eq!(version(&dir), "7");
+    assert_eq!(version(&dir), "8");
     assert_eq!((rows(&dir), schema(&dir)), (before, current));
     assert_eq!(agent(&dir, &old), [format!("{alpha} svc 0")]);
     assert_eq!(uses(port, &cred), [200, 200, 200]);

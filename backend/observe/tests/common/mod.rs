@@ -232,7 +232,20 @@ pub fn gzip(data: &[u8]) -> Vec<u8> {
 // Provisioning
 // ---------------------------------------------------------------------------
 
-/// Turns a current authority back into format 5: no agents, their tasks and rights,
+/// Turns a current authority back into format 7: tickets without a time, and no record
+/// of them.
+pub const TO_FORMAT_7: &str = "
+    DROP TRIGGER ticket_new;
+    DROP TRIGGER ticket_changed;
+    DROP TABLE bootstrap_audit;
+    DELETE FROM sqlite_sequence WHERE name='bootstrap_audit';
+    ALTER TABLE meta DROP COLUMN ticket_no;
+    ALTER TABLE meta DROP COLUMN ticket_wall_ns;
+    ALTER TABLE meta DROP COLUMN ticket_elapsed_ns;
+    ALTER TABLE meta DROP COLUMN ticket_clock;
+    PRAGMA user_version=7;";
+
+/// Turns a format 7 authority back into format 5: no agents, their tasks and rights,
 /// nor room for them, and names unique per tenant alone. The highest keys ever given
 /// stay recorded.
 pub const TO_FORMAT_5: &str = "
@@ -320,7 +333,7 @@ pub const TO_FORMAT_5: &str = "
     COMMIT;
     PRAGMA foreign_keys=ON;";
 
-/// Turns a current authority back into format 6, which only unreleased builds wrote:
+/// Turns a format 7 authority back into format 6, which only unreleased builds wrote:
 /// format 5 plus agents that hold nothing.
 pub fn to_format_6() -> String {
     let mut sql = TO_FORMAT_5.to_string();

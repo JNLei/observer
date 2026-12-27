@@ -1,8 +1,9 @@
 //! First-owner bootstrap (TEST-053, spec §26 S12), driven only through the
 //! normal entry points: the `init` / `serve` / `recover-owner` subcommands and
 //! the HTTP API. Trust root: the operator's Unix account, proven by reading the
-//! private single-use ticket. The database is opened directly only to assert
-//! invariants, never to set state up.
+//! private single-use ticket. The database is opened directly to assert invariants,
+//! and to set up only what time or an older binary would have left. Exact times are
+//! tested in `authority.rs`.
 
 mod common;
 
@@ -483,4 +484,248 @@ fn recovery_after_restore_withdraws_a_historical_ticket() {
     let (port, _child) = serve_any_port(&dir);
     assert_eq!(bootstrap(port, &used).status, 401);
     owner_token(&bootstrap(port, &ticket(&dir)));
+}
+
+fn sql(dir: &Path, statement: &str) {
+    let db = rusqlite::Connection::open(dir.join("authority.sqlite")).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    db.execute_batch(statement).unwrap();
+}
+
+/// One text value per row.
+fn column(dir: &Path, query: &str) -> Vec<String> {
+    let db = rusqlite::Connection::open(dir.join("authority.sqlite")).unwrap();
+    let mut stmt = db.prepare(query).unwrap();
+    let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+    rows.map(Result::unwrap).collect()
+}
+
+/// Each record as `event number reason`.
+fn audit(dir: &Path) -> Vec<String> {
+    column(
+        dir,
+        "SELECT event||' '||COALESCE(ticket_no,'-')||' '||COALESCE(reason,'-')
+         FROM bootstrap_audit ORDER BY id",
+    )
+}
+
+/// A ticket issued by one process is used in another, but not once its time is over by
+/// either clock or its clock is gone. Every step is recorded, and no secret with it.
+#[test]
+fn tickets_expire_across_processes_under_audit() {
+    let root = TempDir::new();
+    let dir = clean(&root);
+    ok("init", &dir);
+    let (port, child) = serve_any_port(&dir);
+    let mut secrets = Vec::new();
+    let quarter = 900_000_000_000u64;
+    let ends = [
+        (
+            format!("ticket_wall_ns=ticket_wall_ns-{quarter}"),
+            "lifetime",
+        ),
+        ("ticket_clock='linux of an earlier boot'".into(), "clock"),
+    ];
+    for (n, (over, reason)) in ends.iter().enumerate() {
+        let old = ticket(&dir);
+        sql(&dir, &format!("UPDATE meta SET {over}"));
+        assert_eq!(bootstrap(port, &old).status, 401, "{over}");
+        assert_eq!(authority_state(&dir), (false, false));
+        assert_eq!(
+            audit(&dir).last().unwrap(),
+            &format!("expire {} {reason}", n + 1)
+        );
+        // Repeating `init` helps nobody to another ticket.
+        ok("init", &dir);
+        assert_eq!(ticket(&dir), old);
+        assert_eq!(bootstrap(port, &old).status, 401);
+        ok("recover-owner", &dir);
+        secrets.push(old);
+    }
+    ok("recover-owner", &dir);
+    crash(child);
+    let (port, _child) = serve_any_port(&dir);
+    let good = ticket(&dir);
+    let owner = owner_token(&bootstrap(port, &good));
+    ok("init", &dir);
+    let expected = [
+        "issue 1 -",
+        "expire 1 lifetime",
+        "recover - -",
+        "issue 2 -",
+        "expire 2 clock",
+        "recover - -",
+        "issue 3 -",
+        "recover - -",
+        "replace 3 -",
+        "issue 4 -",
+        "redeem 4 -",
+    ];
+    assert_eq!(audit(&dir), expected);
+    let columns = "SELECT group_concat(name,' ') FROM pragma_table_info('bootstrap_audit')";
+    assert_eq!(column(&dir, columns), ["id at_ns event ticket_no reason"]);
+    secrets.extend([good, owner]);
+    let db = std::fs::read(dir.join("authority.sqlite")).unwrap();
+    for secret in &secrets {
+        assert!(!db.windows(64).any(|w| w == secret.as_bytes()));
+    }
+}
+
+/// Recovery and several holders of a ticket at once: whichever comes first, the
+/// records tell one story that fits the state, and only the last ticket is left.
+#[test]
+fn racing_recovery_and_redemption_leave_one_history() {
+    let root = TempDir::new();
+    let dir = clean(&root);
+    ok("init", &dir);
+    let (port, _child) = serve_any_port(&dir);
+    let (mut won, mut lost) = (0, 0);
+    for round in 0..12u64 {
+        let good = ticket(&dir);
+        let from = audit(&dir).len();
+        let replies: Vec<u16> = std::thread::scope(|s| {
+            let recoveries: Vec<_> = (0..2)
+                .map(|_| s.spawn(|| ok("recover-owner", &dir)))
+                .collect();
+            std::thread::sleep(Duration::from_millis(round));
+            let holders: Vec<_> = (0..4)
+                .map(|_| s.spawn(|| bootstrap(port, &good).status))
+                .collect();
+            recoveries.into_iter().for_each(|r| r.join().unwrap());
+            holders.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        // A holder that could not get the lock in time changed nothing.
+        assert!(
+            replies.iter().all(|r| [201, 401, 500].contains(r)),
+            "{replies:?}"
+        );
+        let redeemed = replies.iter().filter(|r| **r == 201).count();
+        assert!(redeemed <= 1);
+        let new = audit(&dir).split_off(from);
+        let events: Vec<_> = new.iter().map(|r| r.split(' ').next().unwrap()).collect();
+        let second = ["recover", "replace", "issue"];
+        let expected = if redeemed == 1 {
+            won += 1;
+            [["redeem", "recover", "issue"], second].concat()
+        } else {
+            lost += 1;
+            [second, second].concat()
+        };
+        assert_eq!(events, expected);
+        assert_eq!(authority_state(&dir), (true, false));
+    }
+    eprintln!("redeemed before recovery: {won}, after: {lost}");
+    let last = ticket(&dir);
+    owner_token(&bootstrap(port, &last));
+    assert_eq!(bootstrap(port, &last).status, 401);
+}
+
+/// A ticket from before tickets had a time ends with the upgrade, under audit. Only
+/// `recover-owner` issues another. All or nothing, and not beside a running server.
+#[test]
+fn an_upgrade_ends_an_unused_undated_ticket() {
+    for op in ["serve", "init", "recover-owner"] {
+        let root = TempDir::new();
+        let dir = clean(&root);
+        ok("init", &dir);
+        let old = ticket(&dir);
+        sql(&dir, TO_FORMAT_7);
+        let version = "SELECT ''||user_version FROM pragma_user_version";
+        let everything = "SELECT name||COALESCE(sql,'') FROM sqlite_master ORDER BY 1";
+        let before = column(&dir, everything);
+
+        let lock = std::fs::File::create(dir.join("server.lock")).unwrap();
+        lock.try_lock().unwrap();
+        refused(op, &dir);
+        drop(lock);
+        // The last statements fail here, after the ticket was withdrawn.
+        sql(
+            &dir,
+            "CREATE TRIGGER ticket_new AFTER DELETE ON meta BEGIN SELECT 1; END;",
+        );
+        refused(op, &dir);
+        sql(&dir, "DROP TRIGGER ticket_new");
+        assert_eq!(column(&dir, version), ["7"]);
+        assert_eq!(column(&dir, everything), before);
+        assert_eq!(authority_state(&dir), (true, false));
+        assert_eq!(ticket(&dir), old);
+
+        if op != "serve" {
+            ok(op, &dir);
+        }
+        let (port, _child) = serve_any_port(&dir);
+        assert_eq!(column(&dir, version), ["8"]);
+        assert_eq!(bootstrap(port, &old).status, 401);
+        let mut expected = vec!["invalidate - undated"];
+        if op != "recover-owner" {
+            assert_eq!(audit(&dir), expected);
+            assert_eq!(authority_state(&dir), (false, false));
+            ok("init", &dir);
+            assert_eq!(ticket(&dir), old, "init issues none");
+            assert_eq!(audit(&dir), expected);
+            ok("recover-owner", &dir);
+        }
+        owner_token(&bootstrap(port, &ticket(&dir)));
+        expected.extend(["recover - -", "issue 1 -", "redeem 1 -"]);
+        assert_eq!(audit(&dir), expected);
+    }
+}
+
+/// An installation that has an owner keeps it, its rights and its data's policy. Only
+/// a running task ends, as with every upgrade.
+#[test]
+fn an_upgrade_keeps_the_owner_and_ends_tasks() {
+    let root = TempDir::new();
+    let dir = clean(&root);
+    let (port, child, owner, cred, _) = start_full(&dir, "full");
+    let alpha = column(&dir, "SELECT public_id FROM tenants").remove(0);
+    assert!(allow_agent_tasks(&dir, &alpha).0);
+    let agent = json_value(&create_agent(port, &owner, &alpha, "triage"));
+    let path = format!(
+        "/api/v1/tenant-ids/{alpha}/agents/{}/tasks",
+        agent["id"].as_str().unwrap()
+    );
+    let body = format!(
+        r#"{{"task":"check","expected_revision":{}}}"#,
+        agent["policy_revision"]
+    );
+    let task = |port| {
+        let r = post_json(port, &path, &body, &owner);
+        assert_eq!(r.status, 201);
+        json_value(&r)["token"].as_str().unwrap().to_string()
+    };
+    let old_task = task(port);
+    crash(child);
+    let kept = "SELECT 'grant '||id||' '||principal_id||COALESCE(tenant_id,'-')||action||resource
+            FROM grants
+        UNION ALL SELECT 'principal '||public_id||COALESCE(disabled_at,'-') FROM principals
+        UNION ALL SELECT 'tenant '||public_id||policy_version||capture FROM tenants
+        UNION ALL SELECT 'credential '||public_id||COALESCE(revoked_ns,'-') FROM credentials
+        UNION ALL SELECT 'audit '||id||at_ns FROM grant_audit
+        UNION ALL SELECT 'meta '||hex(owner_digest) FROM meta ORDER BY 1";
+    let before = column(&dir, kept);
+    let schema = "SELECT name||' '||COALESCE(sql,'') FROM sqlite_master ORDER BY 1";
+    let current = column(&dir, schema);
+    sql(&dir, TO_FORMAT_7);
+
+    let (port, child) = serve_any_port(&dir);
+    assert_eq!(column(&dir, kept), before);
+    assert_eq!(column(&dir, schema), current);
+    assert_eq!(audit(&dir), Vec::<String>::new(), "no ticket was pending");
+    let ends = "SELECT ended_reason FROM agent_tasks";
+    assert_eq!(column(&dir, ends), ["upgrade"]);
+    let status = |port, token: &str| {
+        let auth = [("authorization", bearer(token))];
+        request(port, "GET", "/v1/status", b"", &auth).status
+    };
+    assert_eq!(status(port, &old_task), 401);
+    assert_eq!(status(port, &cred), 200);
+    assert_eq!(
+        status(port, &task(port)),
+        200,
+        "the owner token still works"
+    );
+    crash(child);
+    ok("recover-owner", &dir);
+    assert_eq!(audit(&dir), ["recover - -", "issue 1 -"]);
 }

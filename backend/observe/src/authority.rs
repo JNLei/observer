@@ -26,7 +26,10 @@
 //! statement or transaction. Nothing is cached and there is no owner bypass. A
 //! credential's P1 permissions only narrow what its principal was granted.
 
-use crate::{now_ns, Error, Result};
+use crate::{
+    clock::{domain, elapsed},
+    now_ns, Error, Result,
+};
 use hyper::header::{HeaderMap, AUTHORIZATION};
 use observer_ingest_log::SqliteLog;
 use rusqlite::{
@@ -470,7 +473,7 @@ CREATE TABLE IF NOT EXISTS credentials (
 "#;
 
 /// Authority format, in `PRAGMA user_version`. A newer one is refused.
-const FORMAT: i64 = 7;
+const FORMAT: i64 = 8;
 
 /// Format 0 to 1: identities. A P1 binary could still write to format 1, so its
 /// rows may lack them until [`BACKFILL`].
@@ -847,6 +850,49 @@ CREATE TRIGGER task_audit_unchanged BEFORE UPDATE ON task_audit
 PRAGMA user_version=7;
 "#;
 
+/// Format 7 to 8: bootstrap tickets expire, and what happens to them is recorded.
+///
+/// The time a ticket was issued is kept on both clocks, with the [`domain`] in which
+/// the elapsed one was read. An unused ticket of an older format has no such time, so
+/// it ends here, and only `recover-owner` issues another. The owner and all rights
+/// stay as they are.
+///
+/// Older binaries would accept a ticket after its time and record nothing, and are
+/// stopped.
+const UPGRADE_8: &str = r#"
+ALTER TABLE meta ADD COLUMN ticket_no INTEGER;
+ALTER TABLE meta ADD COLUMN ticket_wall_ns INTEGER;
+ALTER TABLE meta ADD COLUMN ticket_elapsed_ns INTEGER;
+ALTER TABLE meta ADD COLUMN ticket_clock TEXT;
+CREATE TABLE bootstrap_audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at_ns INTEGER NOT NULL,
+    event TEXT NOT NULL CHECK(event IN
+        ('issue','redeem','expire','replace','invalidate','recover')),
+    ticket_no INTEGER,
+    reason TEXT CHECK(reason IN ('lifetime','clock','undated')),
+    CHECK((ticket_no IS NULL) = (event IN ('invalidate','recover'))),
+    CHECK((reason IS NOT NULL) = (event IN ('expire','invalidate')))
+);
+INSERT INTO bootstrap_audit(at_ns,event,reason)
+    SELECT CAST(unixepoch('subsec')*1000 AS INTEGER)*1000000,'invalidate','undated'
+        FROM meta WHERE ticket IS NOT NULL;
+UPDATE meta SET ticket=NULL;
+CREATE TRIGGER ticket_new BEFORE INSERT ON meta
+    WHEN NEW.ticket IS NOT NULL AND (NEW.ticket_no IS NULL OR NEW.ticket_wall_ns IS NULL
+        OR NEW.ticket_elapsed_ns IS NULL OR NEW.ticket_clock IS NULL)
+    BEGIN SELECT RAISE(ABORT,'a ticket needs its time of issue'); END;
+CREATE TRIGGER ticket_changed BEFORE UPDATE ON meta
+    WHEN NEW.ticket IS NOT NULL AND (NEW.ticket_no IS NULL OR NEW.ticket_wall_ns IS NULL
+        OR NEW.ticket_elapsed_ns IS NULL OR NEW.ticket_clock IS NULL)
+    BEGIN SELECT RAISE(ABORT,'a ticket needs its time of issue'); END;
+CREATE TRIGGER bootstrap_audit_kept BEFORE DELETE ON bootstrap_audit
+    BEGIN SELECT RAISE(ABORT,'audit records are only added'); END;
+CREATE TRIGGER bootstrap_audit_unchanged BEFORE UPDATE ON bootstrap_audit
+    BEGIN SELECT RAISE(ABORT,'audit records are only added'); END;
+PRAGMA user_version=8;
+"#;
+
 /// End every task, for `reason`. Every upgrade from format 7 on starts with this, so
 /// that no later step has to carry a live task, or what it rests on, across a change of
 /// tables. No server is running then, and a task lasts minutes.
@@ -891,6 +937,9 @@ fn upgrade(tx: &Transaction<'_>) -> Result<()> {
     } else if from < FORMAT {
         end_tasks(tx, "upgrade")?;
     }
+    if from < 8 {
+        tx.execute_batch(UPGRADE_8)?;
+    }
     Ok(())
 }
 
@@ -915,13 +964,72 @@ pub struct Authority {
     /// Replaces both clocks in unit tests.
     #[cfg(test)]
     test_now: Mutex<Option<Result<Now>>>,
+    /// Replaces [`domain`] in unit tests.
+    #[cfg(test)]
+    test_domain: Mutex<Option<Result<&'static str>>>,
 }
 
-/// One reading of both clocks. A task needs both to be before its end.
+/// One reading of both clocks. A task or ticket needs both to be before its end.
 #[derive(Clone, Copy)]
 struct Now {
     wall_ns: i64,
     elapsed: Duration,
+}
+
+/// How long a bootstrap ticket may be used (owner decision, 2026-12-27).
+const TICKET_LIFETIME: Duration = Duration::from_secs(15 * 60);
+
+/// When a pending ticket was issued, and where [`Now::elapsed`] was read then.
+struct Issued {
+    no: i64,
+    wall_ns: i64,
+    elapsed_ns: i64,
+    domain: String,
+}
+
+enum TicketState {
+    Usable,
+    /// The wall clock is before the issue, so it is wrong, but may be put right.
+    NotYet,
+    /// Over for good, for this reason.
+    Over(&'static str),
+}
+
+impl Issued {
+    fn state(&self, now: Now, domain: &str) -> Result<TicketState> {
+        // After a reboot or in another time namespace nobody can tell how long ago the
+        // issue was, and in the same one time does not run backwards.
+        let issued = u64::try_from(self.elapsed_ns).map_err(|_| Error::Internal)?;
+        let passed = match now.elapsed.checked_sub(Duration::from_nanos(issued)) {
+            Some(passed) if domain == self.domain => passed,
+            _ => return Ok(TicketState::Over("clock")),
+        };
+        let lifetime = TICKET_LIFETIME.as_nanos() as i64;
+        let end = self.wall_ns.checked_add(lifetime).ok_or(Error::Internal)?;
+        Ok(if passed >= TICKET_LIFETIME || now.wall_ns >= end {
+            TicketState::Over("lifetime")
+        } else if now.wall_ns < self.wall_ns {
+            TicketState::NotYet
+        } else {
+            TicketState::Usable
+        })
+    }
+}
+
+/// Record what happened to a ticket or the owner. The caller's transaction covers
+/// both. There is no actor: whoever holds the operator's account or the ticket.
+fn record_bootstrap(
+    db: &Connection,
+    at_ns: i64,
+    event: &str,
+    ticket: Option<i64>,
+    reason: Option<&str>,
+) -> Result<()> {
+    db.execute(
+        "INSERT INTO bootstrap_audit(at_ns,event,ticket_no,reason) VALUES(?1,?2,?3,?4)",
+        params![at_ns, event, ticket, reason],
+    )?;
+    Ok(())
 }
 
 /// Lock wait on the serving path.
@@ -1025,27 +1133,6 @@ fn clock() -> Result<i64> {
     }
 }
 
-/// Time that has passed since some fixed point. Setting the wall clock does not change
-/// it, and time asleep counts, which `Instant` leaves out on both systems. It means
-/// nothing in another process or after a reboot.
-fn elapsed() -> Result<Duration> {
-    #[cfg(target_os = "macos")]
-    const CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC_RAW;
-    #[cfg(target_os = "linux")]
-    const CLOCK: libc::clockid_t = libc::CLOCK_BOOTTIME;
-    let mut t = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: `t` is a valid timespec that the call only writes to.
-    if unsafe { libc::clock_gettime(CLOCK, &mut t) } != 0 {
-        return Err(Error::Internal);
-    }
-    let seconds = u64::try_from(t.tv_sec).map_err(|_| Error::Internal)?;
-    let nanos = u32::try_from(t.tv_nsec).map_err(|_| Error::Internal)?;
-    Ok(Duration::new(seconds, nanos))
-}
-
 /// An authority that cannot be used now is a retryable refusal.
 fn retryable(e: Error) -> Error {
     match e {
@@ -1106,6 +1193,8 @@ impl Authority {
             deadlines: Mutex::default(),
             #[cfg(test)]
             test_now: Mutex::default(),
+            #[cfg(test)]
+            test_domain: Mutex::default(),
         })
     }
 
@@ -1122,6 +1211,14 @@ impl Authority {
             wall_ns: clock()?,
             elapsed: elapsed()?,
         })
+    }
+
+    fn domain(&self) -> Result<String> {
+        #[cfg(test)]
+        if let Some(name) = *self.test_domain.lock().unwrap() {
+            return name.map(str::to_owned);
+        }
+        domain()
     }
 
     /// Whether `task` was issued by this process and its lifetime has not passed.
@@ -1182,12 +1279,41 @@ impl Authority {
             Some(ticket) => ticket,
             None => Ticket::write(dir)?,
         };
+        // Its time starts before anybody can read it.
+        let (domain, now) = (self.domain()?, self.now()?);
+        if recover {
+            let pending: Option<i64> = tx.query_row(
+                "SELECT (SELECT ticket_no FROM meta WHERE slot=1 AND ticket IS NOT NULL)",
+                [],
+                |r| r.get(0),
+            )?;
+            record_bootstrap(&tx, now.wall_ns, "recover", None, None)?;
+            if pending.is_some() {
+                record_bootstrap(&tx, now.wall_ns, "replace", pending, None)?;
+            }
+        }
+        let no: i64 = tx.query_row(
+            "SELECT COALESCE(max(ticket_no),0)+1 FROM bootstrap_audit",
+            [],
+            |r| r.get(0),
+        )?;
+        let elapsed_ns = i64::try_from(now.elapsed.as_nanos()).map_err(|_| Error::Internal)?;
         tx.execute(
-            "INSERT INTO meta(slot,ticket,owner_digest) VALUES(1,?1,NULL)
-             ON CONFLICT(slot) DO UPDATE SET ticket=excluded.ticket,owner_digest=NULL",
-            [Key::from_secret(ticket.token.as_bytes()).0.as_slice()],
-        )
-        .map_err(|_| Error::Internal)?;
+            "INSERT INTO meta(slot,ticket,owner_digest,ticket_no,ticket_wall_ns,
+                 ticket_elapsed_ns,ticket_clock) VALUES(1,?1,NULL,?2,?3,?4,?5)
+             ON CONFLICT(slot) DO UPDATE SET ticket=excluded.ticket,owner_digest=NULL,
+                 ticket_no=excluded.ticket_no,ticket_wall_ns=excluded.ticket_wall_ns,
+                 ticket_elapsed_ns=excluded.ticket_elapsed_ns,
+                 ticket_clock=excluded.ticket_clock",
+            params![
+                Key::from_secret(ticket.token.as_bytes()).0.as_slice(),
+                no,
+                now.wall_ns,
+                elapsed_ns,
+                domain
+            ],
+        )?;
+        record_bootstrap(&tx, now.wall_ns, "issue", Some(no), None)?;
         // Publish the private ticket before committing its hash.
         ticket.publish(dir)?;
         tx.commit().map_err(|_| Error::Internal)?;
@@ -1300,20 +1426,47 @@ impl Authority {
 
     /// Consume the bootstrap ticket and mint the owner credential. The first
     /// use also creates the owner principal; after recovery it is reused.
+    ///
+    /// One transaction decides whether the ticket may still be used, and consumes and
+    /// records it. If its time is over, it ends for good. If that cannot be told now,
+    /// nothing changes.
     pub fn bootstrap(&self, key: &Key) -> Result<Credential> {
         let token = random_hex::<32>()?;
         let mut db = self.db()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let count = tx
-            .execute(
-                "UPDATE meta SET ticket=NULL,owner_digest=?1 WHERE slot=1 AND ticket=?2",
-                params![
-                    Key::from_secret(token.as_bytes()).0.as_slice(),
-                    key.0.as_slice()
-                ],
+        let issued = tx
+            .query_row(
+                "SELECT ticket_no,ticket_wall_ns,ticket_elapsed_ns,ticket_clock
+                 FROM meta WHERE slot=1 AND ticket=?1",
+                [key.0.as_slice()],
+                |r| {
+                    Ok(Issued {
+                        no: r.get(0)?,
+                        wall_ns: r.get(1)?,
+                        elapsed_ns: r.get(2)?,
+                        domain: r.get(3)?,
+                    })
+                },
             )
-            .map_err(|_| Error::Internal)?;
-        if count != 1 {
+            .optional()?
+            .ok_or(Error::Unauthenticated)?;
+        let (domain, now) = (self.domain()?, self.now()?);
+        let (event, reason, owner) = match issued.state(now, &domain)? {
+            TicketState::Usable => {
+                let digest = Key::from_secret(token.as_bytes()).0;
+                ("redeem", None, Some(digest))
+            }
+            TicketState::NotYet => return Err(Error::Unauthenticated),
+            TicketState::Over(reason) => ("expire", Some(reason), None),
+        };
+        tx.execute(
+            "UPDATE meta SET ticket=NULL,ticket_no=NULL,ticket_wall_ns=NULL,
+                 ticket_elapsed_ns=NULL,ticket_clock=NULL,owner_digest=?1 WHERE slot=1",
+            [owner.as_ref().map(|digest| digest.as_slice())],
+        )?;
+        record_bootstrap(&tx, now.wall_ns, event, Some(issued.no), reason)?;
+        if owner.is_none() {
+            tx.commit()?;
             return Err(Error::Unauthenticated);
         }
         let created = tx.execute(
@@ -2359,7 +2512,7 @@ impl observer_ingest_log::CommitGuard for CommitCheck {
 mod tests {
     use super::*;
 
-    /// No released upgrade runs [`end_tasks`] yet, so it is tested on its own.
+    /// [`end_tasks`] on its own. `agents.rs` runs a whole upgrade over a live task.
     #[test]
     fn a_later_upgrade_ends_every_task() {
         let db = Connection::open_in_memory().unwrap();
@@ -2752,11 +2905,284 @@ mod tests {
         batch("COMMIT");
         assert_eq!(f.value(recorded), 1);
     }
+    /// A private state directory, removed at the end.
+    struct Dir(PathBuf);
 
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// An installation whose first ticket was issued at the tests' time of issue.
+    struct Pending {
+        dir: Dir,
+        authority: Authority,
+    }
+
+    const LIFETIME: i64 = 900 * SECOND;
+
+    fn pending() -> Pending {
+        let name = format!("observe-ticket-{}", random_hex::<8>().unwrap());
+        let dir = Dir(std::env::temp_dir().join(name));
+        DirBuilder::new().mode(0o700).create(&dir.0).unwrap();
+        let authority = Authority::open(&dir.0, true).unwrap();
+        let p = Pending { dir, authority };
+        p.at(0, 0);
+        p.authority.provision(&p.dir.0, false).unwrap();
+        p
+    }
+
+    impl Pending {
+        fn at(&self, wall: i64, elapsed: i64) {
+            *self.authority.test_now.lock().unwrap() = Some(Ok(Now {
+                wall_ns: WALL + wall,
+                elapsed: ELAPSED + Duration::from_nanos(elapsed as u64),
+            }));
+        }
+
+        fn domain(&self, name: Result<&'static str>) {
+            *self.authority.test_domain.lock().unwrap() = Some(name);
+        }
+
+        fn ticket(&self) -> String {
+            let raw = fs::read_to_string(self.dir.0.join("bootstrap.token")).unwrap();
+            raw.trim().to_string()
+        }
+
+        /// Present the published ticket: `None` if it made an owner.
+        fn redeem(&self) -> Option<Error> {
+            let key = Key::from_token(&self.ticket()).unwrap();
+            self.authority.bootstrap(&key).err()
+        }
+
+        fn recover(&self) -> Result<()> {
+            self.authority.provision(&self.dir.0, true)
+        }
+
+        fn sql(&self, sql: &str) {
+            self.authority.db().unwrap().execute_batch(sql).unwrap();
+        }
+
+        /// Each record as `event number reason`.
+        fn audit(&self) -> Vec<String> {
+            self.rows(
+                "SELECT event||' '||COALESCE(ticket_no,'-')||' '||COALESCE(reason,'-')
+                 FROM bootstrap_audit ORDER BY id",
+            )
+        }
+
+        fn rows(&self, sql: &str) -> Vec<String> {
+            let db = self.authority.db().unwrap();
+            let mut stmt = db.prepare(sql).unwrap();
+            let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+            rows.map(rusqlite::Result::unwrap).collect()
+        }
+
+        /// Everything that a refused operation must leave alone.
+        fn state(&self) -> (Vec<String>, Vec<String>, String) {
+            let meta = "SELECT quote(ticket)||quote(owner_digest)||quote(ticket_no)
+                ||quote(ticket_wall_ns)||quote(ticket_elapsed_ns)||quote(ticket_clock)
+                FROM meta";
+            (self.rows(meta), self.audit(), self.ticket())
+        }
+    }
+
+    const REFUSED: Option<Error> = Some(Error::Unauthenticated);
+
+    /// Fifteen minutes on both clocks, exclusive, and the earlier one counts. A ticket
+    /// that was found over stays so when the clocks are put back.
     #[test]
-    fn elapsed_time_runs() {
-        let start = elapsed().unwrap();
-        std::thread::sleep(Duration::from_millis(5));
-        assert!(elapsed().unwrap() - start >= Duration::from_millis(5));
+    fn a_ticket_lasts_fifteen_minutes() {
+        for (wall, elapsed, usable) in [
+            (0, 0, true),
+            (LIFETIME - 1, LIFETIME - 1, true),
+            (LIFETIME, 0, false),
+            (0, LIFETIME, false),
+            (LIFETIME, LIFETIME, false),
+        ] {
+            let p = pending();
+            p.at(wall, elapsed);
+            let refused = if usable { None } else { REFUSED };
+            assert_eq!(p.redeem(), refused, "{wall} {elapsed}");
+            let end = ["expire 1 lifetime", "redeem 1 -"][usable as usize];
+            assert_eq!(p.audit(), ["issue 1 -", end]);
+            let at = p.rows("SELECT ''||at_ns FROM bootstrap_audit ORDER BY id");
+            assert_eq!(at, [WALL, WALL + wall].map(|at| at.to_string()));
+            // Over or used, it is the same: refused without another record.
+            p.at(0, 0);
+            assert_eq!(p.redeem(), REFUSED);
+            assert_eq!(p.audit().len(), 2);
+            // `init` does not replace it, and recovery does, from its own time on.
+            p.authority.provision(&p.dir.0, false).unwrap();
+            assert_eq!(p.audit().len(), 2);
+            assert_eq!(p.redeem(), REFUSED);
+            p.at(2 * LIFETIME, 2 * LIFETIME);
+            p.recover().unwrap();
+            assert_eq!(p.audit()[2..], ["recover - -", "issue 2 -"]);
+            p.at(3 * LIFETIME - 1, 3 * LIFETIME - 1);
+            assert_eq!(p.redeem(), None);
+        }
+    }
+
+    /// The elapsed time counts only on the clock that was read at the issue. The wall
+    /// clock alone never makes a ticket usable.
+    #[test]
+    fn a_ticket_ends_with_its_clock() {
+        // Another boot or time namespace, with everything else in order.
+        let p = pending();
+        p.domain(Ok("another"));
+        p.at(1, 1);
+        assert_eq!(p.redeem(), REFUSED);
+        assert_eq!(p.audit(), ["issue 1 -", "expire 1 clock"]);
+        *p.authority.test_domain.lock().unwrap() = None;
+        assert_eq!(p.redeem(), REFUSED, "for good");
+        // Less time than at the issue, though the boot has the same name.
+        let p = pending();
+        *p.authority.test_now.lock().unwrap() = Some(Ok(Now {
+            wall_ns: WALL + 1,
+            elapsed: ELAPSED - Duration::from_nanos(1),
+        }));
+        assert_eq!(p.redeem(), REFUSED);
+        assert_eq!(p.audit(), ["issue 1 -", "expire 1 clock"]);
+    }
+
+    /// A wall clock before the issue refuses, but the ticket works once it is right.
+    #[test]
+    fn a_ticket_from_the_future_waits() {
+        let p = pending();
+        let before = p.state();
+        p.at(-1, 1);
+        assert_eq!(p.redeem(), REFUSED);
+        assert_eq!(p.state(), before);
+        p.at(0, 1);
+        assert_eq!(p.redeem(), None);
+        // Its time runs on meanwhile.
+        let p = pending();
+        p.at(-1, LIFETIME);
+        assert_eq!(p.redeem(), REFUSED);
+        assert_eq!(p.audit(), ["issue 1 -", "expire 1 lifetime"]);
+    }
+
+    /// If the time or its source cannot be read, no ticket is accepted or issued, and
+    /// nothing changes. The same goes for an issue that was stored wrong.
+    #[test]
+    fn unknown_time_refuses_and_changes_nothing() {
+        let p = pending();
+        let before = p.state();
+        let failed = Some(Error::Internal);
+        for broken in ["clock", "domain"] {
+            if broken == "clock" {
+                *p.authority.test_now.lock().unwrap() = Some(Err(Error::Internal));
+            } else {
+                p.at(1, 1);
+                p.domain(Err(Error::Internal));
+            }
+            assert_eq!(p.redeem(), failed, "{broken}");
+            assert_eq!(p.recover().err(), failed, "{broken}");
+            assert_eq!(p.state(), before, "{broken}");
+        }
+        // Nor does a first `init` leave anything usable behind.
+        let empty = Dir(p.dir.0.with_extension("empty"));
+        let authority = Authority::open(&empty.0, true).unwrap();
+        *authority.test_domain.lock().unwrap() = Some(Err(Error::Internal));
+        assert_eq!(authority.provision(&empty.0, false).err(), failed);
+        assert!(!empty.0.join("bootstrap.token").exists());
+        *authority.test_domain.lock().unwrap() = None;
+        authority.provision(&empty.0, false).unwrap();
+
+        *p.authority.test_domain.lock().unwrap() = None;
+        for wrong in [
+            "ticket_elapsed_ns=-1",
+            "ticket_elapsed_ns='x'",
+            "ticket_wall_ns=9223372036854775807",
+            "ticket_wall_ns='x'",
+            "ticket_no='x'",
+        ] {
+            let p = pending();
+            p.sql(&format!("UPDATE meta SET {wrong}"));
+            let before = p.state();
+            p.at(1, 1);
+            assert_eq!(p.redeem(), failed, "{wrong}");
+            assert_eq!(p.state(), before, "{wrong}");
+        }
+        for column in ["no", "wall_ns", "elapsed_ns", "clock"] {
+            let undated = format!("UPDATE meta SET ticket_{column}=NULL");
+            assert!(p.authority.db().unwrap().execute(&undated, []).is_err());
+        }
+    }
+
+    /// Whatever cannot be recorded does not happen, whichever record fails.
+    #[test]
+    fn a_ticket_changes_only_with_its_record() {
+        let p = pending();
+        let break_audit = |event: &str| {
+            p.sql(&format!(
+                "CREATE TRIGGER broken BEFORE INSERT ON bootstrap_audit WHEN NEW.event='{event}'
+                     BEGIN SELECT RAISE(ABORT,'injected'); END;"
+            ))
+        };
+        let failed = Some(Error::Internal);
+        let before = p.state();
+        for event in ["recover", "replace", "issue"] {
+            break_audit(event);
+            assert_eq!(p.recover().err(), failed, "{event}");
+            assert_eq!(p.state(), before, "{event}");
+            p.sql("DROP TRIGGER broken");
+        }
+        break_audit("redeem");
+        assert_eq!(p.redeem(), failed);
+        assert_eq!(p.state(), before);
+        assert!(p.rows("SELECT name FROM principals").is_empty());
+        p.sql("DROP TRIGGER broken");
+        break_audit("expire");
+        p.at(0, LIFETIME);
+        assert_eq!(p.redeem(), failed);
+        assert_eq!(p.state(), before);
+        p.sql("DROP TRIGGER broken");
+        assert_eq!(p.redeem(), REFUSED);
+        assert_eq!(p.audit(), ["issue 1 -", "expire 1 lifetime"]);
+        for refused in [
+            "DELETE FROM bootstrap_audit",
+            "UPDATE bootstrap_audit SET at_ns=0",
+        ] {
+            assert!(p.authority.db().unwrap().execute(refused, []).is_err());
+        }
+    }
+    /// If the new ticket cannot be published, nothing changes. If it was, but the
+    /// commit fails, it is unusable and so says the state. Running it again helps.
+    #[test]
+    fn an_uncertain_publication_can_be_repeated() {
+        let p = pending();
+        let (meta, audit, first) = p.state();
+        let published = p.dir.0.join("bootstrap.token");
+        fs::remove_file(&published).unwrap();
+        DirBuilder::new().create(&published).unwrap();
+        assert!(p.recover().is_err());
+        fs::remove_dir(&published).unwrap();
+        fs::write(&published, &first).unwrap();
+        assert_eq!(p.state(), (meta.clone(), audit.clone(), first.clone()));
+
+        p.sql(
+            "CREATE TABLE doubt(x REFERENCES principals(id) DEFERRABLE INITIALLY DEFERRED);
+             CREATE TRIGGER doubt AFTER INSERT ON bootstrap_audit
+                 BEGIN INSERT INTO doubt VALUES(999); END;",
+        );
+        assert!(p.recover().is_err());
+        let state = p.state();
+        assert_ne!(state.2, first, "published before the commit");
+        assert_eq!((state.0, state.1), (meta, audit));
+        assert_eq!(p.redeem(), REFUSED);
+        p.sql("DROP TRIGGER doubt; DROP TABLE doubt;");
+        p.recover().unwrap();
+        assert_eq!(p.redeem(), None);
+        let expected = [
+            "issue 1 -",
+            "recover - -",
+            "replace 1 -",
+            "issue 2 -",
+            "redeem 2 -",
+        ];
+        assert_eq!(p.audit(), expected);
     }
 }

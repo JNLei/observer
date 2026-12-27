@@ -35,6 +35,7 @@ pub mod admission;
 pub mod api;
 pub mod authority;
 pub mod capture;
+mod clock;
 pub mod consumer;
 pub mod ingest;
 pub mod otlp;
