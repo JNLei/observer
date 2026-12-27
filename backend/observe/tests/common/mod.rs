@@ -232,7 +232,143 @@ pub fn gzip(data: &[u8]) -> Vec<u8> {
 // Provisioning
 // ---------------------------------------------------------------------------
 
-/// Turns a current authority back into format 3: no `change:grants`, nor room for
+/// Turns a current authority back into format 5: no agents, their tasks and rights,
+/// nor room for them, and names unique per tenant alone. The highest keys ever given
+/// stay recorded.
+pub const TO_FORMAT_5: &str = "
+    PRAGMA foreign_keys=OFF;
+    BEGIN;
+    DROP TRIGGER task_owner;
+    DROP TABLE task_audit;
+    DROP TABLE agent_tasks;
+    CREATE TABLE kept AS SELECT * FROM principals WHERE kind<>'agent';
+    CREATE TABLE kept_grants AS SELECT * FROM grants
+        WHERE principal_id IN (SELECT id FROM principals WHERE kind<>'agent')
+            AND action||':'||resource NOT IN ('create:agents','delegate:status','revoke:tasks');
+    CREATE TABLE kept_audit AS SELECT * FROM grant_audit
+        WHERE principal_id IN (SELECT id FROM principals WHERE kind<>'agent')
+            AND action||':'||resource NOT IN ('create:agents','delegate:status','revoke:tasks');
+    CREATE TABLE kept_sequence AS SELECT name,seq FROM sqlite_sequence
+        WHERE name IN ('principals','grants','grant_audit');
+    DROP TABLE principals;
+    DROP TABLE grants;
+    DROP TABLE grant_audit;
+    CREATE TABLE principals (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        public_id TEXT NOT NULL UNIQUE,
+        kind TEXT NOT NULL CHECK(kind IN ('human','service_account')),
+        tenant_id INTEGER REFERENCES tenants(id),
+        name TEXT NOT NULL,
+        first_owner INTEGER NOT NULL DEFAULT 0 CHECK(first_owner IN (0,1)),
+        disabled_at INTEGER,
+        CHECK((kind='human') = (tenant_id IS NULL)),
+        CHECK(first_owner=0 OR kind='human'),
+        UNIQUE(tenant_id, name)
+    );
+    CREATE TABLE grants (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        principal_id INTEGER NOT NULL REFERENCES principals(id),
+        tenant_id INTEGER REFERENCES tenants(id),
+        action TEXT NOT NULL,
+        resource TEXT NOT NULL,
+        CHECK(action||':'||resource IN ('ingest:logs','ingest:spans','read:status',
+            'create:tenants','issue:credentials','revoke:credentials',
+            'discover:tenant','discover:service_accounts','change:grants')),
+        CHECK((tenant_id IS NULL) = (resource='tenants'))
+    );
+    CREATE TABLE grant_audit (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        at_ns INTEGER NOT NULL,
+        source TEXT NOT NULL
+            CHECK(source IN ('create_tenant','issue_credential','change_grants','operator')),
+        actor_id INTEGER REFERENCES principals(id),
+        tenant_id INTEGER NOT NULL REFERENCES tenants(id),
+        principal_id INTEGER NOT NULL REFERENCES principals(id),
+        change TEXT NOT NULL CHECK(change IN ('add','remove')),
+        action TEXT NOT NULL,
+        resource TEXT NOT NULL,
+        policy_revision INTEGER NOT NULL,
+        CHECK((actor_id IS NULL) = (source='operator'))
+    );
+    INSERT INTO principals SELECT * FROM kept;
+    INSERT INTO grants SELECT * FROM kept_grants;
+    INSERT INTO grant_audit SELECT * FROM kept_audit;
+    DELETE FROM sqlite_sequence
+        WHERE name IN ('principals','grants','grant_audit','agent_tasks','task_audit');
+    INSERT INTO sqlite_sequence SELECT * FROM kept_sequence;
+    DROP TABLE kept;
+    DROP TABLE kept_grants;
+    DROP TABLE kept_audit;
+    DROP TABLE kept_sequence;
+    CREATE UNIQUE INDEX principals_first_owner ON principals(first_owner) WHERE first_owner=1;
+    CREATE INDEX principals_page ON principals(tenant_id, public_id);
+    CREATE UNIQUE INDEX grants_binding
+        ON grants(principal_id, COALESCE(tenant_id,0), action, resource);
+    CREATE TRIGGER policy_principal AFTER UPDATE ON principals WHEN NEW.tenant_id IS NOT NULL
+        BEGIN UPDATE tenants SET policy_version=policy_version+1 WHERE id=NEW.tenant_id; END;
+    CREATE TRIGGER policy_grant_new AFTER INSERT ON grants WHEN NEW.tenant_id IS NOT NULL
+        BEGIN UPDATE tenants SET policy_version=policy_version+1 WHERE id=NEW.tenant_id; END;
+    CREATE TRIGGER policy_grant_gone AFTER DELETE ON grants WHEN OLD.tenant_id IS NOT NULL
+        BEGIN UPDATE tenants SET policy_version=policy_version+1 WHERE id=OLD.tenant_id; END;
+    CREATE TRIGGER grants_immutable BEFORE UPDATE ON grants
+        BEGIN SELECT RAISE(ABORT,'grants are added or removed, not changed'); END;
+    CREATE TRIGGER grant_audit_kept BEFORE DELETE ON grant_audit
+        BEGIN SELECT RAISE(ABORT,'audit records are only added'); END;
+    CREATE TRIGGER grant_audit_unchanged BEFORE UPDATE ON grant_audit
+        BEGIN SELECT RAISE(ABORT,'audit records are only added'); END;
+    PRAGMA user_version=5;
+    COMMIT;
+    PRAGMA foreign_keys=ON;";
+
+/// Turns a current authority back into format 6, which only unreleased builds wrote:
+/// format 5 plus agents that hold nothing.
+pub fn to_format_6() -> String {
+    let mut sql = TO_FORMAT_5.to_string();
+    for (five, six) in [
+        ("FROM principals WHERE kind<>'agent';", "FROM principals;"),
+        (
+            "kind IN ('human','service_account')",
+            "kind IN ('human','service_account','agent')",
+        ),
+        ("UNIQUE(tenant_id, name)", "UNIQUE(tenant_id, kind, name)"),
+        (
+            "principals(tenant_id, public_id)",
+            "principals(tenant_id, kind, public_id)",
+        ),
+        ("user_version=5", "user_version=6"),
+    ] {
+        assert_eq!(sql.matches(five).count(), 1, "{five}");
+        sql = sql.replace(five, six);
+    }
+    sql
+}
+
+/// The operator opt-in that agents need: `observe allow-agent-tasks`.
+pub fn allow_agent_tasks(dir: &Path, tenant: &str) -> (bool, String) {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_observer-observe"))
+        .arg("allow-agent-tasks")
+        .arg(dir)
+        .arg(tenant)
+        .output()
+        .unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    (out.status.success(), text.trim().to_string())
+}
+
+/// Create an agent at the tenant's current revision, both by public id.
+pub fn create_agent(port: u16, owner: &str, tenant: &str, name: &str) -> Response {
+    let path = format!("/api/v1/tenant-ids/{tenant}");
+    let accounts = format!("{path}/service-accounts");
+    let auth = [("authorization", bearer(owner))];
+    let listed = json_value(&request(port, "GET", &accounts, b"", &auth));
+    let body = format!(
+        r#"{{"name":"{name}","expected_revision":{}}}"#,
+        listed["policy_revision"]
+    );
+    post_json(port, &format!("{path}/agents"), &body, owner)
+}
+
+/// Turns a format 5 authority back into format 3: no `change:grants`, nor room for
 /// it, and no audit.
 pub const TO_FORMAT_3: &str = "
     DROP TABLE grant_audit;

@@ -14,7 +14,7 @@ SQLite authority, numeric tenant keys in the ingest logs, and a bootstrap ticket
 
 | | Choice | Implemented |
 | --- | --- | --- |
-| 1 | **Embedded, typed, default-deny grants** in the local service, not an external policy engine | Yes, for the ingest, status, credential, listing and grant routes. Environments, agents and delegation are later slices |
+| 1 | **Embedded, typed, default-deny grants** in the local service, not an external policy engine | Yes, for the ingest, status, credential, listing, grant, agent and task routes. Environments and any other delegation are later slices |
 | 2 | **Immutable internal tenant keys plus opaque public ids.** Names are labels. Principals follow the same rule | Yes |
 | 3 | **Transactional policy revisions, read per operation** | Yes, per tenant. The decision is repeated on current state before each commit |
 | 4 | **Deny when current authority is unavailable.** No cached or stale allowance | Each request and commit reads the local authority and fails if it cannot. No timing guarantee is claimed |
@@ -23,9 +23,12 @@ SQLite authority, numeric tenant keys in the ingest logs, and a bootstrap ticket
 Consequences of 2 for the data model:
 
 - The first owner is an installation-wide human principal that survives owner
-  recovery. Other humans, agents and delegation are not modelled yet.
+  recovery. Other humans are not modelled yet.
 - A service account belongs to exactly one tenant. Credentials act for it, so
   rotating a credential does not change who acted.
+- An agent also belongs to exactly one tenant. Names are unique per tenant and kind,
+  and every decision names the kind it expects, so an agent is never taken for a
+  service account. It has no credential of its own.
 
 Consequences of 1 and 3:
 
@@ -66,6 +69,24 @@ Consequences of 1 and 3:
 - Rotation overlaps (owner decision, 2026-12-26). The original credential stays
   valid until it is revoked explicitly, because revoking permanently holds its
   undelivered batches.
+- An agent acts only through a task that a human delegates to it (owner decision,
+  2026-12-27). A task has its own token, five minutes unless asked otherwise and
+  fifteen at most, cannot be extended or passed on, and reads one tenant's status only.
+  Each use needs the current rights of both agent and delegator and the task's scope.
+- Only the local operator can let the owner create agents and delegate, one tenant at
+  a time. New tenants do not bring it, unlike `change:grants`.
+- Whoever delegated a task can end it whatever rights they have lost. Anyone else needs
+  `revoke:tasks`.
+- Whatever takes away something a task rests on ends the task for good in the same
+  transaction, by database triggers, so that no path can forget it: a withdrawn grant,
+  a disabled principal, owner recovery. Checking current rights alone would revive a
+  task when they return, and the owner stays the same principal through recovery. An
+  upgrade that replaces `principals`, `grants` or `meta` must recreate the triggers,
+  and every later upgrade ends all tasks first.
+- A task's lifetime is limited by the wall clock and by the time passed since its issue
+  on a clock that cannot be set and counts sleep. The latter means nothing in another
+  process, so it is not stored, and starting a server ends every task instead.
+- Issuing, using and ending a task are audited as part of the same transaction.
 - Older binaries cannot enforce this, so the upgraded format deliberately stops
   them. There is no rollback in place.
 
@@ -93,14 +114,17 @@ engine would add a component without removing one.
 
 ## Still open
 
-- Delegation, and changes to the owner's own grants.
+- Who else may delegate or hold `revoke:tasks`, any scope but status, onward
+  delegation, and agents that run without a human's task.
+- Listing and disabling agents, listing tasks, and withdrawing the operator's opt-in.
+- Changes to the owner's own grants.
 - Whether issuing should refuse an account that lacks `read:status`. It cannot be
   requested, so for now issuing succeeds and the credential cannot read status.
 - Reading the audit through the API, and how long to keep it.
 - Credential discovery: no route lists credentials, so one whose id was lost
   cannot be revoked through the API.
-- Audit of bootstrap and upgrades, of issuing, rotating and revoking credentials, and of refused
-  requests.
+- Audit of bootstrap and upgrades, of issuing, rotating and revoking credentials, and
+  of refused requests, including refused uses of a task.
 - Linking a replacement credential to its original. Only their shared service
   account is recorded.
 - Ticket expiry, stale-backup detection and production revocation timing.
@@ -111,5 +135,5 @@ Storage engines stay with G2 ([ADR-025](ADR-025-g2-engine-decision.md)).
 
 `backend/observe/tests/bootstrap.rs`, `principals.rs`, `authorization.rs`,
 `discovery.rs`, `service_accounts.rs`, `rotation.rs`, `commit_order.rs`,
-`grant_changes.rs` and `policy_api.rs`, toward TEST-053, TEST-005 and TEST-006. None
-of the three is complete.
+`grant_changes.rs`, `policy_api.rs`, `agents.rs` and `agent_tasks.rs`, toward TEST-053, TEST-005 and
+TEST-006. None of the three is complete.

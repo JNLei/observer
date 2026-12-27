@@ -267,7 +267,7 @@ fn p1_authority_upgrades_on_serve_and_keeps_its_log_scoping() {
 
     // No `init` in between: restarting the server is enough.
     let (port, child) = serve_any_port(&dir);
-    assert_eq!(format(&dir), 5);
+    assert_eq!(format(&dir), 7);
     assert_eq!(status(port, &tokens[0]), before.0, "bravo keeps its batch");
     assert_eq!(
         status(port, &tokens[1]),
@@ -354,7 +354,7 @@ fn interrupted_and_concurrent_upgrades_converge() {
         let conn = db(&dir);
         let count = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
         let tables = count("SELECT count(*) FROM sqlite_master WHERE name='principals'");
-        assert_eq!(count("PRAGMA user_version"), 5 * tables);
+        assert_eq!(count("PRAGMA user_version"), 7 * tables);
         if tables == 0 {
             old += 1;
         } else {
@@ -511,7 +511,7 @@ fn upgrade_waits_for_a_running_server_to_stop() {
     }
     drop(lock);
     ok("init", &dir);
-    assert_eq!(format(&dir), 5);
+    assert_eq!(format(&dir), 7);
 }
 
 #[test]
@@ -538,7 +538,7 @@ fn inconsistent_or_newer_authority_fails_closed() {
     crash(child);
 
     // An authority from a newer release is not touched.
-    db(&dir).execute_batch("PRAGMA user_version=6").unwrap();
+    db(&dir).execute_batch("PRAGMA user_version=8").unwrap();
     let files = || -> Vec<_> {
         let mut all: Vec<_> = std::fs::read_dir(&dir)
             .unwrap()

@@ -126,6 +126,8 @@ impl App {
         // Before the logs: a newer authority is refused without touching them,
         // and the classifier below needs the current format.
         authority.upgrade()?;
+        // Before anything can be asked: no earlier task may be used from here on.
+        authority.end_earlier_tasks()?;
         // A batch payload is the sanitized envelope: bounded by the decoded
         // limit plus a small sidecar margin.
         //

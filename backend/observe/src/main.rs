@@ -3,8 +3,9 @@
 //! The operator's Unix account is the installation trust root: `init` creates
 //! the authority and publishes a private bootstrap token, `serve` runs the
 //! intake loop, `recover-owner` re-publishes a fresh bootstrap token for local
-//! owner recovery, and `allow-grant-changes` lets the owner change service-account
-//! grants in one existing tenant. Bind is loopback-only.
+//! owner recovery, `allow-grant-changes` lets the owner change service-account grants
+//! in one existing tenant, and `allow-agent-tasks` lets the owner create agents and
+//! delegate status reads to them in one tenant. Bind is loopback-only.
 
 use std::{env, net::SocketAddr, path::PathBuf, sync::Arc};
 
@@ -21,7 +22,7 @@ fn main() {
     if let Err(e) = run() {
         eprintln!(
             "observe: {e:?} (usage: observe init|serve|recover-owner ABSOLUTE_STATE_DIR, \
-             or observe allow-grant-changes ABSOLUTE_STATE_DIR TENANT_ID)"
+             or observe allow-grant-changes|allow-agent-tasks ABSOLUTE_STATE_DIR TENANT_ID)"
         );
         std::process::exit(1);
     }
@@ -34,12 +35,17 @@ fn run() -> Result<()> {
         .and_then(|v| v.into_string().ok())
         .ok_or(Error::Invalid)?;
     let dir = PathBuf::from(args.next().ok_or(Error::Invalid)?);
-    if op == "allow-grant-changes" {
+    if matches!(op.as_str(), "allow-grant-changes" | "allow-agent-tasks") {
         let tenant = args.next().and_then(|v| v.into_string().ok());
         let (Some(tenant), None) = (tenant, args.next()) else {
             return Err(Error::Invalid);
         };
-        let added = Authority::open(&dir, false)?.allow_grant_changes(&dir, &tenant)?;
+        let authority = Authority::open(&dir, false)?;
+        let added = if op == "allow-agent-tasks" {
+            authority.allow_agent_tasks(&dir, &tenant)?
+        } else {
+            authority.allow_grant_changes(&dir, &tenant)?
+        };
         println!("{}", if added { "ALLOWED" } else { "ALREADY ALLOWED" });
         return Ok(());
     }
