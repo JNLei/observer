@@ -11,9 +11,10 @@
 //!   process SIGKILLs the child (crash/recovery tests).
 //! * *Error* failpoints inject a commit or post-commit sync failure (fault
 //!   tests).
-//! * The *releasable* pause ([`Failpoint::StatusMidSnapshot`]) signals a
-//!   barrier file and resumes once the test creates `<point>.release`; it fails
-//!   the call if that does not happen within [`RELEASE_TIMEOUT`].
+//! * A *releasable* pause ([`Failpoint::StatusMidSnapshot`], or any pause with
+//!   [`FailpointConfig::releasable`]) signals a barrier file and resumes once the
+//!   test creates `<point>.release`; it fails the call if that does not happen
+//!   within [`RELEASE_TIMEOUT`].
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -194,6 +195,8 @@ pub struct FailpointConfig {
     /// SIGKILL).
     reject_n: u64,
     barrier_dir: Option<PathBuf>,
+    /// A pause ends when the test releases it instead of never.
+    releasable: bool,
     counter: Arc<AtomicU64>,
 }
 
@@ -205,6 +208,7 @@ impl FailpointConfig {
             trigger_at,
             reject_n: 0,
             barrier_dir: None,
+            releasable: false,
             counter: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -219,6 +223,7 @@ impl FailpointConfig {
             trigger_at: 1,
             reject_n: n,
             barrier_dir: None,
+            releasable: false,
             counter: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -228,12 +233,18 @@ impl FailpointConfig {
         self.barrier_dir = Some(dir);
         self
     }
+
+    /// Let a pause failpoint resume once `<point>.release` exists in the barrier
+    /// directory, so a test can act in the middle of a commit.
+    pub fn releasable(mut self) -> Self {
+        self.releasable = true;
+        self
+    }
 }
 
 /// Check whether `point` should fire at this call site. Called by the writer
 /// at each instrumented point. Returns an injected error only for error-class
-/// failpoints; pause failpoints block and never return, except the releasable
-/// [`Failpoint::StatusMidSnapshot`].
+/// failpoints; pause failpoints block and never return unless releasable.
 pub(crate) fn maybe_trigger(cfg: &Option<FailpointConfig>, point: Failpoint) -> Result<()> {
     let Some(cfg) = cfg else { return Ok(()) };
     if cfg.point != point {
@@ -301,7 +312,7 @@ fn trigger(cfg: &FailpointConfig, point: Failpoint) -> Result<()> {
                     let _ = d.sync_all();
                 }
             }
-            if point == Failpoint::StatusMidSnapshot {
+            if cfg.releasable || point == Failpoint::StatusMidSnapshot {
                 return wait_for_release(cfg, point);
             }
             // Block until the parent SIGKILLs this process.
@@ -328,6 +339,6 @@ fn wait_for_release(cfg: &FailpointConfig, point: Failpoint) -> Result<()> {
     }
     Err(Error::new(
         ErrorKind::Io,
-        "failpoint: paused read was never released",
+        "failpoint: pause was never released",
     ))
 }

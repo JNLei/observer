@@ -1030,7 +1030,7 @@ impl Authority {
 
     /// Run `f` in one write transaction, committed only if it succeeds. Failures
     /// are reported as in [`Self::read`].
-    fn write<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    pub(crate) fn write<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         let transaction = || {
             let mut db = self.db()?;
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1280,9 +1280,10 @@ impl Authority {
 
 /// Pre-commit authorization recheck (I2 seam) for one signal's log. Called by
 /// the log writer inside its group transaction, immediately before COMMIT, while
-/// it holds the shared commit barrier. Lock order is barrier -> authority
-/// everywhere, so this can never deadlock with [`Authority::revoke`]'s
-/// authority -> barrier order.
+/// it holds the shared commit barrier. Lock order is therefore barrier, then
+/// authority. [`crate::ingest::App::order_change`] follows it, and
+/// [`Authority::revoke`] releases the authority before anything waits for a
+/// writer.
 ///
 /// It repeats the whole decision on current state instead of comparing
 /// revisions, so an unrelated policy change does not refuse the batch. Only the

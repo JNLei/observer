@@ -36,6 +36,12 @@ Consequences of 1 and 3:
 - A commit repeats the decision rather than requiring an equal revision, so
   unrelated changes do not refuse work in progress. The exception is the capture
   policy, which has already shaped the payload.
+- A change that withdraws a grant, disables an account or alters capture must
+  exclude commits on the affected signals, for a bounded wait, and fails unchanged
+  if it cannot. One runs at a time, and a waiting commit goes before the next.
+  Credential revocation does not wait (coordinator decision,
+  2026-12-26): it must work while a writer is stalled, and its hold catches a
+  batch that slips in.
 - Seeing a tenant or its service accounts needs its own grant, apart from
   managing them. Every page of a listing is a new decision.
 - Issuing is separate from granting on the public-id routes: creating a service
@@ -84,4 +90,5 @@ Storage engines stay with G2 ([ADR-025](ADR-025-g2-engine-decision.md)).
 ## Validation
 
 `backend/observe/tests/bootstrap.rs`, `principals.rs`, `authorization.rs`,
-`discovery.rs`, `service_accounts.rs` and `rotation.rs`, toward TEST-053, TEST-005 and TEST-006. None of the three is complete.
+`discovery.rs`, `service_accounts.rs`, `rotation.rs` and `commit_order.rs`,
+toward TEST-053, TEST-005 and TEST-006. None of the three is complete.

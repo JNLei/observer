@@ -183,9 +183,12 @@ and spending) is an entry condition for P7. See the
   [listing](otlp-intake.md#listing-tenants-and-service-accounts-m3-slice-4) of
   tenants and service accounts and is merged (PR #56). Slice 5 adds
   [service-account creation and credential rotation](otlp-intake.md#creating-service-accounts-and-rotating-credentials-m3-slice-5)
-  by public id and awaits independent review. They work toward TEST-005,
-  TEST-006 and TEST-053; none is complete. Agents and delegation, environments, the rest of the management API
-  and all other M3 tests remain open.
+  by public id and is merged (PR #57). Slice 6, the internal
+  [order of authority changes and commits](otlp-intake.md#order-of-authority-changes-and-commits-m3-slice-6-internal)
+  that policy-change routes will need, awaits independent review. They work
+  toward TEST-005, TEST-006 and TEST-053; none is complete. Agents and
+  delegation, environments, the rest of the management API and all other M3 tests
+  remain open.
 
 ## M4 — Authorized telemetry admission and raw retrieval
 

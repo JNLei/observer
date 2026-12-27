@@ -5,7 +5,7 @@ mod common;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use observer_ingest_log::{
     Batch, BatchState, CommitGuard, CredentialId, ErrorKind, IngestLog, OpenOptions, Result,
@@ -143,6 +143,89 @@ fn revocation_barrier_stops_new_commits_from_revoked_credential() {
     );
     assert!(rejected > 0, "writers must observe Rejected after revoke");
     assert!(final_cred1 > 0, "credential-1 committed before revoke");
+    common::cleanup(&dir);
+}
+
+/// Takes long to decide, so that the writer is almost always inside a group.
+struct SlowGuard;
+
+impl CommitGuard for SlowGuard {
+    fn allow(&self, _: TenantId, _: CredentialId, _: u64) -> Result<bool> {
+        thread::sleep(Duration::from_millis(20));
+        Ok(true)
+    }
+}
+
+#[test]
+fn excluding_commits_is_bounded_and_not_starved_by_traffic() {
+    let dir = common::temp_dir("exclude");
+    let opts = OpenOptions {
+        commit_guard: Arc::new(SlowGuard),
+        // One request per group, so that the queue never runs empty.
+        group_max_requests: 1,
+        ..OpenOptions::default()
+    };
+    let log = Arc::new(common::open_with(&dir, "x", &opts));
+    let wait = Duration::from_millis(250);
+    let exclude = |wait| log.exclude_commits(Instant::now() + wait);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let writers: Vec<_> = (0..3)
+        .map(|_| {
+            let (log, stop) = (log.clone(), stop.clone());
+            thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    log.append(batch_with_cred(1, 1)).unwrap();
+                }
+            })
+        })
+        .collect();
+    thread::sleep(Duration::from_millis(50));
+    for round in 0..10 {
+        let excluded = exclude(wait).unwrap_or_else(|| panic!("starved in round {round}"));
+        // Nothing commits meanwhile.
+        let committed = log.stats().committed;
+        thread::sleep(Duration::from_millis(5));
+        assert_eq!(log.stats().committed, committed);
+        drop(excluded);
+        thread::sleep(Duration::from_millis(30));
+    }
+    stop.store(true, Ordering::SeqCst);
+    writers.into_iter().for_each(|w| w.join().unwrap());
+
+    // A commit side that does not end costs the bounded wait and no more, and
+    // the log is usable afterwards.
+    let busy = log.commit_barrier();
+    let start = Instant::now();
+    assert!(exclude(wait).is_none());
+    assert!(start.elapsed() >= wait && start.elapsed() < 8 * wait);
+    drop(busy);
+    assert!(exclude(Duration::ZERO).is_some());
+    log.append(batch_with_cred(1, 1)).unwrap();
+    common::cleanup(&dir);
+}
+
+#[test]
+fn a_waiting_commit_goes_before_the_next_exclusion() {
+    let dir = common::temp_dir("turns");
+    let log = Arc::new(common::open_with(&dir, "t", &OpenOptions::default()));
+    let exclude = || log.exclude_commits(Instant::now() + Duration::from_secs(5));
+    let mut excluded = exclude().unwrap();
+    for round in 0..20 {
+        let committed = log.stats().committed;
+        let waiting = {
+            let log = log.clone();
+            thread::spawn(move || log.append(batch_with_cred(1, 1)).unwrap())
+        };
+        thread::sleep(Duration::from_millis(20));
+        assert_eq!(log.stats().committed, committed);
+        // Straight on to the next one, as a queue of changes would.
+        drop(excluded);
+        excluded = exclude().unwrap();
+        assert!(log.stats().committed > committed, "overtaken in {round}");
+        waiting.join().unwrap();
+    }
+    drop(excluded);
     common::cleanup(&dir);
 }
 
