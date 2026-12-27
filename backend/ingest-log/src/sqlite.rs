@@ -430,6 +430,9 @@ struct Inner {
     /// Passed by the writer before it takes `barrier` for a group, and held while
     /// waiting for the exclusive side, so a busy writer cannot starve that wait.
     barrier_gate: Mutex<()>,
+    /// Odd while the writer waits for `barrier` with a group, even otherwise; only
+    /// the writer changes it. A new exclusive wait lets that group go first.
+    commit_turn: AtomicU64,
     group_max_requests: usize,
     group_max_bytes: usize,
     group_linger: Duration,
@@ -774,6 +777,7 @@ impl SqliteLog {
             queued_bytes: AtomicU64::new(0),
             barrier: RwLock::new(()),
             barrier_gate: Mutex::new(()),
+            commit_turn: AtomicU64::new(0),
             group_max_requests: options.group_max_requests.max(1),
             group_max_bytes: options.group_max_bytes.max(1),
             group_linger: options.group_linger,
@@ -891,11 +895,21 @@ impl SqliteLog {
     /// checked by the commit guard and committed either wholly before or wholly
     /// after. `None` if a group in progress has not finished by `deadline`.
     ///
-    /// New groups wait from the start of this call, so it delays all of this
-    /// log's commits, for every tenant, until `deadline` at most and then for as
-    /// long as the result is held. Drop it before waiting for the writer (e.g.
+    /// A group already waiting goes first, so that one exclusion after another
+    /// cannot keep it out. Later groups wait, so this delays all of this log's
+    /// commits, for every tenant, until `deadline` at most and then for as long as
+    /// the result is held. Drop it before waiting for the writer (e.g.
     /// [`SqliteLog::hold_authority`]), which would otherwise never answer.
     pub fn exclude_commits(&self, deadline: Instant) -> Option<RwLockWriteGuard<'_, ()>> {
+        let turn = self.inner.commit_turn.load(Ordering::SeqCst);
+        if turn % 2 == 1 {
+            while self.inner.commit_turn.load(Ordering::SeqCst) == turn {
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
         let _gate = lock_by(deadline, || self.inner.barrier_gate.try_lock())?;
         lock_by(deadline, || self.inner.barrier.try_write())
     }
@@ -2041,6 +2055,7 @@ fn commit_group(conn: &mut Connection, group: Vec<Command>, inner: &Arc<Inner>) 
     // The shared/exclusive commit/revoke barrier spans both sub-transactions,
     // so an authority change made under the exclusive side cannot fall between
     // the commit guard's check and COMMIT.
+    inner.commit_turn.fetch_add(1, Ordering::SeqCst); // waiting
     drop(
         inner
             .barrier_gate
@@ -2051,6 +2066,7 @@ fn commit_group(conn: &mut Connection, group: Vec<Command>, inner: &Arc<Inner>) 
         .barrier
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    inner.commit_turn.fetch_add(1, Ordering::SeqCst); // has its turn
 
     // Progress (retire/hold/checkpoint) commits first in its own transaction
     // so a full or failing append group can never lose delivery progress or

@@ -206,6 +206,30 @@ fn excluding_commits_is_bounded_and_not_starved_by_traffic() {
 }
 
 #[test]
+fn a_waiting_commit_goes_before_the_next_exclusion() {
+    let dir = common::temp_dir("turns");
+    let log = Arc::new(common::open_with(&dir, "t", &OpenOptions::default()));
+    let exclude = || log.exclude_commits(Instant::now() + Duration::from_secs(5));
+    let mut excluded = exclude().unwrap();
+    for round in 0..20 {
+        let committed = log.stats().committed;
+        let waiting = {
+            let log = log.clone();
+            thread::spawn(move || log.append(batch_with_cred(1, 1)).unwrap())
+        };
+        thread::sleep(Duration::from_millis(20));
+        assert_eq!(log.stats().committed, committed);
+        // Straight on to the next one, as a queue of changes would.
+        drop(excluded);
+        excluded = exclude().unwrap();
+        assert!(log.stats().committed > committed, "overtaken in {round}");
+        waiting.join().unwrap();
+    }
+    drop(excluded);
+    common::cleanup(&dir);
+}
+
+#[test]
 fn scoped_hold_retains_only_target_credential() {
     let dir = common::temp_dir("scopedhold");
     let log = common::open(&dir, "s");

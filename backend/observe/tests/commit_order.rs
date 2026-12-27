@@ -11,6 +11,7 @@ use observer_observe::authority::Capture;
 use observer_observe::ingest::{Affects, App, ORDER_WAIT};
 use observer_observe::{Config, Error};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
@@ -178,6 +179,82 @@ async fn a_stalled_signal_delays_others_only_within_the_bound() {
         apply(&app, lane.affects, ORDER_WAIT, lane.withdraw).unwrap();
         assert_eq!(lane.post(port, &p.token), 403);
     }
+}
+
+/// Changes to both signals keep coming while spans is stalled, each shutting logs
+/// for its whole wait. A log commit that is already waiting goes before the next.
+#[test]
+fn successive_changes_do_not_overtake_a_waiting_commit() {
+    let dir = TempDir::new();
+    let p = provision(&dir.0, Capture::Full);
+    let app = Arc::new(App::open(&dir.0, Config::default()).unwrap());
+    let before = policy(&dir.0);
+    let batch = batch(&app, &p);
+    let stall = app.spans().revoke_barrier();
+    let finished = Arc::new(AtomicUsize::new(0));
+    let (started, first) = mpsc::channel();
+    let changes = {
+        let (app, finished) = (app.clone(), finished.clone());
+        std::thread::spawn(move || {
+            started.send(()).unwrap();
+            for _ in 0..6 {
+                let lost = apply(&app, Affects::Both, ORDER_WAIT, DISABLE);
+                assert_eq!(lost, Err(Error::Unavailable));
+                finished.fetch_add(1, Ordering::SeqCst);
+            }
+        })
+    };
+    first.recv().unwrap();
+    std::thread::sleep(ORDER_WAIT / 4);
+    app.logs().append(batch).unwrap();
+    let passed = finished.load(Ordering::SeqCst);
+    // The one in progress when it arrived; one more only if this thread is slow.
+    assert!(passed <= 2, "waited for {passed} changes");
+    changes.join().unwrap();
+    assert_eq!(policy(&dir.0), before);
+    drop(stall);
+}
+
+/// One change at a time: another is refused at once, without waiting or running.
+/// Revoking a credential does not count, and takes effect meanwhile.
+#[test]
+fn concurrent_changes_are_refused_and_revocation_is_not() {
+    let dir = TempDir::new();
+    let p = provision(&dir.0, Capture::Full);
+    let app = Arc::new(App::open(&dir.0, Config::default()).unwrap());
+    let start = Instant::now();
+    app.order_change(Affects::Logs, PLENTY, |_| {
+        let second = app.order_change(Affects::Spans, PLENTY, |_| -> Result<(), Error> {
+            panic!("ran beside another change")
+        });
+        assert_eq!(second, Err(Error::Unavailable));
+        Ok(())
+    })
+    .unwrap();
+    assert!(start.elapsed() < PLENTY / 2);
+
+    let stall = app.spans().revoke_barrier();
+    let change = {
+        let app = app.clone();
+        std::thread::spawn(move || apply(&app, Affects::Both, PLENTY, CAPTURE))
+    };
+    std::thread::sleep(Duration::from_millis(50));
+    let revoke = {
+        let app = app.clone();
+        let owner = observer_observe::Key::from_token(&p.owner_token).unwrap();
+        std::thread::spawn(move || app.revoke_and_hold(&owner, &p.tenant, &p.credential_id))
+    };
+    let key = observer_observe::Key::from_token(&p.token).unwrap();
+    while app.authority().authorize_status(&key).is_ok() {
+        assert!(start.elapsed() < PLENTY, "revocation waited for the change");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(!change.is_finished());
+    drop(stall);
+    change.join().unwrap().unwrap();
+    revoke.join().unwrap().unwrap();
+    // Both gave their turn back.
+    apply(&app, Affects::Both, ORDER_WAIT, DISABLE).unwrap();
 }
 
 /// An authority that cannot be written refuses the change, and does not leave the

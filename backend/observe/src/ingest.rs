@@ -61,9 +61,9 @@ pub enum Affects {
     Both,
 }
 
-/// Longest wait of an [`App::order_change`] for commits in progress. Commits of
-/// the affected signals, for every tenant, can be delayed by this much plus the
-/// authority transaction itself.
+/// Longest wait of one [`App::order_change`] for commits in progress. Each change
+/// can delay commits of its signals, for every tenant, by this much plus its
+/// authority transaction.
 pub const ORDER_WAIT: Duration = Duration::from_millis(250);
 
 /// Decoded, validated, captured and redacted batch, ready to commit.
@@ -87,6 +87,9 @@ pub struct App {
     /// Bounds concurrent management revokes so repeated revoke retries while a
     /// writer is stalled cannot pin the shared blocking pool.
     revokes: Arc<Semaphore>,
+    /// One [`App::order_change`] at a time. Apart from `revokes`, so that neither
+    /// can use up the other.
+    changes: Semaphore,
     /// Bounds concurrent `GET /v1/status` snapshots (each uses an independent
     /// read-only connection, never the writer).
     status: Arc<Semaphore>,
@@ -176,6 +179,7 @@ impl App {
             logs_commit: Arc::new(Semaphore::new(cfg.commit_concurrency.max(1))),
             spans_commit: Arc::new(Semaphore::new(cfg.commit_concurrency.max(1))),
             revokes: Arc::new(Semaphore::new(cfg.revoke_concurrency.max(1))),
+            changes: Semaphore::new(1),
             status: Arc::new(Semaphore::new(cfg.status_concurrency.max(1))),
             logs_sink_visibility: cfg.logs_sink_visibility,
             spans_sink_visibility: cfg.spans_sink_visibility,
@@ -259,15 +263,18 @@ impl App {
     ///
     /// `change` runs in one authority transaction and must make its own
     /// authorization decision there. If a commit in progress outlasts `wait`
-    /// (normally [`ORDER_WAIT`], shared by both signals), or the authority is
-    /// unavailable, the result is `Unavailable`; in the first case `change` never
-    /// ran. Locks are always taken in the order logs, spans, authority, and are
+    /// (normally [`ORDER_WAIT`], shared by both signals), another ordered change
+    /// is in progress, or the authority is unavailable, the result is
+    /// `Unavailable`; in the first two cases `change` never ran. Locks are always taken in the order logs, spans, authority, and are
     /// all released on return, so a caller that then holds batches does not wait
     /// for a writer it is itself blocking.
     ///
     /// [`Self::revoke_and_hold`] stays outside on purpose: it must work while a
     /// writer is stalled, and its hold catches a batch that slips in. Changes
     /// made by another process are not ordered.
+    ///
+    /// This blocks its thread for the wait and the transaction: a route must run
+    /// it in `spawn_blocking`, never on an async worker.
     ///
     /// No route makes such a change yet; tests call this directly.
     #[doc(hidden)]
@@ -277,6 +284,7 @@ impl App {
         wait: Duration,
         change: impl FnOnce(&rusqlite::Connection) -> Result<T>,
     ) -> Result<T> {
+        let _permit = self.changes.try_acquire().map_err(|_| Error::Unavailable)?;
         let deadline = std::time::Instant::now() + wait;
         let _logs = match affects {
             Affects::Spans => None,

@@ -38,7 +38,8 @@ Consequences of 1 and 3:
   policy, which has already shaped the payload.
 - A change that withdraws a grant, disables an account or alters capture must
   exclude commits on the affected signals, for a bounded wait, and fails unchanged
-  if it cannot. Credential revocation does not wait (coordinator decision,
+  if it cannot. One runs at a time, and a waiting commit goes before the next.
+  Credential revocation does not wait (coordinator decision,
   2026-12-26): it must work while a writer is stalled, and its hold catches a
   batch that slips in.
 - Seeing a tenant or its service accounts needs its own grant, apart from

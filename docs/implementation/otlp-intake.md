@@ -518,8 +518,9 @@ between those two steps, or it could return while a batch it forbids is still
 being accepted. `App::order_change` is the one internal function for such
 changes. **No route makes one yet; later routes must use it.**
 
-1. Wait until no commit is in progress on the affected signals, logs before
-   spans, and keep new ones out. One wait of 250 ms (`ORDER_WAIT`) covers both.
+1. Let a commit that is already waiting go first. Then wait until none is in
+   progress on the affected signals, logs before spans, and keep new ones out.
+   One wait of 250 ms (`ORDER_WAIT`) per change covers all of this.
 2. Decide and make the change in one authority transaction.
 3. Release everything, and only then hold batches if the change calls for it. A
    hold needs the writer that step 1 keeps out.
@@ -530,12 +531,22 @@ decided under it.
 | If | Then |
 | --- | --- |
 | A commit outlasts the wait | `503`; the change never ran, and policy and revision are as before |
+| Another ordered change is in progress | `503` at once; only one runs at a time, so callers must expect this and retry |
 | The authority is unavailable | `503`; commits resume at once |
 | The process ends after the change | It stays in force. Batches of a disabled account are held at the next start |
 
-**Cost.** Commits of the affected signals wait, for every tenant, up to 250 ms
-plus the authority transaction. A signal that is not affected is not delayed. When
-both are affected and only spans is stalled, logs wait too, within the same bound.
+**Cost.** Each change can delay commits of the affected signals, for every tenant,
+by up to 250 ms plus its authority transaction. A signal that is not affected is
+not delayed. When both are affected and only spans is stalled, logs wait too,
+within the same bound.
+
+The bound is per change, but changes in a row do not add up without limit: a new
+change lets a waiting group of commits go first. A commit waits for the change in
+progress and for at most one more, if its group had already formed when it
+arrived.
+
+`App::order_change` blocks its thread for that time. A route must run it off the
+async workers (`spawn_blocking`).
 
 **Credential revocation is deliberately not part of this.** `DELETE` must work
 while a writer is stalled, so it takes effect at once. A batch that slips in is
@@ -609,8 +620,9 @@ host fault injection, disk fill, real data or untrusted network exposure.
   rotation leaves the original working.
 - `commit_order.rs` — a change against a commit in both orders on both signals
   (commit first needs `failpoints`); a lost wait or an unavailable authority
-  changes nothing; bounded stall; restart. The bound under steady slow traffic is
-  tested in `ingest-log/tests/revocation.rs`.
+  changes nothing; bounded stall; successive changes do not overtake a waiting
+  commit; one change at a time, without affecting revocation; restart. Turns under
+  steady slow traffic are tested in `ingest-log/tests/revocation.rs`.
 - `intake.rs` — TEST-030 response meanings, unauthorized never stored,
   TEST-043 tenant-from-authority (not client attributes), partial success, JSON
   path.
