@@ -867,6 +867,9 @@ exactly (`application/json`), so `application/json; charset=utf-8` is a 415.
 loopback sockets, disposable 0o700 temp dirs and owned child processes; no
 host fault injection, disk fill, real data or untrusted network exposure.
 
+- `acceptance.rs` — one installation from empty storage through recovery and restart,
+  with the commands and the HTTP API alone; see
+  [M3 acceptance flow](#m3-acceptance-flow).
 - `bootstrap.rs` — toward TEST-053, through the real subcommands and HTTP API:
   concurrent `init`, racing and unauthorized bootstrap, replay, restart, SIGKILL
   around bootstrap, recovery (also behind a reader, with live intake, and after a
@@ -958,6 +961,23 @@ pass or fail line until a product to compare against is chosen, and must
 additionally account for I2's separate maintenance syncs. Records for TEST-056,
 057 and 062, with their limits, are in
 [validation-p1.md](validation-p1.md#commit-truth-test-056).
+
+### M3 acceptance flow
+
+`acceptance.rs` never opens the database, and takes ids and policy revisions from
+replies, so it shows that this much can be managed without a UI or a manual edit. It
+is one flow with one process. **It completes none of the three tests.**
+
+| Test | Shown by the flow | Still open |
+| --- | --- | --- |
+| TEST-053, first authority from clean storage | `init` on nothing; a wrong ticket is refused; one owner per ticket, also after a restart; recovery beside a running server ends the old token and every task, and keeps tenants, accounts and rights | Tickets do not expire. Bootstrap and recovery are not audited. Races, crashes and repeated `init` are in `bootstrap.rs`, which also reads the database |
+| TEST-005, same authorization for each kind of principal | The owner, a service account and an agent each do only what they were granted: the owner cannot ingest or read status, a service account lacks what it was not given, and an agent reads status through a task and nothing else | Status is the only action that two kinds of principal share. There is one human, and no environments. Rights withdrawn from the owner or an agent, and disabled principals, are tested only by editing the database |
+| TEST-006, tenant isolation | Status shows each caller only its own tenant. A tenant without the opt-in, and another tenant's account, credential, agent or task, get the same reply as one that does not exist | There is no telemetry query and no reference to fetch yet. Only status and body are compared, not timing |
+
+**No public way yet** to list or disable agents, disable a service account, list
+credentials or tasks, withdraw an operator opt-in, let anyone but its issuer end a
+task, or read the audit other than with `sqlite3`. Credentials are still issued and
+revoked by tenant name. The flow does without these.
 
 ## No claims
 

@@ -190,8 +190,10 @@ and spending) is an entry condition for P7. See the
   under an audit record and is merged (PR #59). Slice 8 adds
   [agents and their tasks](otlp-intake.md#agents-and-their-tasks-m3-slice-8): short-lived,
   audited delegation of status reads, and is merged (PR #60). They work toward
-  TEST-005, TEST-006 and TEST-053; none is complete. Any other delegation, environments, the rest of the
-  management API and all other M3 tests remain open.
+  TEST-005, TEST-006 and TEST-053; none is complete. An
+  [acceptance flow](otlp-intake.md#m3-acceptance-flow) through commands and API alone
+  records what is shown and what is open. Any other delegation, environments, the rest
+  of the management API and all other M3 tests remain open.
 
 ## M4 — Authorized telemetry admission and raw retrieval
 
