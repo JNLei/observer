@@ -24,7 +24,8 @@ fn column(dir: &Path, query: &str) -> Vec<String> {
     rows.map(Result::unwrap).collect()
 }
 
-/// Every row of every table, columns by name, and the id each table gives next.
+/// Every row of every table, columns by name. SQLite's own `sqlite_sequence` is one
+/// of them: it holds the highest key each table ever gave.
 fn rows(dir: &Path) -> Vec<String> {
     let conn = db(dir);
     let mut all = Vec::new();
@@ -331,9 +332,18 @@ fn upgrading_keeps_every_row_and_rule() {
     sql(&dir, "UPDATE principals SET disabled_at=7 WHERE name='off'");
     assert_eq!(uses(port, &cred), [200, 403, 200]);
     crash(child);
+    // The highest key belongs to a principal that is gone.
+    sql(
+        &dir,
+        "INSERT INTO principals(id,public_id,kind,tenant_id,name)
+             VALUES(1000,'gone','service_account',1,'gone');
+         DELETE FROM principals WHERE id=1000;",
+    );
     let schema = other_schema(&dir);
     sql(&dir, TO_FORMAT_5);
     assert_eq!(version(&dir), "5");
+    let highest = "SELECT ''||seq FROM sqlite_sequence WHERE name='principals'";
+    assert_eq!(column(&dir, highest), ["1000"]);
     assert_eq!(other_schema(&dir), schema);
     let before = rows(&dir);
 
@@ -347,6 +357,26 @@ fn upgrading_keeps_every_row_and_rule() {
     sql(&dir, "DROP TABLE principals_old");
     assert_eq!(version(&dir), "5");
     assert_eq!(rows(&dir), before);
+    // Nor in part: here the last step fails, after the table was replaced.
+    let trigger = column(
+        &dir,
+        "SELECT sql FROM sqlite_master WHERE name='policy_principal'",
+    );
+    sql(
+        &dir,
+        "DROP TRIGGER policy_principal;
+         CREATE TRIGGER policy_principal AFTER DELETE ON meta BEGIN SELECT 1; END;",
+    );
+    let everything = "SELECT name||COALESCE(sql,'') FROM sqlite_master ORDER BY 1";
+    let definitions = column(&dir, everything);
+    assert!(!observe("init", &dir) && !observe("serve", &dir));
+    assert_eq!(version(&dir), "5");
+    assert_eq!(rows(&dir), before);
+    assert_eq!(column(&dir, everything), definitions);
+    sql(
+        &dir,
+        &format!("DROP TRIGGER policy_principal; {}", trigger[0]),
+    );
 
     for _ in 0..2 {
         assert!(observe("init", &dir));
@@ -389,5 +419,48 @@ fn upgrading_keeps_every_row_and_rule() {
     let kept = json_value(&get(port, &grants, &owner));
     assert_eq!(kept["grants"].as_array().unwrap().len(), 2);
     let authority = Authority::open(&dir, false).unwrap();
-    authority.create_agent(&alpha, "svc").unwrap();
+    let agent = authority.create_agent(&alpha, "svc").unwrap();
+    let key = format!(
+        "SELECT ''||id FROM principals WHERE public_id='{}'",
+        agent.id
+    );
+    assert_eq!(column(&dir, &key), ["1001"], "no key is given twice");
+}
+
+/// The upgrade looks up what refers to each principal, so without an index for that
+/// it would take time in proportion to the square of their number.
+#[test]
+fn upgrading_many_principals_takes_no_quadratic_time() {
+    let root = TempDir::new();
+    let dir = root.0.join("state");
+    let (_, child, ..) = start_full(&dir, "full");
+    crash(child);
+    sql(&dir, TO_FORMAT_5);
+    sql(
+        &dir,
+        "BEGIN;
+         CREATE TABLE n AS WITH RECURSIVE n(i) AS
+             (SELECT 1000 UNION ALL SELECT i+1 FROM n WHERE i<20999) SELECT i FROM n;
+         INSERT INTO principals(id,public_id,kind,tenant_id,name)
+             SELECT i,'p'||i,'service_account',1,'s'||i FROM n;
+         INSERT INTO credentials(public_id,digest,tenant_id,service,ingest_logs,ingest_spans,
+                 policy_version,principal_id)
+             SELECT 'c'||i,'d'||i,1,'s'||i,1,0,1,i FROM n;
+         INSERT INTO grants(principal_id,tenant_id,action,resource)
+             SELECT i,1,'ingest','logs' FROM n;
+         INSERT INTO grant_audit(at_ns,source,actor_id,tenant_id,principal_id,change,action,
+                 resource,policy_revision)
+             SELECT 1,'issue_credential',i,1,i,'add','ingest','logs',1 FROM n;
+         DROP TABLE n;
+         COMMIT;",
+    );
+    let (before, schema) = (rows(&dir), other_schema(&dir));
+    let start = std::time::Instant::now();
+    assert!(observe("init", &dir));
+    let took = start.elapsed();
+    eprintln!("upgraded 20000 principals in {took:?}");
+    assert_eq!(version(&dir), "6");
+    assert!(rows(&dir) == before, "a row changed");
+    assert_eq!(other_schema(&dir), schema, "nothing temporary is left");
+    assert!(took < std::time::Duration::from_secs(5), "{took:?}");
 }

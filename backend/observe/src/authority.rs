@@ -611,13 +611,19 @@ PRAGMA user_version=5;
 ///
 /// SQLite can change neither constraint in place, and other tables refer to this
 /// one. So their foreign keys are checked at COMMIT instead, and the rows go back
-/// into a table of the same name, which settles them. Dropping the old table fires
-/// no trigger. Older binaries tell principals apart by name alone and are stopped.
+/// into a table of the same name, which settles them. Both steps look up what refers
+/// to each principal: `grants_binding` serves `grants`, and temporary indexes the
+/// rest. The highest key ever given is kept, so that none is given twice. Dropping
+/// the old table fires no trigger. Older binaries tell principals apart by name alone and are stopped.
 ///
 /// Not released yet: see "Agents" in `docs/implementation/otlp-intake.md`.
 const UPGRADE_6: &str = r#"
 PRAGMA defer_foreign_keys=ON;
+CREATE INDEX upgrade_credentials ON credentials(principal_id);
+CREATE INDEX upgrade_audit_actor ON grant_audit(actor_id);
+CREATE INDEX upgrade_audit_principal ON grant_audit(principal_id);
 CREATE TABLE principals_old AS SELECT * FROM principals;
+CREATE TABLE principals_sequence AS SELECT seq FROM sqlite_sequence WHERE name='principals';
 DROP TABLE principals;
 CREATE TABLE principals (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -633,7 +639,13 @@ CREATE TABLE principals (
 );
 INSERT INTO principals(id,public_id,kind,tenant_id,name,first_owner,disabled_at)
     SELECT id,public_id,kind,tenant_id,name,first_owner,disabled_at FROM principals_old;
+DELETE FROM sqlite_sequence WHERE name='principals';
+INSERT INTO sqlite_sequence(name,seq) SELECT 'principals',seq FROM principals_sequence;
+DROP TABLE principals_sequence;
 DROP TABLE principals_old;
+DROP INDEX upgrade_credentials;
+DROP INDEX upgrade_audit_actor;
+DROP INDEX upgrade_audit_principal;
 CREATE UNIQUE INDEX principals_first_owner ON principals(first_owner) WHERE first_owner=1;
 CREATE INDEX principals_page ON principals(tenant_id, kind, public_id);
 CREATE TRIGGER policy_principal AFTER UPDATE ON principals WHEN NEW.tenant_id IS NOT NULL

@@ -785,7 +785,8 @@ host fault injection, disk fill, real data or untrusted network exposure.
   and their atomicity, withdrawal under traffic with competing owners.
 - `agents.rs` — durable identity, tenant and kind isolation, same labels, refusal
   through edited credentials and grants, and the format 5 to 6 upgrade: every row,
-  reference and rule kept, all or nothing.
+  reference and rule kept, no key given twice, all or nothing, and 20,000 principals
+  without quadratic time.
 - `intake.rs` — TEST-030 response meanings, unauthorized never stored,
   TEST-043 tenant-from-authority (not client attributes), partial success, JSON
   path.

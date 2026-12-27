@@ -233,11 +233,12 @@ pub fn gzip(data: &[u8]) -> Vec<u8> {
 // ---------------------------------------------------------------------------
 
 /// Turns a current authority back into format 5: no agents, nor room for them, and
-/// names unique per tenant alone.
+/// names unique per tenant alone. The highest key ever given stays recorded.
 pub const TO_FORMAT_5: &str = "
     PRAGMA foreign_keys=OFF;
     BEGIN;
     CREATE TABLE kept AS SELECT * FROM principals WHERE kind<>'agent';
+    CREATE TABLE kept_sequence AS SELECT seq FROM sqlite_sequence WHERE name='principals';
     DROP TABLE principals;
     CREATE TABLE principals (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -253,6 +254,9 @@ pub const TO_FORMAT_5: &str = "
     );
     INSERT INTO principals SELECT * FROM kept;
     DROP TABLE kept;
+    DELETE FROM sqlite_sequence WHERE name='principals';
+    INSERT INTO sqlite_sequence SELECT 'principals',seq FROM kept_sequence;
+    DROP TABLE kept_sequence;
     CREATE UNIQUE INDEX principals_first_owner ON principals(first_owner) WHERE first_owner=1;
     CREATE INDEX principals_page ON principals(tenant_id, public_id);
     CREATE TRIGGER policy_principal AFTER UPDATE ON principals WHEN NEW.tenant_id IS NOT NULL
