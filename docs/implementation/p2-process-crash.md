@@ -32,12 +32,18 @@ met by this run: a killed process keeps the operating system's cache.
 | ClickHouse spans | 3 of 3 | 3 | 240 / 240 | 30 / 240 | 1.9 / 2.1 / 3.5 | 115 |
 | VictoriaTraces spans, barrier | 3 of 3 | 3 | 240 / 240 | 30 / 240 | 140 / 181 / 229 | 58 |
 
+A kill is counted when the harness sent SIGKILL to the store child and reaped
+it. The child's exit status is not recorded, so the count does not show that the
+signal is what ended the process.
+
 Each latency figure has 12 write samples (3 for kill to ready). The arms differ
 in what a write does, so the figures are not a comparison.
 
 - **Isolation.** The two tenants share record and trace IDs. All 24 range reads,
   540 trace reads and 960 ID reads returned exactly that tenant's rows. Range
-  reads returned 80 raw rows per round, so no repeats were collapsed.
+  reads returned 80 raw rows per round, so no repeats were collapsed. This rests
+  on the harness's checks: `report.json` holds counts, not the returned rows, and
+  each passing round's store data and logs were deleted.
 - **ClickHouse, per writer.** In each of the six ClickHouse rounds, for both the
   logs and the spans writer: the table had `fsync_after_insert`,
   `fsync_part_directory`, `min_rows_to_fsync_after_merge` and
@@ -49,8 +55,9 @@ in what a write does, so the figures are not a comparison.
 - **Loki WAL**, effective: `enabled: true`, `checkpoint_duration: 5m0s`,
   `flush_on_shutdown: false`, `replay_memory_ceiling: 128MB`,
   `disk_full_threshold: 0.9`. No sync setting or sync event was observed.
-- **VictoriaTraces.** `/flags` returned `-retentionPeriod="7d"` and
-  `-storageDataPath`; defaults were not captured. The harness also passes
+- **VictoriaTraces.** The evidence is a filtered view of `/flags`: the harness
+  keeps only lines naming retention, flush, inmemory, fsync or storage. What it
+  kept is `-retentionPeriod="7d"` and `-storageDataPath`. The harness also passes
   `-search.maxQueryDuration` and `GOMAXPROCS=2`
   ([server](../../benchmarks/storage/src/victoriatraces_server.rs)). Every write
   was followed by the trial-only barrier (flush, a snapshot of each written day,
@@ -59,10 +66,12 @@ in what a write does, so the figures are not a comparison.
 - **Duration and limits.** Rounds took 68.7 s of the 600 s budget; the whole
   script took 98 s including a 26 s release build. 12 of at most 12 kills, 960
   of at most 960 records. No round failed, timed out or was rerun.
-- **Environment.** One MacBook-class host, macOS (Darwin 24.6.0 arm64), 10 CPUs,
-  16 GiB, shared with the IDE. M3 heavy tests were reported inactive; a process
-  listing before the run showed no other store, cargo or rustc process. Load
-  average was 1.86 before and 2.47 after. It was not otherwise isolated.
+- **Environment.** Mac mini (Mac16,10, Apple M4), macOS (Darwin 24.6.0 arm64),
+  10 CPUs, 16 GiB. The console records load averages of 1.86 before and 2.47
+  after. The host was not isolated. Operator's observations, not recorded in the
+  artifacts: the IDE was running, the coordinator reported M3 heavy tests
+  inactive, and a process listing before the run showed no other store, cargo or
+  rustc process.
 
 ## Artifacts
 
@@ -106,8 +115,9 @@ starts included (build time is extra). A round the budget does not reach makes
 the run fail.
 
 SIGTERM or SIGINT to the runner drops the round in progress, which kills and
-reaps that round's store; its data directory stays. SIGKILL of the runner cannot
-be handled and can leave the store running.
+reaps that round's store; its data directory stays. No other signal is handled:
+SIGHUP (such as from a closing terminal) or SIGKILL ends the runner without this
+cleanup and can leave the store running.
 
 ## Reading the report
 
