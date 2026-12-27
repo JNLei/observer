@@ -1,11 +1,10 @@
-//! Agent identities (M3, ADR-026): durable and per tenant, but inert. No route
-//! creates one, so the tests call the internal function, and states nothing can
-//! reach are written to the authority database.
+//! Agent identities (M3, ADR-026): durable, per tenant, apart from service accounts,
+//! and unable to act on their own. What they do with a task is in `agent_tasks.rs`.
+//! States no route can reach are written to the authority database.
 
 mod common;
 
 use common::*;
-use observer_observe::{Authority, Error};
 use std::path::Path;
 
 fn db(dir: &Path) -> rusqlite::Connection {
@@ -45,12 +44,11 @@ fn rows(dir: &Path) -> Vec<String> {
     all
 }
 
-/// Definitions of everything but `principals` and its own indexes, on one line each.
-fn other_schema(dir: &Path) -> Vec<String> {
+/// Every definition, on one line each.
+fn schema(dir: &Path) -> Vec<String> {
     let found = column(
         dir,
-        "SELECT type||' '||name||' '||COALESCE(sql,'') FROM sqlite_master
-         WHERE NOT (tbl_name='principals' AND type IN ('table','index')) ORDER BY 1",
+        "SELECT type||' '||name||' '||COALESCE(sql,'') FROM sqlite_master ORDER BY 1",
     );
     let words = |s: &String| s.split_whitespace().collect::<Vec<_>>().join(" ");
     found.iter().map(words).collect()
@@ -108,6 +106,16 @@ fn observe(op: &str, dir: &Path) -> bool {
         .success()
 }
 
+/// The agent's state: tenant, label and whether it is disabled.
+fn agent(dir: &Path, id: &str) -> Vec<String> {
+    let query = format!(
+        "SELECT t.public_id||' '||p.name||' '||(p.disabled_at IS NOT NULL)
+         FROM principals p JOIN tenants t ON t.id=p.tenant_id
+         WHERE p.kind='agent' AND p.public_id='{id}'"
+    );
+    column(dir, &query)
+}
+
 #[test]
 fn an_agent_is_durable_and_belongs_to_one_tenant() {
     let root = TempDir::new();
@@ -115,78 +123,86 @@ fn an_agent_is_durable_and_belongs_to_one_tenant() {
     let (port, child, owner, ..) = start_full(&dir, "full");
     let bravo = post_json(port, "/api/v1/tenants", r#"{"tenant":"bravo"}"#, &owner);
     let (alpha, bravo) = (tenant_id(&dir, "alpha"), field(&bravo, "id"));
-    let authority = Authority::open(&dir, false).unwrap();
+    for tenant in [&alpha, &bravo] {
+        assert_eq!(allow_agent_tasks(&dir, tenant), (true, "ALLOWED".into()));
+    }
     let revision = |tenant: &str| -> i64 {
         let query = format!("SELECT ''||policy_version FROM tenants WHERE public_id='{tenant}'");
         column(&dir, &query)[0].parse().unwrap()
     };
 
     let before = (revision(&alpha), revision(&bravo));
-    let agent = authority.create_agent(&alpha, "triage").unwrap();
-    assert!(agent.id.len() == 32 && agent.id.bytes().all(|b| b.is_ascii_hexdigit()));
-    assert_eq!((agent.name.as_str(), agent.disabled), ("triage", false));
-    // Its own tenant's revision advances, alone.
+    let r = create_agent(port, &owner, &alpha, "triage");
+    assert_eq!(r.status, 201);
+    let v = json_value(&r);
+    let keys: Vec<_> = v.as_object().unwrap().keys().collect();
+    assert_eq!(keys, ["id", "name", "policy_revision", "state"]);
     assert_eq!(
-        (revision(&alpha), revision(&bravo)),
-        (before.0 + 1, before.1)
+        (&v["name"], &v["state"]),
+        (&"triage".into(), &"active".into())
     );
+    let id = field(&r, "id");
+    assert!(id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()));
+    // Its own tenant's revision advances, alone.
+    assert_eq!(v["policy_revision"], revision(&alpha));
+    assert!(revision(&alpha) > before.0);
+    assert_eq!(revision(&bravo), before.1);
+    // It holds one right, given by its creator and recorded.
+    let record = "SELECT a.source||' '||b.name||' '||a.change||' '||a.action||':'||a.resource
+        FROM grant_audit a JOIN principals b ON b.id=a.actor_id
+        JOIN principals p ON p.id=a.principal_id WHERE p.kind='agent'";
+    assert_eq!(column(&dir, record), ["create_agent owner add read:status"]);
 
-    // The same label is another agent elsewhere, and neither is seen from outside.
-    let other = authority.create_agent(&bravo, "triage").unwrap();
-    assert_ne!(other.id, agent.id);
-    assert_eq!(authority.agent(&alpha, &agent.id), Ok(agent.clone()));
-    assert_eq!(authority.agent(&bravo, &other.id), Ok(other.clone()));
+    // The same label is another agent elsewhere.
+    let other = field(&create_agent(port, &owner, &bravo, "triage"), "id");
+    assert_ne!(other, id);
 
     // Refused requests change nothing, and repeating a creation is one.
     let before = rows(&dir);
-    let nothing = "0".repeat(32);
-    let service = "SELECT public_id FROM principals WHERE kind='service_account'";
-    let service = column(&dir, service).remove(0);
-    let human = "SELECT public_id FROM principals WHERE kind='human'";
-    let human = column(&dir, human).remove(0);
-    for (tenant, id) in [
-        (&alpha, &other.id),
-        (&bravo, &agent.id),
-        (&nothing, &agent.id),
-        (&alpha, &nothing),
-        (&alpha, &service),
-        (&alpha, &human),
-        (&"alpha".to_string(), &agent.id),
-        (&alpha, &"triage".to_string()),
-    ] {
-        assert_eq!(authority.agent(tenant, id), Err(Error::Missing));
-    }
-    let create = |tenant: &str, name: &str| authority.create_agent(tenant, name).unwrap_err();
-    assert_eq!(create(&alpha, "triage"), Error::Conflict);
-    assert_eq!(create(&nothing, "triage"), Error::Missing);
-    assert_eq!(create("alpha", "new"), Error::Missing);
+    let now = revision(&alpha);
+    let send = |tenant: &str, body: &str| {
+        let path = format!("/api/v1/tenant-ids/{tenant}/agents");
+        post_json(port, &path, body, &owner).status
+    };
+    let body = |name: &str, revision: i64| {
+        format!(r#"{{"name":"{name}","expected_revision":{revision}}}"#)
+    };
+    assert_eq!(send(&alpha, &body("triage", now)), 409);
+    assert_eq!(send(&alpha, &body("new", now - 1)), 409);
+    assert_eq!(send(&alpha, &body("new", now + 1)), 409);
+    assert_eq!(send(&"0".repeat(32), &body("new", now)), 404);
+    assert_eq!(send("alpha", &body("new", now)), 404);
     for name in ["", "Triage", "1st", "a b"] {
-        assert_eq!(create(&alpha, name), Error::Invalid);
+        assert_eq!(send(&alpha, &body(name, now)), 400);
+    }
+    for wrong in [
+        "{}".to_string(),
+        r#"{"name":"new"}"#.into(),
+        format!(r#"{{"name":"new","expected_revision":{now},"permissions":["ingest_logs"]}}"#),
+    ] {
+        assert_eq!(send(&alpha, &wrong), 400, "{wrong}");
     }
     assert_eq!(rows(&dir), before);
 
     // Neither a restart, `init` nor owner recovery changes an agent.
-    drop(authority);
+    let known = [agent(&dir, &id), agent(&dir, &other)];
+    assert_eq!(known[0], [format!("{alpha} triage 0")]);
     crash(child);
     assert!(observe("init", &dir) && observe("recover-owner", &dir));
     let (port, _child) = serve_any_port(&dir);
     let ticket = std::fs::read_to_string(dir.join("bootstrap.token")).unwrap();
-    let r = post_json(port, "/api/v1/bootstrap", "", ticket.trim());
-    assert_eq!(r.status, 201);
-    let authority = Authority::open(&dir, false).unwrap();
-    assert_eq!(authority.agent(&alpha, &agent.id), Ok(agent.clone()));
-    assert_eq!(create_again(&authority, &alpha), Error::Conflict);
+    let owner = field(
+        &post_json(port, "/api/v1/bootstrap", "", ticket.trim()),
+        "token",
+    );
+    assert_eq!([agent(&dir, &id), agent(&dir, &other)], known);
+    assert_eq!(create_agent(port, &owner, &alpha, "triage").status, 409);
 
-    // Disabled is a state of the same agent, and its label stays taken.
+    // A disabled agent's label stays taken.
     let disable = "UPDATE principals SET disabled_at=1 WHERE public_id=";
-    sql(&dir, &format!("{disable}'{}'", agent.id));
-    assert!(authority.agent(&alpha, &agent.id).unwrap().disabled);
-    assert!(!authority.agent(&bravo, &other.id).unwrap().disabled);
-    assert_eq!(create_again(&authority, &alpha), Error::Conflict);
-}
-
-fn create_again(authority: &Authority, tenant: &str) -> Error {
-    authority.create_agent(tenant, "triage").unwrap_err()
+    sql(&dir, &format!("{disable}'{id}'"));
+    assert_eq!(create_agent(port, &owner, &alpha, "triage").status, 409);
+    assert_eq!(agent(&dir, &other), known[1]);
 }
 
 /// Agents and service accounts may share a label. No existing route takes one for
@@ -197,9 +213,11 @@ fn existing_routes_do_not_take_an_agent_for_a_service_account() {
     let dir = root.0.join("state");
     let (port, _child, owner, cred, _) = start_full(&dir, "full");
     let alpha = tenant_id(&dir, "alpha");
-    let authority = Authority::open(&dir, false).unwrap();
+    assert!(allow_agent_tasks(&dir, &alpha).0);
     // `svc` exists as a service account; the other two are agents first.
-    let agents = ["svc", "issued", "created"].map(|n| authority.create_agent(&alpha, n).unwrap());
+    let agents = ["svc", "issued", "created"]
+        .map(|name| field(&create_agent(port, &owner, &alpha, name), "id"));
+    let known = agents.each_ref().map(|id| agent(&dir, id));
     let accounts = format!("/api/v1/tenant-ids/{alpha}/service-accounts");
     let listed = || -> Vec<_> {
         let r = json_value(&get(port, &accounts, &owner));
@@ -225,9 +243,9 @@ fn existing_routes_do_not_take_an_agent_for_a_service_account() {
     assert_eq!(names, [r#""created""#, r#""issued""#, r#""svc""#]);
     assert_eq!([&all[1].1, &all[0].1], [&ids[0], &ids[1]]);
     for agent in &agents {
-        assert!(!all.iter().any(|(_, id)| *id == agent.id));
-        assert_eq!(authority.agent(&alpha, &agent.id), Ok(agent.clone()));
+        assert!(!all.iter().any(|(_, id)| id == agent));
     }
+    assert_eq!(agents.each_ref().map(|id| agent(&dir, id)), known);
 
     // Its grants can be neither read nor changed: it looks like nothing at all.
     let revision = json_value(&get(port, &accounts, &owner))["policy_revision"].clone();
@@ -235,7 +253,7 @@ fn existing_routes_do_not_take_an_agent_for_a_service_account() {
     let before = rows(&dir);
     let nothing = format!("{accounts}/{}/grants", "0".repeat(32));
     for agent in &agents {
-        let grants = format!("{accounts}/{}/grants", agent.id);
+        let grants = format!("{accounts}/{agent}/grants");
         let missing = seen(get(port, &nothing, &owner));
         assert_eq!(missing.0, 404);
         assert_eq!(seen(get(port, &grants, &owner)), missing);
@@ -258,7 +276,7 @@ fn existing_routes_do_not_take_an_agent_for_a_service_account() {
     disable("service_account");
     assert_eq!(uses(port, &cred), [401, 401, 401]);
     assert_eq!(issue(port, &owner, "alpha", "svc").status, 409);
-    assert!(!authority.agent(&alpha, &agents[1].id).unwrap().disabled);
+    assert_eq!(agent(&dir, &agents[1]), known[1]);
 }
 
 /// Even with rows that no code writes, an agent cannot act: not through grants of
@@ -270,10 +288,8 @@ fn an_agent_cannot_act_through_credentials_or_grants() {
     let (port, child, owner, cred, cred_id) = start_full(&dir, "full");
     let alpha = tenant_id(&dir, "alpha");
     assert_eq!(uses(port, &cred), [200, 200, 200]);
-    let agent = {
-        let authority = Authority::open(&dir, false).unwrap();
-        authority.create_agent(&alpha, "svc").unwrap().id
-    };
+    assert!(allow_agent_tasks(&dir, &alpha).0);
+    let agent = field(&create_agent(port, &owner, &alpha, "svc"), "id");
     let bind = |kind: &str| {
         let which = format!("SELECT id FROM principals WHERE kind='{kind}' AND name='svc'");
         sql(
@@ -287,7 +303,7 @@ fn an_agent_cannot_act_through_credentials_or_grants() {
             "INSERT INTO grants(principal_id,tenant_id,action,resource)
              SELECT p.id,g.tenant_id,g.action,g.resource
              FROM grants g JOIN principals p ON p.public_id='{agent}'
-             WHERE g.tenant_id IS NOT NULL
+             WHERE g.tenant_id IS NOT NULL AND g.action<>'read'
              GROUP BY g.tenant_id,g.action,g.resource"
         ),
     );
@@ -308,7 +324,7 @@ fn an_agent_cannot_act_through_credentials_or_grants() {
     assert_eq!(uses(port, &cred), [401, 401, 401]);
 }
 
-/// The upgrade changes the `principals` definition and not one row, here with a
+/// The upgrade changes definitions and not one row, here with a
 /// withdrawn grant, a disabled account, a revoked credential and audit records.
 #[test]
 fn upgrading_keeps_every_row_and_rule() {
@@ -332,19 +348,22 @@ fn upgrading_keeps_every_row_and_rule() {
     sql(&dir, "UPDATE principals SET disabled_at=7 WHERE name='off'");
     assert_eq!(uses(port, &cred), [200, 403, 200]);
     crash(child);
-    // The highest key belongs to a principal that is gone.
+    // The highest keys belong to rows that are gone.
     sql(
         &dir,
         "INSERT INTO principals(id,public_id,kind,tenant_id,name)
              VALUES(1000,'gone','service_account',1,'gone');
-         DELETE FROM principals WHERE id=1000;",
+         DELETE FROM principals WHERE id=1000;
+         UPDATE sqlite_sequence SET seq=2000 WHERE name='grants';
+         UPDATE sqlite_sequence SET seq=3000 WHERE name='grant_audit';",
     );
-    let schema = other_schema(&dir);
+    let current = schema(&dir);
     sql(&dir, TO_FORMAT_5);
     assert_eq!(version(&dir), "5");
-    let highest = "SELECT ''||seq FROM sqlite_sequence WHERE name='principals'";
-    assert_eq!(column(&dir, highest), ["1000"]);
-    assert_eq!(other_schema(&dir), schema);
+    let highest = "SELECT name||' '||seq FROM sqlite_sequence
+        WHERE name IN ('principals','grants','grant_audit') ORDER BY seq";
+    let kept = ["principals 1000", "grants 2000", "grant_audit 3000"];
+    assert_eq!(column(&dir, highest), kept);
     let before = rows(&dir);
 
     // Not beside a server that may be older, and not if a row could be lost.
@@ -380,9 +399,10 @@ fn upgrading_keeps_every_row_and_rule() {
 
     for _ in 0..2 {
         assert!(observe("init", &dir));
-        assert_eq!(version(&dir), "6");
+        assert_eq!(version(&dir), "7");
         assert_eq!(rows(&dir), before);
-        assert_eq!(other_schema(&dir), schema);
+        assert_eq!(column(&dir, highest), kept);
+        assert_eq!(schema(&dir), current);
     }
     let broken = "SELECT \"table\" FROM pragma_foreign_key_check";
     assert_eq!(column(&dir, broken), Vec::<String>::new());
@@ -418,13 +438,14 @@ fn upgrading_keeps_every_row_and_rule() {
     assert_eq!(uses(port, &field(&gone, "token")), [401, 401, 401]);
     let kept = json_value(&get(port, &grants, &owner));
     assert_eq!(kept["grants"].as_array().unwrap().len(), 2);
-    let authority = Authority::open(&dir, false).unwrap();
-    let agent = authority.create_agent(&alpha, "svc").unwrap();
-    let key = format!(
-        "SELECT ''||id FROM principals WHERE public_id='{}'",
-        agent.id
-    );
-    assert_eq!(column(&dir, &key), ["1001"], "no key is given twice");
+    // Nobody gained the right to create agents.
+    assert_eq!(create_agent(port, &owner, &alpha, "svc").status, 404);
+    assert!(allow_agent_tasks(&dir, &alpha).0);
+    assert_eq!(create_agent(port, &owner, &alpha, "svc").status, 201);
+    let keys = "SELECT ''||id FROM principals WHERE kind='agent'
+        UNION ALL SELECT ''||min(id) FROM grants WHERE id>=1000
+        UNION ALL SELECT ''||min(id) FROM grant_audit WHERE id>=1000";
+    assert_eq!(column(&dir, keys), ["1001", "2001", "3001"], "none twice");
 }
 
 /// The upgrade looks up what refers to each principal, so without an index for that
@@ -435,6 +456,7 @@ fn upgrading_many_principals_takes_no_quadratic_time() {
     let dir = root.0.join("state");
     let (_, child, ..) = start_full(&dir, "full");
     crash(child);
+    let current = schema(&dir);
     sql(&dir, TO_FORMAT_5);
     sql(
         &dir,
@@ -454,13 +476,54 @@ fn upgrading_many_principals_takes_no_quadratic_time() {
          DROP TABLE n;
          COMMIT;",
     );
-    let (before, schema) = (rows(&dir), other_schema(&dir));
+    let before = rows(&dir);
     let start = std::time::Instant::now();
     assert!(observe("init", &dir));
     let took = start.elapsed();
     eprintln!("upgraded 20000 principals in {took:?}");
-    assert_eq!(version(&dir), "6");
+    assert_eq!(version(&dir), "7");
     assert!(rows(&dir) == before, "a row changed");
-    assert_eq!(other_schema(&dir), schema, "nothing temporary is left");
+    assert_eq!(schema(&dir), current, "nothing temporary is left");
     assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+}
+
+/// Unreleased builds wrote format 6, with agents that hold nothing. They stay, still
+/// holding nothing, so no task can be given to them.
+#[test]
+fn an_unreleased_format_upgrades_too() {
+    let root = TempDir::new();
+    let dir = root.0.join("state");
+    let (port, child, owner, cred, _) = start_full(&dir, "full");
+    let alpha = tenant_id(&dir, "alpha");
+    assert!(allow_agent_tasks(&dir, &alpha).0);
+    let old = field(&create_agent(port, &owner, &alpha, "svc"), "id");
+    crash(child);
+    let current = schema(&dir);
+    sql(&dir, &to_format_6());
+    assert_eq!(version(&dir), "6");
+    let before = rows(&dir);
+
+    let lock = std::fs::File::open(dir.join("server.lock")).unwrap();
+    lock.try_lock().unwrap();
+    assert!(!observe("init", &dir) && !allow_agent_tasks(&dir, &alpha).0);
+    drop(lock);
+    assert_eq!(rows(&dir), before);
+
+    let (port, _child) = serve_any_port(&dir);
+    assert_eq!(version(&dir), "7");
+    assert_eq!((rows(&dir), schema(&dir)), (before, current));
+    assert_eq!(agent(&dir, &old), [format!("{alpha} svc 0")]);
+    assert_eq!(uses(port, &cred), [200, 200, 200]);
+    assert!(allow_agent_tasks(&dir, &alpha).0);
+    let task = |agent: &str| {
+        let accounts = format!("/api/v1/tenant-ids/{alpha}/service-accounts");
+        let now = json_value(&get(port, &accounts, &owner))["policy_revision"].clone();
+        let path = format!("/api/v1/tenant-ids/{alpha}/agents/{agent}/tasks");
+        let body = format!(r#"{{"task":"triage","expected_revision":{now}}}"#);
+        post_json(port, &path, &body, &owner).status
+    };
+    assert_eq!(task(&old), 409);
+    assert_eq!(create_agent(port, &owner, &alpha, "svc").status, 409);
+    let new = field(&create_agent(port, &owner, &alpha, "new"), "id");
+    assert_eq!(task(&new), 201);
 }

@@ -18,7 +18,8 @@
 //! Numeric tenant keys scope the ingest logs and never change. A principal is
 //! an installation-wide human (so far only the first owner), or a service account
 //! or agent belonging to one tenant; every credential acts for a service account.
-//! Agents are only identities so far: nothing can act as one or grant it anything.
+//! An agent has no credential of its own. It acts only through a task token, which
+//! a human delegates to it for minutes and which can only read its tenant's status.
 //!
 //! Decisions: each needs an explicit grant binding principal, tenant, action and
 //! resource, read together with the current credential and principal state in one
@@ -123,6 +124,11 @@ pub(crate) enum Permission {
     DiscoverServiceAccounts,
     /// See and change service accounts' grants.
     ChangeGrants,
+    CreateAgent,
+    /// Give an agent a task that reads status. Takes [`Permission::ReadStatus`] too.
+    DelegateStatus,
+    /// End a task that someone else delegated.
+    RevokeTask,
 }
 
 impl Permission {
@@ -138,6 +144,9 @@ impl Permission {
             Self::DiscoverTenant => ("discover", "tenant"),
             Self::DiscoverServiceAccounts => ("discover", "service_accounts"),
             Self::ChangeGrants => ("change", "grants"),
+            Self::CreateAgent => ("create", "agents"),
+            Self::DelegateStatus => ("delegate", "status"),
+            Self::RevokeTask => ("revoke", "tasks"),
         }
     }
 
@@ -154,7 +163,10 @@ impl Permission {
             | Self::RevokeCredential
             | Self::DiscoverTenant
             | Self::DiscoverServiceAccounts
-            | Self::ChangeGrants => "0",
+            | Self::ChangeGrants
+            | Self::CreateAgent
+            | Self::DelegateStatus
+            | Self::RevokeTask => "0",
         };
         let (action, resource) = self.parts();
         format!(
@@ -243,6 +255,7 @@ enum By {
     TenantCreation(i64),
     FirstIssue(i64),
     GrantChange(i64),
+    AgentCreation(i64),
     /// The local operator, who is not a principal.
     Operator,
 }
@@ -253,6 +266,7 @@ impl By {
             Self::TenantCreation(actor) => ("create_tenant", Some(actor)),
             Self::FirstIssue(actor) => ("issue_credential", Some(actor)),
             Self::GrantChange(actor) => ("change_grants", Some(actor)),
+            Self::AgentCreation(actor) => ("create_agent", Some(actor)),
             Self::Operator => ("operator", None),
         }
     }
@@ -346,7 +360,7 @@ pub(crate) struct TenantEntry {
 }
 
 #[derive(Serialize)]
-pub(crate) struct ServiceAccountEntry {
+pub(crate) struct PrincipalEntry {
     pub id: String,
     pub name: String,
     pub state: &'static str,
@@ -359,21 +373,69 @@ pub(crate) struct ServiceAccountConfig {
 }
 
 #[derive(Serialize)]
-pub(crate) struct CreatedServiceAccount {
+pub(crate) struct CreatedPrincipal {
     #[serde(flatten)]
-    pub account: ServiceAccountEntry,
+    pub account: PrincipalEntry,
     pub policy_revision: i64,
 }
 
-/// An agent's identity. It carries no right.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Agent {
-    /// Opaque public id.
-    pub id: String,
-    /// Label, unique among the tenant's agents.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AgentConfig {
     pub name: String,
-    pub disabled: bool,
+    pub expected_revision: i64,
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TaskConfig {
+    /// Label of the task, by the rules of [`name_ok`].
+    pub task: String,
+    pub expected_revision: i64,
+    #[serde(default = "default_lifetime")]
+    pub lifetime_seconds: i64,
+}
+
+/// Task lifetimes in seconds (owner decision, 2026-12-27). The database enforces
+/// the longest too.
+const MAX_LIFETIME: i64 = 15 * 60;
+fn default_lifetime() -> i64 {
+    5 * 60
+}
+
+/// One-time reply to a delegation: the only place its token is ever handed out.
+#[derive(Serialize)]
+pub(crate) struct IssuedTask {
+    pub id: String,
+    pub token: String,
+    pub agent: String,
+    pub task: String,
+    pub scope: &'static str,
+    /// Milliseconds since the Unix epoch. The token is refused from then on.
+    pub expires_at_ms: i64,
+}
+
+/// Permission to read one tenant's status, from [`Authority::status_access`].
+pub(crate) struct StatusAccess {
+    pub tenant_id: u64,
+    /// The task it rests on, unless it is a service account's own.
+    task: Option<i64>,
+}
+
+/// SQL: tasks that may be used, apart from their expiry. Nobody ended the task, the
+/// agent and the human who delegated it are active, and both still hold in its
+/// tenant what it takes. Ending is permanent, so this never turns true again.
+const ACTIVE_TASK: &str = "agent_tasks k
+    JOIN principals a ON a.id=k.agent_id AND a.tenant_id=k.tenant_id
+        AND a.kind='agent' AND a.disabled_at IS NULL
+    JOIN principals d ON d.id=k.delegator_id AND d.kind='human' AND d.disabled_at IS NULL
+        AND k.ended_ns IS NULL AND k.scope='read:status'
+        AND EXISTS(SELECT 1 FROM grants g WHERE g.principal_id=a.id
+            AND g.tenant_id=k.tenant_id AND g.action='read' AND g.resource='status')
+        AND EXISTS(SELECT 1 FROM grants g WHERE g.principal_id=d.id
+            AND g.tenant_id=k.tenant_id AND g.action='read' AND g.resource='status')
+        AND EXISTS(SELECT 1 FROM grants g WHERE g.principal_id=d.id
+            AND g.tenant_id=k.tenant_id AND g.action='delegate' AND g.resource='status')";
 
 /// Whether `s` has the form of a public id: 32 lowercase hex digits.
 pub(crate) fn public_id_ok(s: &str) -> bool {
@@ -407,7 +469,7 @@ CREATE TABLE IF NOT EXISTS credentials (
 "#;
 
 /// Authority format, in `PRAGMA user_version`. A newer one is refused.
-const FORMAT: i64 = 6;
+const FORMAT: i64 = 7;
 
 /// Format 0 to 1: identities. A P1 binary could still write to format 1, so its
 /// rows may lack them until [`BACKFILL`].
@@ -606,24 +668,29 @@ CREATE TRIGGER grant_audit_unchanged BEFORE UPDATE ON grant_audit
 PRAGMA user_version=5;
 "#;
 
-/// Format 5 to 6: agents, and names unique per tenant and kind, so that an agent
-/// and a service account may share one. No row changes.
+/// Format 5 to 7: agents and their tasks. Names become unique per tenant and kind,
+/// so that an agent and a service account may share one, and `grants` and
+/// `grant_audit` can store what agents need. No row changes and nobody gains a right:
+/// that takes [`Authority::allow_agent_tasks`].
 ///
-/// SQLite can change neither constraint in place, and other tables refer to this
-/// one. So their foreign keys are checked at COMMIT instead, and the rows go back
-/// into a table of the same name, which settles them. Both steps look up what refers
-/// to each principal: `grants_binding` serves `grants`, and temporary indexes the
-/// rest. The highest key ever given is kept, so that none is given twice. Dropping
-/// the old table fires no trigger. Older binaries tell principals apart by name alone and are stopped.
+/// SQLite can change no constraint in place, and other tables refer to `principals`.
+/// So their foreign keys are checked at COMMIT instead, and the rows go back into a
+/// table of the same name, which settles them. Both steps look up what refers to
+/// each principal: `grants_binding` serves `grants`, and temporary indexes the rest.
+/// The highest key each table ever gave is kept, so that none is given twice.
+/// Dropping a table fires no trigger, but loses its own.
 ///
-/// Not released yet: see "Agents" in `docs/implementation/otlp-intake.md`.
-const UPGRADE_6: &str = r#"
+/// Older binaries tell principals apart by name alone and are stopped. Unreleased
+/// builds used 6 for the first part of this; the same step upgrades what they wrote,
+/// and stops them too, because they would not end tasks.
+const UPGRADE_7: &str = r#"
 PRAGMA defer_foreign_keys=ON;
+CREATE TABLE upgrade_sequence AS SELECT name,seq FROM sqlite_sequence
+    WHERE name IN ('principals','grants','grant_audit');
 CREATE INDEX upgrade_credentials ON credentials(principal_id);
 CREATE INDEX upgrade_audit_actor ON grant_audit(actor_id);
 CREATE INDEX upgrade_audit_principal ON grant_audit(principal_id);
 CREATE TABLE principals_old AS SELECT * FROM principals;
-CREATE TABLE principals_sequence AS SELECT seq FROM sqlite_sequence WHERE name='principals';
 DROP TABLE principals;
 CREATE TABLE principals (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -639,19 +706,152 @@ CREATE TABLE principals (
 );
 INSERT INTO principals(id,public_id,kind,tenant_id,name,first_owner,disabled_at)
     SELECT id,public_id,kind,tenant_id,name,first_owner,disabled_at FROM principals_old;
-DELETE FROM sqlite_sequence WHERE name='principals';
-INSERT INTO sqlite_sequence(name,seq) SELECT 'principals',seq FROM principals_sequence;
-DROP TABLE principals_sequence;
 DROP TABLE principals_old;
 DROP INDEX upgrade_credentials;
 DROP INDEX upgrade_audit_actor;
 DROP INDEX upgrade_audit_principal;
 CREATE UNIQUE INDEX principals_first_owner ON principals(first_owner) WHERE first_owner=1;
 CREATE INDEX principals_page ON principals(tenant_id, kind, public_id);
+
+CREATE TABLE grants_new (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    principal_id INTEGER NOT NULL REFERENCES principals(id),
+    tenant_id INTEGER REFERENCES tenants(id),
+    action TEXT NOT NULL,
+    resource TEXT NOT NULL,
+    CHECK(action||':'||resource IN ('ingest:logs','ingest:spans','read:status',
+        'create:tenants','issue:credentials','revoke:credentials',
+        'discover:tenant','discover:service_accounts','change:grants',
+        'create:agents','delegate:status','revoke:tasks')),
+    CHECK((tenant_id IS NULL) = (resource='tenants'))
+);
+INSERT INTO grants_new SELECT id,principal_id,tenant_id,action,resource FROM grants;
+DROP TABLE grants;
+ALTER TABLE grants_new RENAME TO grants;
+CREATE UNIQUE INDEX grants_binding
+    ON grants(principal_id, COALESCE(tenant_id,0), action, resource);
+
+CREATE TABLE grant_audit_new (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at_ns INTEGER NOT NULL,
+    source TEXT NOT NULL CHECK(source IN
+        ('create_tenant','issue_credential','change_grants','create_agent','operator')),
+    actor_id INTEGER REFERENCES principals(id),
+    tenant_id INTEGER NOT NULL REFERENCES tenants(id),
+    principal_id INTEGER NOT NULL REFERENCES principals(id),
+    change TEXT NOT NULL CHECK(change IN ('add','remove')),
+    action TEXT NOT NULL,
+    resource TEXT NOT NULL,
+    policy_revision INTEGER NOT NULL,
+    CHECK((actor_id IS NULL) = (source='operator'))
+);
+INSERT INTO grant_audit_new SELECT id,at_ns,source,actor_id,tenant_id,principal_id,change,
+    action,resource,policy_revision FROM grant_audit;
+DROP TABLE grant_audit;
+ALTER TABLE grant_audit_new RENAME TO grant_audit;
+
+DELETE FROM sqlite_sequence WHERE name IN ('principals','grants','grant_audit');
+INSERT INTO sqlite_sequence(name,seq) SELECT name,seq FROM upgrade_sequence;
+DROP TABLE upgrade_sequence;
+
+CREATE TABLE agent_tasks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    public_id TEXT NOT NULL UNIQUE,
+    digest BLOB NOT NULL UNIQUE,
+    tenant_id INTEGER NOT NULL REFERENCES tenants(id),
+    agent_id INTEGER NOT NULL REFERENCES principals(id),
+    delegator_id INTEGER NOT NULL REFERENCES principals(id),
+    task TEXT NOT NULL,
+    scope TEXT NOT NULL CHECK(scope='read:status'),
+    issued_ns INTEGER NOT NULL,
+    expires_ns INTEGER NOT NULL,
+    ended_ns INTEGER,
+    ended_reason TEXT CHECK(ended_reason IN
+        ('revoked','expired','withdrawn','disabled','owner_recovery','upgrade')),
+    ended_by INTEGER REFERENCES principals(id),
+    CHECK(expires_ns-issued_ns BETWEEN 1 AND 900000000000),
+    CHECK((ended_ns IS NULL) = (ended_reason IS NULL)),
+    CHECK((ended_reason IS 'revoked') = (ended_by IS NOT NULL))
+);
+CREATE INDEX agent_tasks_agent ON agent_tasks(agent_id) WHERE ended_ns IS NULL;
+CREATE INDEX agent_tasks_delegator ON agent_tasks(delegator_id) WHERE ended_ns IS NULL;
+CREATE TABLE task_audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at_ns INTEGER NOT NULL,
+    event TEXT NOT NULL CHECK(event IN ('issue','read_status','end')),
+    task_id INTEGER NOT NULL REFERENCES agent_tasks(id),
+    actor_id INTEGER REFERENCES principals(id),
+    reason TEXT,
+    policy_revision INTEGER NOT NULL
+);
+"#;
+
+/// The rules of format 7 on tables that an upgrade may have to replace, which drops
+/// them: a later upgrade that does must put them back.
+///
+/// Whatever takes away something a task rests on ends the task in the same
+/// transaction, whoever makes the change, and an ended task stays ended. So nothing
+/// that is given back revives one. Issuing and ending are recorded by triggers for
+/// the same reason.
+const RULES_7: &str = r#"
 CREATE TRIGGER policy_principal AFTER UPDATE ON principals WHEN NEW.tenant_id IS NOT NULL
     BEGIN UPDATE tenants SET policy_version=policy_version+1 WHERE id=NEW.tenant_id; END;
-PRAGMA user_version=6;
+CREATE TRIGGER policy_grant_new AFTER INSERT ON grants WHEN NEW.tenant_id IS NOT NULL
+    BEGIN UPDATE tenants SET policy_version=policy_version+1 WHERE id=NEW.tenant_id; END;
+CREATE TRIGGER policy_grant_gone AFTER DELETE ON grants WHEN OLD.tenant_id IS NOT NULL
+    BEGIN UPDATE tenants SET policy_version=policy_version+1 WHERE id=OLD.tenant_id;
+        UPDATE agent_tasks SET ended_ns=CAST(unixepoch('subsec')*1000 AS INTEGER)*1000000,
+                ended_reason='withdrawn'
+            WHERE ended_ns IS NULL AND tenant_id=OLD.tenant_id
+                AND ((agent_id=OLD.principal_id AND OLD.action='read')
+                    OR (delegator_id=OLD.principal_id AND OLD.action IN ('read','delegate')));
+    END;
+CREATE TRIGGER grants_immutable BEFORE UPDATE ON grants
+    BEGIN SELECT RAISE(ABORT,'grants are added or removed, not changed'); END;
+CREATE TRIGGER grant_audit_kept BEFORE DELETE ON grant_audit
+    BEGIN SELECT RAISE(ABORT,'audit records are only added'); END;
+CREATE TRIGGER grant_audit_unchanged BEFORE UPDATE ON grant_audit
+    BEGIN SELECT RAISE(ABORT,'audit records are only added'); END;
+
+CREATE TRIGGER task_principal AFTER UPDATE ON principals WHEN NEW.disabled_at IS NOT NULL
+    BEGIN UPDATE agent_tasks SET ended_ns=CAST(unixepoch('subsec')*1000 AS INTEGER)*1000000,
+            ended_reason='disabled'
+        WHERE ended_ns IS NULL AND (agent_id=NEW.id OR delegator_id=NEW.id); END;
+CREATE TRIGGER task_owner AFTER UPDATE OF owner_digest ON meta
+    WHEN NEW.owner_digest IS NOT OLD.owner_digest
+    BEGIN UPDATE agent_tasks SET ended_ns=CAST(unixepoch('subsec')*1000 AS INTEGER)*1000000,
+            ended_reason='owner_recovery'
+        WHERE ended_ns IS NULL; END;
+CREATE TRIGGER task_unchanged BEFORE UPDATE ON agent_tasks
+    WHEN OLD.ended_ns IS NOT NULL OR NEW.ended_ns IS NULL
+        OR (NEW.id,NEW.public_id,NEW.digest,NEW.tenant_id,NEW.agent_id,NEW.delegator_id,
+            NEW.task,NEW.scope,NEW.issued_ns,NEW.expires_ns)
+        IS NOT (OLD.id,OLD.public_id,OLD.digest,OLD.tenant_id,OLD.agent_id,OLD.delegator_id,
+            OLD.task,OLD.scope,OLD.issued_ns,OLD.expires_ns)
+    BEGIN SELECT RAISE(ABORT,'a task can only be ended, once'); END;
+CREATE TRIGGER task_kept BEFORE DELETE ON agent_tasks
+    BEGIN SELECT RAISE(ABORT,'a task can only be ended, once'); END;
+CREATE TRIGGER task_issued AFTER INSERT ON agent_tasks
+    BEGIN INSERT INTO task_audit(at_ns,event,task_id,actor_id,policy_revision)
+        SELECT NEW.issued_ns,'issue',NEW.id,NEW.delegator_id,policy_version
+            FROM tenants WHERE id=NEW.tenant_id; END;
+CREATE TRIGGER task_ended AFTER UPDATE ON agent_tasks
+    BEGIN INSERT INTO task_audit(at_ns,event,task_id,actor_id,reason,policy_revision)
+        SELECT NEW.ended_ns,'end',NEW.id,NEW.ended_by,NEW.ended_reason,policy_version
+            FROM tenants WHERE id=NEW.tenant_id; END;
+CREATE TRIGGER task_audit_kept BEFORE DELETE ON task_audit
+    BEGIN SELECT RAISE(ABORT,'audit records are only added'); END;
+CREATE TRIGGER task_audit_unchanged BEFORE UPDATE ON task_audit
+    BEGIN SELECT RAISE(ABORT,'audit records are only added'); END;
+PRAGMA user_version=7;
 "#;
+
+/// Every upgrade from format 7 on starts with this, so that no later step has to
+/// carry a live task, or what it rests on, across a change of tables. No server is
+/// running then, and a task lasts minutes.
+const END_TASKS: &str = "UPDATE agent_tasks
+    SET ended_ns=CAST(unixepoch('subsec')*1000 AS INTEGER)*1000000, ended_reason='upgrade'
+    WHERE ended_ns IS NULL";
 
 fn format(db: &Connection) -> Result<i64> {
     Ok(db.query_row("PRAGMA user_version", [], |r| r.get(0))?)
@@ -678,8 +878,11 @@ fn upgrade(tx: &Transaction<'_>) -> Result<()> {
     if from < 5 {
         tx.execute_batch(UPGRADE_5)?;
     }
-    if from < 6 {
-        tx.execute_batch(UPGRADE_6)?;
+    if from < 7 {
+        tx.execute_batch(UPGRADE_7)?;
+        tx.execute_batch(RULES_7)?;
+    } else if from < FORMAT {
+        tx.execute_batch(END_TASKS)?;
     }
     Ok(())
 }
@@ -788,6 +991,14 @@ fn present(path: &Path) -> Result<bool> {
         Ok(_) => Ok(true),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(_) => Err(Error::Internal),
+    }
+}
+
+/// The current time, or an error if the clock cannot be right.
+fn clock() -> Result<i64> {
+    match now_ns() {
+        now if now > 0 => Ok(now),
+        _ => Err(Error::Internal),
     }
 }
 
@@ -953,6 +1164,28 @@ impl Authority {
     /// private state directory may do this, as with owner recovery, and it works
     /// beside a live server. Refused while the owner is disabled or not created.
     pub fn allow_grant_changes(&self, dir: &Path, tenant: &str) -> Result<bool> {
+        self.allow(dir, tenant, &[Permission::ChangeGrants])
+    }
+
+    /// Local operator opt-in, like [`Self::allow_grant_changes`]: let the owner create
+    /// agents in this tenant and delegate reading its status to them. Reading status
+    /// is part of it because nobody can delegate what they do not hold; the owner
+    /// token still cannot read status itself. False if the owner already may.
+    pub fn allow_agent_tasks(&self, dir: &Path, tenant: &str) -> Result<bool> {
+        self.allow(
+            dir,
+            tenant,
+            &[
+                Permission::CreateAgent,
+                Permission::DelegateStatus,
+                Permission::ReadStatus,
+            ],
+        )
+    }
+
+    /// Give the active owner `permissions` in one tenant, as the local operator. True
+    /// if any was missing.
+    fn allow(&self, dir: &Path, tenant: &str, permissions: &[Permission]) -> Result<bool> {
         let db = self.db()?;
         Self::upgrade_offline(&db, dir)?;
         let tx = begin_exclusive(&db)?;
@@ -972,7 +1205,10 @@ impl Authority {
             })
             .optional()?
             .ok_or(Error::Missing)?;
-        let added = Self::grant(&tx, By::Operator, owner, tenant, Permission::ChangeGrants)?;
+        let mut added = false;
+        for permission in permissions {
+            added |= Self::grant(&tx, By::Operator, owner, tenant, *permission)?;
+        }
         tx.commit()?;
         Ok(added)
     }
@@ -1141,7 +1377,7 @@ impl Authority {
         key: &Key,
         tenant: &str,
         after: &str,
-    ) -> Result<(i64, Page<ServiceAccountEntry>)> {
+    ) -> Result<(i64, Page<PrincipalEntry>)> {
         self.read(|db| {
             let manager = Self::manager(db, key)?;
             let (tenant, revision) =
@@ -1152,7 +1388,7 @@ impl Authority {
                  ORDER BY public_id LIMIT ?3",
             )?;
             let rows = stmt.query_map(params![tenant, after, PAGE as i64 + 1], |r| {
-                Ok(ServiceAccountEntry {
+                Ok(PrincipalEntry {
                     id: r.get(0)?,
                     name: r.get(1)?,
                     state: if r.get(2)? { "disabled" } else { "active" },
@@ -1193,7 +1429,7 @@ impl Authority {
         key: &Key,
         tenant: &str,
         spec: ServiceAccountConfig,
-    ) -> Result<CreatedServiceAccount> {
+    ) -> Result<CreatedPrincipal> {
         self.write(|db| {
             let manager = Self::manager(db, key)?;
             if !name_ok(&spec.name) {
@@ -1209,9 +1445,15 @@ impl Authority {
             if created == 0 {
                 return Err(Error::Conflict);
             }
-            let policy_revision = Self::advance(db, tenant)?;
-            Ok(CreatedServiceAccount {
-                account: ServiceAccountEntry {
+            // The triggers cover a new principal only through its credential.
+            let policy_revision = db.query_row(
+                "UPDATE tenants SET policy_version=policy_version+1 WHERE id=?1
+                 RETURNING policy_version",
+                [tenant],
+                |r| r.get(0),
+            )?;
+            Ok(CreatedPrincipal {
+                account: PrincipalEntry {
                     id,
                     name: spec.name,
                     state: "active",
@@ -1221,74 +1463,231 @@ impl Authority {
         })
     }
 
-    /// Advance a tenant's policy revision for a new principal. The triggers cover
-    /// one only through its credential.
-    fn advance(db: &Connection, tenant: i64) -> Result<i64> {
-        Ok(db.query_row(
-            "UPDATE tenants SET policy_version=policy_version+1 WHERE id=?1
-             RETURNING policy_version",
-            [tenant],
-            |r| r.get(0),
-        )?)
-    }
-
-    /// Create an agent in the tenant with public id `tenant`. It is an identity
-    /// only: no credential can act for it and nothing grants it anything.
-    ///
-    /// Makes no authorization decision, so no route may call it: who may create
-    /// agents is not decided.
-    #[doc(hidden)]
-    pub fn create_agent(&self, tenant: &str, name: &str) -> Result<Agent> {
-        if !name_ok(name) {
-            return Err(Error::Invalid);
-        }
+    /// Create an agent in the tenant with public id `tenant`. It gets `read:status`
+    /// there, the only thing a task can use, and no credential: alone it can do
+    /// nothing. The creator must hold that right too, so as to give nothing it lacks.
+    pub(crate) fn create_agent(
+        &self,
+        key: &Key,
+        tenant: &str,
+        spec: AgentConfig,
+    ) -> Result<CreatedPrincipal> {
         self.write(|db| {
-            let tenant: i64 = db
-                .query_row("SELECT id FROM tenants WHERE public_id=?1", [tenant], |r| {
-                    r.get(0)
-                })
-                .optional()?
-                .ok_or(Error::Missing)?;
+            let manager = Self::manager(db, key)?;
+            if !name_ok(&spec.name) {
+                return Err(Error::Invalid);
+            }
+            Self::tenant_by_id(db, manager, tenant, Permission::ReadStatus)?;
+            let (tenant, revision) =
+                Self::tenant_by_id(db, manager, tenant, Permission::CreateAgent)?;
+            if revision != spec.expected_revision {
+                return Err(Error::Conflict);
+            }
             let id = random_hex::<16>()?;
             let created = db.execute(
                 "INSERT INTO principals(public_id,kind,tenant_id,name)
                  VALUES(?1,'agent',?2,?3) ON CONFLICT(tenant_id,kind,name) DO NOTHING",
-                params![id, tenant, name],
+                params![id, tenant, spec.name],
             )?;
             if created == 0 {
                 return Err(Error::Conflict);
             }
-            Self::advance(db, tenant)?;
-            Ok(Agent {
-                id,
-                name: name.to_owned(),
-                disabled: false,
+            let agent = db.last_insert_rowid();
+            // Also advances the revision, and is the record of the creation.
+            let by = By::AgentCreation(manager);
+            Self::grant(db, by, agent, tenant, Permission::ReadStatus)?;
+            let policy_revision = db.query_row(
+                "SELECT policy_version FROM tenants WHERE id=?1",
+                [tenant],
+                |r| r.get(0),
+            )?;
+            Ok(CreatedPrincipal {
+                account: PrincipalEntry {
+                    id,
+                    name: spec.name,
+                    state: "active",
+                },
+                policy_revision,
             })
         })
     }
 
-    /// The agent with public id `agent` in the tenant with public id `tenant`.
-    /// Principals of another tenant or kind look like missing ones. Makes no
-    /// authorization decision either.
-    #[doc(hidden)]
-    pub fn agent(&self, tenant: &str, agent: &str) -> Result<Agent> {
-        self.read(|db| {
-            db.query_row(
-                "SELECT p.public_id, p.name, p.disabled_at IS NOT NULL
-                 FROM principals p JOIN tenants t ON t.id=p.tenant_id
-                 WHERE t.public_id=?1 AND p.public_id=?2 AND p.kind='agent'",
-                params![tenant, agent],
-                |r| {
-                    Ok(Agent {
-                        id: r.get(0)?,
-                        name: r.get(1)?,
-                        disabled: r.get(2)?,
-                    })
-                },
-            )
-            .optional()?
-            .ok_or(Error::Missing)
+    /// Delegate one task to the agent with public id `agent`: a new token that can
+    /// read this tenant's status until it expires or is ended. Nothing extends it.
+    /// The caller delegates its own right, so it must hold that one as well.
+    pub(crate) fn issue_task(
+        &self,
+        key: &Key,
+        tenant: &str,
+        agent: &str,
+        spec: TaskConfig,
+    ) -> Result<IssuedTask> {
+        self.write(|db| {
+            let manager = Self::manager(db, key)?;
+            if !name_ok(&spec.task) || !(1..=MAX_LIFETIME).contains(&spec.lifetime_seconds) {
+                return Err(Error::Invalid);
+            }
+            Self::tenant_by_id(db, manager, tenant, Permission::ReadStatus)?;
+            let (tenant, revision) =
+                Self::tenant_by_id(db, manager, tenant, Permission::DelegateStatus)?;
+            let (agent_id, disabled): (i64, bool) = db
+                .query_row(
+                    "SELECT id, disabled_at IS NOT NULL FROM principals
+                     WHERE public_id=?1 AND tenant_id=?2 AND kind='agent'",
+                    params![agent, tenant],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?
+                .ok_or(Error::Missing)?;
+            if disabled
+                || revision != spec.expected_revision
+                || !Self::granted(db, agent_id, Some(tenant), Permission::ReadStatus)?
+            {
+                return Err(Error::Conflict);
+            }
+            let issued_ms = clock()? / 1_000_000;
+            let expires_at_ms = issued_ms + spec.lifetime_seconds * 1000;
+            let id = random_hex::<16>()?;
+            let token = random_hex::<32>()?;
+            // Recorded by a trigger.
+            db.execute(
+                "INSERT INTO agent_tasks(public_id,digest,tenant_id,agent_id,delegator_id,task,
+                     scope,issued_ns,expires_ns)
+                 VALUES(?1,?2,?3,?4,?5,?6,'read:status',?7,?8)",
+                params![
+                    id,
+                    Key::from_secret(token.as_bytes()).0.as_slice(),
+                    tenant,
+                    agent_id,
+                    manager,
+                    spec.task,
+                    issued_ms * 1_000_000,
+                    expires_at_ms * 1_000_000
+                ],
+            )?;
+            Ok(IssuedTask {
+                id,
+                token,
+                agent: agent.to_owned(),
+                task: spec.task,
+                scope: "read_status",
+                expires_at_ms,
+            })
         })
+    }
+
+    /// End a task for good. Whoever delegated it may, whatever rights they have lost
+    /// since; anyone else needs `revoke:tasks` on its tenant. Ending it again changes
+    /// nothing.
+    pub(crate) fn revoke_task(&self, key: &Key, tenant: &str, task: &str) -> Result<()> {
+        self.write(|db| {
+            let manager = Self::manager(db, key)?;
+            let (id, tenant, delegator): (i64, i64, i64) = db
+                .query_row(
+                    "SELECT k.id, k.tenant_id, k.delegator_id
+                     FROM agent_tasks k JOIN tenants t ON t.id=k.tenant_id
+                     WHERE t.public_id=?1 AND k.public_id=?2",
+                    params![tenant, task],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?
+                .ok_or(Error::Missing)?;
+            if delegator != manager
+                && !Self::granted(db, manager, Some(tenant), Permission::RevokeTask)?
+            {
+                return Err(Error::Missing);
+            }
+            db.execute(
+                "UPDATE agent_tasks SET ended_ns=?2, ended_reason='revoked', ended_by=?3
+                 WHERE id=?1 AND ended_ns IS NULL",
+                params![id, now_ns(), manager],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Decide whether `key` may read a tenant's status, and which one: as a service
+    /// account's credential, or as an agent's task. The use of a task is recorded in
+    /// the transaction that decides it, or refused.
+    pub(crate) fn status_access(&self, key: &Key) -> Result<StatusAccess> {
+        match self.authorize_status(key) {
+            Ok(grant) => Ok(StatusAccess {
+                tenant_id: grant.tenant_id,
+                task: None,
+            }),
+            Err(Error::Unauthenticated) => self.use_task(key),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn use_task(&self, key: &Key) -> Result<StatusAccess> {
+        let live = |db: &Connection| {
+            Ok(db
+                .query_row(
+                    "SELECT id, expires_ns FROM agent_tasks WHERE digest=?1 AND ended_ns IS NULL",
+                    [key.0.as_slice()],
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+                )
+                .optional()?)
+        };
+        // An unknown token takes no write lock.
+        self.read(live)?.ok_or(Error::Unauthenticated)?;
+        let access = self.write(|db| {
+            let Some((task, expires)) = live(db)? else {
+                return Ok(None);
+            };
+            let now = clock()?;
+            if now >= expires {
+                // Remembered, so that a clock set back does not revive it.
+                db.execute(
+                    "UPDATE agent_tasks SET ended_ns=?2, ended_reason='expired' WHERE id=?1",
+                    params![task, now],
+                )?;
+                return Ok(None);
+            }
+            let Some(tenant) = Self::active_task(db, task, now)? else {
+                return Ok(None);
+            };
+            let recorded = db.execute(
+                "INSERT INTO task_audit(at_ns,event,task_id,actor_id,policy_revision)
+                 SELECT ?2,'read_status',k.id,k.agent_id,t.policy_version
+                 FROM agent_tasks k JOIN tenants t ON t.id=k.tenant_id WHERE k.id=?1",
+                params![task, now],
+            )?;
+            if recorded != 1 {
+                return Err(Error::Internal);
+            }
+            Ok(Some(StatusAccess {
+                tenant_id: tenant as u64,
+                task: Some(task),
+            }))
+        })?;
+        access.ok_or(Error::Unauthenticated)
+    }
+
+    /// Decide again before a result is released: a task may have ended or expired
+    /// while it was read.
+    pub(crate) fn recheck_status(&self, access: &StatusAccess) -> Result<()> {
+        let Some(task) = access.task else {
+            return Ok(());
+        };
+        self.read(|db| Self::active_task(db, task, clock()?))?
+            .map(drop)
+            .ok_or(Error::Unauthenticated)
+    }
+
+    /// The tenant of `task`, if it may be used at `now`.
+    fn active_task(db: &Connection, task: i64, now: i64) -> Result<Option<i64>> {
+        Ok(db
+            .query_row(
+                &format!(
+                    "SELECT k.tenant_id FROM {ACTIVE_TASK}
+                     WHERE k.id=?1 AND k.issued_ns<=?2 AND ?2<k.expires_ns"
+                ),
+                params![task, now],
+                |r| r.get(0),
+            )
+            .optional()?)
     }
 
     /// Issue a replacement for the credential with public id `credential`: the same
@@ -1820,5 +2219,100 @@ impl observer_ingest_log::CommitGuard for CommitCheck {
             |r| r.get(0),
         )
         .map_err(|e| LogError::new(ErrorKind::Io, format!("authority recheck: {e}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// No released upgrade runs [`END_TASKS`] yet, so it is tested on its own.
+    #[test]
+    fn a_later_upgrade_ends_every_task() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        let tx = db.unchecked_transaction().unwrap();
+        upgrade(&tx).unwrap();
+        tx.execute_batch(
+            "INSERT INTO tenants(name,capture,policy_version,public_id) VALUES('a',0,1,'a');
+             INSERT INTO principals(public_id,kind,name,first_owner) VALUES('o','human','o',1);
+             INSERT INTO principals(public_id,kind,tenant_id,name) VALUES('g','agent',1,'g');
+             INSERT INTO agent_tasks(public_id,digest,tenant_id,agent_id,delegator_id,task,scope,
+                     issued_ns,expires_ns)
+                 VALUES('x','x',1,2,1,'t','read:status',1,2),('y','y',1,2,1,'t','read:status',1,2);",
+        )
+        .unwrap();
+        tx.execute_batch(END_TASKS).unwrap();
+        let ended = "SELECT count(*) FROM agent_tasks k JOIN task_audit a ON a.task_id=k.id
+             WHERE k.ended_reason='upgrade' AND a.event='end' AND a.reason='upgrade'";
+        let ended: i64 = tx.query_row(ended, [], |r| r.get(0)).unwrap();
+        assert_eq!(ended, 2);
+        assert!(tx
+            .execute("UPDATE agent_tasks SET ended_ns=NULL", [])
+            .is_err());
+    }
+    /// Expiry is exclusive, and a task that ended while its result was being read is
+    /// refused before the result is released.
+    #[test]
+    fn a_task_is_valid_from_issue_until_just_before_expiry() {
+        use std::os::unix::fs::DirBuilderExt;
+        let name = format!("observe-authority-{}", random_hex::<8>().unwrap());
+        let dir = std::env::temp_dir().join(name);
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let authority = Authority::open(&dir, true).unwrap();
+        authority.provision(&dir, false).unwrap();
+        let ticket = std::fs::read_to_string(dir.join("bootstrap.token")).unwrap();
+        let owner = authority.bootstrap(&Key::from_token(ticket.trim()).unwrap());
+        let owner = Key::from_token(&owner.unwrap().token).unwrap();
+        let alpha = TenantConfig {
+            tenant: "alpha".into(),
+            capture: Capture::Full,
+        };
+        authority.create_tenant(&owner, alpha).unwrap();
+        let value = |sql: &str| -> i64 {
+            let db = authority.db().unwrap();
+            db.query_row(sql, [], |r| r.get(0)).unwrap()
+        };
+        let tenant: String = {
+            let db = authority.db().unwrap();
+            db.query_row("SELECT public_id FROM tenants", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert!(authority.allow_agent_tasks(&dir, &tenant).unwrap());
+        let revision = || value("SELECT policy_version FROM tenants");
+        let spec = AgentConfig {
+            name: "triage".into(),
+            expected_revision: revision(),
+        };
+        let agent = authority.create_agent(&owner, &tenant, spec).unwrap();
+        let spec = TaskConfig {
+            task: "triage".into(),
+            expected_revision: revision(),
+            lifetime_seconds: default_lifetime(),
+        };
+        let task = authority
+            .issue_task(&owner, &tenant, &agent.account.id, spec)
+            .unwrap();
+        let issued = value("SELECT issued_ns FROM agent_tasks");
+        let expires = value("SELECT expires_ns FROM agent_tasks");
+        assert_eq!(expires - issued, 300_000_000_000);
+        assert_eq!(expires, task.expires_at_ms * 1_000_000);
+        let valid = |now| {
+            let found = authority.read(|db| Authority::active_task(db, 1, now));
+            found.unwrap().is_some()
+        };
+        let times = [issued - 1, issued, expires - 1, expires, expires + 1];
+        assert_eq!(times.map(valid), [false, true, true, false, false]);
+
+        let access = authority.status_access(&Key::from_token(&task.token).unwrap());
+        let access = access.unwrap();
+        assert_eq!(authority.recheck_status(&access), Ok(()));
+        authority.revoke_task(&owner, &tenant, &task.id).unwrap();
+        assert_eq!(
+            authority.recheck_status(&access),
+            Err(Error::Unauthenticated)
+        );
+        drop(authority);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

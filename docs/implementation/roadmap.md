@@ -187,11 +187,10 @@ and spending) is an entry condition for P7. See the
   [order of authority changes and commits](otlp-intake.md#order-of-authority-changes-and-commits-m3-slice-6-internal)
   that policy-change routes will need, is merged (PR #58). Slice 7 lets the owner
   [read and change a service account's grants](otlp-intake.md#changing-a-service-accounts-grants-m3-slice-7)
-  under an audit record and is merged (PR #59). Slice 8 adds inert
-  [agent identities](otlp-intake.md#agents-m3-slice-8-internal), internal only, and
-  awaits independent review. Its authority format 6 is to be released only with the
-  first usable agent function. They work toward TEST-005, TEST-006 and TEST-053;
-  none is complete. Agent credentials and delegation, environments, the rest of the
+  under an audit record and is merged (PR #59). Slice 8 adds
+  [agents and their tasks](otlp-intake.md#agents-and-their-tasks-m3-slice-8): short-lived,
+  audited delegation of status reads. It awaits independent review. They work toward TEST-005, TEST-006 and TEST-053;
+  none is complete. Any other delegation, environments, the rest of the
   management API and all other M3 tests remain open.
 
 ## M4 — Authorized telemetry admission and raw retrieval

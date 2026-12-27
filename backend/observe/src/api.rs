@@ -1,5 +1,6 @@
 //! Authority management API (bootstrap, tenants, credentials, revocation, listing
-//! of tenants and service accounts, and service-account grants).
+//! of tenants and service accounts, service-account grants, and agents with their
+//! tasks).
 //!
 //! Port of the v0.3 management endpoints only; the Evidence/query/delivery API
 //! is out of scope for I3a. All writes go through `spawn_blocking` because they
@@ -7,7 +8,8 @@
 
 use crate::{
     authority::{
-        public_id_ok, Authority, CredentialConfig, GrantChange, ServiceAccountConfig, TenantConfig,
+        public_id_ok, AgentConfig, Authority, CredentialConfig, GrantChange, ServiceAccountConfig,
+        TaskConfig, TenantConfig,
     },
     ingest::{self, json_reply, reply, App, JSON},
     Error, Result,
@@ -134,6 +136,36 @@ pub(crate) async fn api(app: Arc<App>, req: Request<Incoming>, _started: Instant
             .map_err(|_| Error::Internal)??;
             Ok(json_reply(200, json!({"policy_revision": revision})))
         }
+        (&Method::POST, ["api", "v1", "tenant-ids", tenant, "agents"]) => {
+            let spec: AgentConfig = ingest::json_body(req).await?;
+            let tenant = (*tenant).to_string();
+            let authority = app.authority().clone();
+            let created =
+                tokio::task::spawn_blocking(move || authority.create_agent(&key, &tenant, spec))
+                    .await
+                    .map_err(|_| Error::Internal)??;
+            Ok(json_reply(201, json!(created)))
+        }
+        (&Method::POST, ["api", "v1", "tenant-ids", tenant, "agents", agent, "tasks"]) => {
+            let spec: TaskConfig = ingest::json_body(req).await?;
+            let (tenant, agent) = ((*tenant).to_string(), (*agent).to_string());
+            let authority = app.authority().clone();
+            let task = tokio::task::spawn_blocking(move || {
+                authority.issue_task(&key, &tenant, &agent, spec)
+            })
+            .await
+            .map_err(|_| Error::Internal)??;
+            Ok(json_reply(201, json!(task)))
+        }
+        (&Method::DELETE, ["api", "v1", "tenant-ids", tenant, "tasks", task]) => {
+            ingest::body(req, 0, Duration::from_secs(2)).await?;
+            let (tenant, task) = ((*tenant).to_string(), (*task).to_string());
+            let authority = app.authority().clone();
+            tokio::task::spawn_blocking(move || authority.revoke_task(&key, &tenant, &task))
+                .await
+                .map_err(|_| Error::Internal)??;
+            Ok(reply(204, JSON, Bytes::new()))
+        }
         (
             &Method::POST,
             ["api", "v1", "tenant-ids", tenant, "credentials", credential, "rotate"],
@@ -182,7 +214,7 @@ pub(crate) async fn api(app: Arc<App>, req: Request<Incoming>, _started: Instant
             // or not) is refused 503 when the bound is saturated, so it can
             // never exhaust the blocking pool. Default-deny authorization still
             // applies: the tenant comes only from the active credential's
-            // grant, never from a parameter.
+            // grant or the agent's task, never from a parameter.
             let permit = app
                 .status_permits()
                 .clone()
@@ -197,17 +229,18 @@ pub(crate) async fn api(app: Arc<App>, req: Request<Incoming>, _started: Instant
                     // future is cancelled (10 s connection timeout or a
                     // disconnect), so the bound cannot leak (B2).
                     let _permit = permit;
-                    let grant = app2.authority().authorize_status(&key)?;
+                    let access = app2.authority().status_access(&key)?;
                     let logs = app2
                         .logs()
-                        .tenant_status(grant.tenant_id, now)
+                        .tenant_status(access.tenant_id, now)
                         .map_err(|_| Error::Internal)?;
                     let spans = app2
                         .spans()
-                        .tenant_status(grant.tenant_id, now)
+                        .tenant_status(access.tenant_id, now)
                         .map_err(|_| Error::Internal)?;
+                    app2.authority().recheck_status(&access)?;
                     Ok::<_, Error>((
-                        grant.tenant_id,
+                        access.tenant_id,
                         logs,
                         spans,
                         app2.sink_visibility(false),

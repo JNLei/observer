@@ -219,7 +219,8 @@ or unprovisioned one.
    since; take a new backup after upgrading.
 2. Restore `authority.sqlite` (mode 0600), then run `recover-owner` **before**
    `serve`. The backup may hold a ticket that has since been used, or an earlier
-   owner token; both work again until recovery replaces them.
+   owner token; both work again until recovery replaces them. It also ends every
+   [agent task](#agents-and-their-tasks-m3-slice-8) in the backup.
 3. If no backup is recent enough, do not serve the retained logs with it. Keep
    that state directory offline and run `init` on a new one.
 
@@ -237,7 +238,7 @@ current routes still address tenants by it and it stays unique.
 | --- | --- | --- |
 | Human, the first owner | Installation | The first successful bootstrap, in the same transaction that consumes the ticket. Recovery replaces its token, not the principal |
 | Service account | One tenant | [Its own route](#creating-service-accounts-and-rotating-credentials-m3-slice-5), or the first credential issued for a `service` in that tenant. Later credentials for the same tenant and service share it |
-| Agent | One tenant | Nothing yet; see [agents](#agents-m3-slice-8-internal) |
+| Agent | One tenant | [Its own route](#agents-and-their-tasks-m3-slice-8) |
 
 Replies gain fields and lose none: bootstrap and credential issue return
 `principal`, tenant creation returns `id`.
@@ -252,11 +253,13 @@ and one kind of resource. Without it the request is refused.
 | Grant | Tenant | Held by |
 | --- | --- | --- |
 | ingest logs, ingest spans | Its own | A service account, from its first credential or an explicit [change](#changing-a-service-accounts-grants-m3-slice-7) |
-| read status | Its own | A service account, likewise. The first credential brings it without being asked |
+| read status | Its own | A service account, likewise. The first credential brings it without being asked. An agent, from its creation, usable only through a [task](#agents-and-their-tasks-m3-slice-8) |
 | issue, revoke credentials | Each tenant separately | The owner who created the tenant |
 | create tenants | Installation | The first owner |
 | discover tenant, discover service accounts | Each tenant separately | The owner who created the tenant; see [listing](#listing-tenants-and-service-accounts-m3-slice-4) |
 | change grants | Each tenant separately | The owner who created the tenant; on older tenants, only after the [operator command](#changing-a-service-accounts-grants-m3-slice-7) |
+| create agents, delegate status, and read status to delegate it | Each tenant separately | The owner, only after an [operator command](#agents-and-their-tasks-m3-slice-8) |
+| revoke tasks | Each tenant separately | Nobody yet; whoever delegated a task needs no grant to end it |
 
 - **Credential scope.** A credential can use only the permissions it was issued
   with, even if its service account holds more through another credential.
@@ -284,7 +287,8 @@ and one kind of resource. Without it the request is refused.
 Limits: grants bind kinds of resource, not single credentials. No route
 yet disables a principal, changes the owner's grants or changes the capture policy;
 the rules for those states are enforced and tested on the database directly. Environments
-and delegation are not modelled, and agents are only identities.
+are not modelled, and delegation covers only an agent's
+[status reads](#agents-and-their-tasks-m3-slice-8).
 
 ## Listing tenants and service accounts (M3 slice 4)
 
@@ -450,9 +454,11 @@ build used 4. Going back means restoring the backup, with the limits described u
 [Restoring a backup](#first-owner-bootstrap-and-recovery-m3-slice-1-spec-26-s12).
 This binary likewise refuses a newer format, before opening the logs.
 
-**Format 6 is not released yet.** It only makes room for
-[agents](#agents-m3-slice-8-internal) and changes no row, right or revision, but it
-is as final as the others: binaries up to slice 7 refuse it.
+**Slice 8** goes from format 5 to 7, for [agents and their tasks](#agents-and-their-tasks-m3-slice-8). It changes no
+row, right or revision, and is as final as the others: binaries up to slice 7 refuse
+it. Unreleased builds used 6 and cannot open 7 either; what they wrote is upgraded, and
+agents they created hold nothing, so no task can be issued to them. Create them again
+under another name.
 
 ## Admission order (spec §27.2)
 
@@ -679,35 +685,115 @@ Limits: refused requests, issued and rotated credentials and bootstrap are not
 audited, and audit records are never removed. The owner's own grants and the
 grants of a disabled account cannot be changed here.
 
-## Agents (M3 slice 8, internal)
+## Agents and their tasks (M3 slice 8)
 
 An agent is a principal of one tenant with its own public id and name, like a
-service account. **It is only an identity.** No route or command creates, lists or
-changes one, no credential can act for it, nothing grants it anything, and nobody
-can delegate to it. `Authority::create_agent` and `Authority::agent` exist for tests
-and later slices. They make no authorization decision, so no route may call them as
-they are.
+service account. It has **no credential of its own**. It acts only through a *task*:
+a token that the owner delegates to it for a few minutes, which can read that
+tenant's status through `GET /v1/status` and nothing else.
+
+**Who may.** Nobody, until the local operator allows it for one tenant, new or old:
+
+```
+$ observer-observe allow-agent-tasks STATE_DIR TENANT_ID
+ALLOWED
+```
+
+This gives the active owner three grants there: create agents, delegate status, and
+read status, because nobody can delegate a right they lack. The owner token itself
+still cannot read status. The command otherwise works like
+[`allow-grant-changes`](#changing-a-service-accounts-grants-m3-slice-7), including
+that no command takes the grants back.
+
+**Create an agent**, with the tenant's current `policy_revision` from
+[listing its service accounts](#listing-tenants-and-service-accounts-m3-slice-4):
+
+```
+POST /api/v1/tenant-ids/{tenant}/agents
+{"name": "triage", "expected_revision": 12}
+
+201 {"id": "…", "name": "triage", "state": "active", "policy_revision": 13}
+```
+
+It is given `read status` on its tenant, in the same transaction and with an audit
+record. **Keep the id:** no route lists agents.
+
+**Issue a task:**
+
+```
+POST /api/v1/tenant-ids/{tenant}/agents/{agent}/tasks
+{"task": "nightly-check", "expected_revision": 13, "lifetime_seconds": 300}
+
+201 {"id": "…", "token": "…", "agent": "…", "task": "nightly-check",
+     "scope": "read_status", "expires_at_ms": 1798329600000}
+```
+
+`task` is a label, by the same rules as names. `lifetime_seconds` may be left out: it
+is 300 unless given, and at most 900. The token is shown once, only its digest is
+stored, and it stops working at `expires_at_ms`. Nothing extends a task; issue
+another. Agent, delegator, tenant, label, scope and times never change.
+
+**End a task early** with `DELETE /api/v1/tenant-ids/{tenant}/tasks/{task}`, which
+returns `204`, also when it had already ended. Whoever delegated it may do this even
+after losing every grant. Anyone else needs the `revoke tasks` grant on the tenant,
+which no command or route gives yet.
+
+**Each use is decided afresh.** The task must not have ended or expired, agent and
+delegator must be active, the agent must still hold `read status`, and the delegator
+`read status` and `delegate status`. That is checked in the transaction that records
+the use, and again before the status is returned.
+
+**Nothing brings a task back.** These end every task they affect, permanently and in
+the same transaction:
+
+- withdrawing any grant a task rests on, or disabling its agent or delegator;
+- `recover-owner`, for all tasks, although the owner stays the same principal;
+- any later format upgrade.
+
+Giving the right back does not revive the task; issue a new one. A restored backup
+may contain tasks that ended after it was made, so run `recover-owner` before `serve`,
+as [restoring a backup](#first-owner-bootstrap-and-recovery-m3-slice-1-spec-26-s12)
+requires anyway.
+
+**Audit.** `task_audit` records each issue, use and end, with time, actor, reason and
+policy revision, and never the token. What cannot be recorded does not happen. A use
+is recorded when it is allowed, so the record exists even if the second check then
+withholds the result. Refused requests are not recorded. There is no route for it; with
+the server running or stopped:
+
+```
+$ sqlite3 -readonly STATE_DIR/authority.sqlite "
+  SELECT a.at_ns, a.event, t.name, g.name AS agent, k.public_id, k.task,
+      b.name AS actor, a.reason, a.policy_revision
+  FROM task_audit a JOIN agent_tasks k ON k.id=a.task_id
+  JOIN tenants t ON t.id=k.tenant_id JOIN principals g ON g.id=k.agent_id
+  LEFT JOIN principals b ON b.id=a.actor_id ORDER BY a.id"
+```
+
+| Reply | When |
+| --- | --- |
+| `400` | Malformed body, unknown field, bad name, or a lifetime outside 1 to 900 |
+| `401` | On status: the token is unknown, expired or ended, or something it rests on is missing. On the other routes: no bearer, or a malformed one |
+| `403` | On management routes: the bearer is not the current owner token, which includes every task token |
+| `404` | No such tenant, agent or task, it belongs to another tenant, or the grant is missing. All are identical |
+| `409` | Stale revision, an agent name already taken, or an agent that is disabled or cannot read status |
+| `503` + `Retry-After` | Authority unavailable, or the change or use could not be recorded. If the commit itself failed, the change may still have been made |
+
+If the reply to an issue is lost, so are the token and the id. The task cannot be used
+then, and expires.
 
 - **Names** are unique per tenant and kind, so an agent and a service account may
-  share one. Creating the same agent again is a conflict and changes nothing.
-- **Existing routes see service accounts only.** An agent is not listed, its public
+  share one.
+- **Service-account routes do not see agents.** An agent is not listed, its public
   id looks like a missing account to the grant routes, and issuing by service name
   uses or creates the service account, whatever agents exist.
-- **Existing credentials cannot reach one.** A credential works only for a service
-  account. If the database were edited to bind one to an agent, or to give an agent
-  grants, it would still be refused.
 - **Revision.** Creating or disabling an agent advances the tenant's policy
-  revision, as for a service account, so a grant change based on an older revision
-  has to be repeated.
+  revision. Issuing, using and ending a task does not.
 
-**Before a release.** Storing agents needs authority format 6, a one-way
-[upgrade](#authority-upgrade-and-rollback) that by itself gives an operator nothing.
-Ship it together with the first usable agent function:
-
-- Do not run this build on an installation that must be able to go back.
-- If that function needs more schema, add it to the 5 to 6 step while no
-  installation has format 6. Once any has, or if a build that accepts 6 could
-  mishandle the new state, take the next number instead, as slice 7 did with 4.
+Limits: no route lists, disables or renames agents, lists tasks or changes what an
+agent holds, and those states are tested on the database directly. Each use of a task
+writes to the authority database. Expiry follows the host's clock: setting it back
+extends a task that was not presented after expiring. Records are never removed.
 
 ## Revocation
 
@@ -784,9 +870,15 @@ host fault injection, disk fill, real data or untrusted network exposure.
   rights, upgrade from format 3, identical refusals, issuing by name, audit records
   and their atomicity, withdrawal under traffic with competing owners.
 - `agents.rs` — durable identity, tenant and kind isolation, same labels, refusal
-  through edited credentials and grants, and the format 5 to 6 upgrade: every row,
-  reference and rule kept, no key given twice, all or nothing, and 20,000 principals
-  without quadratic time.
+  through edited credentials and grants, and the upgrade from formats 5 and 6: every
+  row, reference and rule kept, no key given twice, all or nothing, and 20,000
+  principals without quadratic time.
+- `agent_tasks.rs` — the operator command, issue, use and end of a task: tenant
+  isolation, identical refusals, stale revisions, lifetimes, no other use, no revival
+  after each right is given back, after recovery or from a backup, rights checked at
+  use, audit records and their atomicity, unavailable authority and restart. Unit tests
+  in `authority.rs` cover the exact expiry, a task ended while status is read, and how
+  a later upgrade ends tasks.
 - `intake.rs` — TEST-030 response meanings, unauthorized never stored,
   TEST-043 tenant-from-authority (not client attributes), partial success, JSON
   path.

@@ -518,7 +518,7 @@ fn upgrade_adds_discovery_only_where_management_remains() {
     assert_eq!(version(&dir), 2);
 
     let (port, child) = serve_any_port(&dir);
-    assert_eq!(version(&dir), 6);
+    assert_eq!(version(&dir), 7);
     assert_eq!([kept, identities].map(|q| column(&dir, q)), before);
     let number = |line: &String| line.split(' ').nth(1).unwrap().parse::<i64>().unwrap();
     for (old, new) in old_revisions.iter().zip(column(&dir, revisions)) {

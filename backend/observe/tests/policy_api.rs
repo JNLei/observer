@@ -391,7 +391,7 @@ fn existing_tenants_need_the_operator() {
     drop(lock);
 
     let (port, child) = serve_any_port(&dir);
-    assert_eq!(column(&dir, version), ["6"]);
+    assert_eq!(column(&dir, version), ["7"]);
     assert_eq!(column(&dir, rows), before);
     assert_eq!(audit(&dir), Vec::<String>::new());
     let mine = path(&alpha, &account(&dir, "alpha", "svc"));
