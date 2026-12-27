@@ -756,7 +756,11 @@ which no command or route gives yet.
 **Each use is decided afresh.** The task must not have ended or expired, agent and
 delegator must be active, the agent must still hold `read status`, and the delegator
 `read status` and `delegate status`. That is checked in the transaction that records
-the use, and again before the status is returned.
+the use, and again before the status is returned. If either check finds that a clock
+has reached the task's end, it also ends the task for good, so correcting the clock
+afterwards does not bring it back. If that cannot be recorded, the reply is `503`
+without the status and the task is not ended yet: the next check decides afresh. A task
+that something else ended first keeps that reason.
 
 **Nothing brings a task back.** These end every task they affect, permanently and in
 the same transaction:
@@ -775,7 +779,8 @@ requires.
 policy revision, and never the token. Tasks ended by starting `serve` have the reason
 `expired`, at a time that may be before `expires_at_ms`. What cannot be recorded does
 not happen. A use is recorded when it is allowed, so the record exists even if the
-second check then withholds the result. Refused requests are not recorded. There is no route for it; with
+second check then withholds the result. Refused requests are not recorded, except that
+the first to find a task expired records its end. There is no route for the audit; with
 the server running or stopped:
 
 ```
@@ -809,10 +814,15 @@ then, and expires.
 
 Limits: no route lists, disables or renames agents, lists tasks or changes what an
 agent holds, and those states are tested on the database directly. Each use of a task
-writes to the authority database. Records are never removed. The second clock was
-tested by replacing its readings, not by putting a host to sleep, and Linux has not
-been run. It does not see a virtual machine that is paused or restored from a snapshot
-by its host: then only the wall clock limits the task, once it is corrected.
+writes to the authority database. Records are never removed.
+
+The second clock is tested by replacing its readings and by reading the real one while
+the host is awake, on macOS and, for the version merged in PR #60, in
+[CI on Linux](https://github.com/JNLei/observer/actions/runs/52153305388). **Not
+tested:** a host that sleeps, on either system, and a virtual machine that is paused or
+restored from a snapshot while running. That it counts sleep rests on the systems'
+documentation. It is not expected to see such a pause or restore: then only the wall
+clock limits the task, once it is corrected.
 
 ## Revocation
 
@@ -898,7 +908,8 @@ host fault injection, disk fill, real data or untrusted network exposure.
   use, audit records and their atomicity, unavailable authority, a clock set back, and
   a restart that ends every task or fails. Unit tests in `authority.rs` set both clocks:
   the exact expiry on each, a clock set back for a task never presented, a task that
-  ends while status is read, a missing clock or deadline, and how a later start or
+  ends or expires while status is read, with its record, its failure and a revocation at
+  the same time, a missing clock or deadline, and how a later start or
   upgrade ends tasks.
 - `intake.rs` — TEST-030 response meanings, unauthorized never stored,
   TEST-043 tenant-from-authority (not client attributes), partial success, JSON

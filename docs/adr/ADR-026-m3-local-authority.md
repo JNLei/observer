@@ -85,7 +85,8 @@ Consequences of 1 and 3:
   and every later upgrade ends all tasks first.
 - A task's lifetime is limited by the wall clock and by the time passed since its issue
   on a clock that cannot be set and counts sleep. The latter means nothing in another
-  process, so it is not stored, and starting a server ends every task instead.
+  process, so it is not stored, and starting a server ends every task instead. An
+  expiry seen at a use, or by the check before its result is released, ends the task.
 - Issuing, using and ending a task are audited as part of the same transaction.
 - Older binaries cannot enforce this, so the upgraded format deliberately stops
   them. There is no rollback in place.
