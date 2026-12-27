@@ -819,6 +819,35 @@ fn a_task_ended_during_a_read_gets_no_result() {
     assert!(audit(&f.dir).ends_with(&expected.map(String::from)));
 }
 
+/// The same if it expired in the meantime, which also ends it for good.
+#[test]
+fn a_task_expired_during_a_read_is_ended() {
+    let f = fixture();
+    let (id, token) = f.task();
+    let rule = "SELECT sql FROM sqlite_master WHERE name='task_ended'";
+    let rule = column(&f.dir, rule).remove(0);
+    let only_ends = rule.replace("AFTER UPDATE ON", "AFTER UPDATE OF ended_ns ON");
+    assert_ne!(only_ends, rule);
+    sql(
+        &f.dir,
+        &format!(
+            "DROP TRIGGER task_unchanged; DROP TRIGGER task_ended; {only_ends};
+             CREATE TRIGGER meantime AFTER INSERT ON task_audit WHEN NEW.event='read_status'
+             BEGIN UPDATE agent_tasks SET expires_ns=issued_ns+1 WHERE id=NEW.task_id; END;"
+        ),
+    );
+    let revision = f.revision(&f.alpha);
+    let r = get(f.port, "/v1/status", &token);
+    assert_eq!(r.status, 401);
+    assert!(!String::from_utf8_lossy(&r.body).contains("signals"));
+    assert_eq!(f.ended(&id), "expired");
+    let expected = ["read_status triage triage -", "end triage - expired"];
+    assert!(audit(&f.dir).ends_with(&expected.map(String::from)));
+    assert_eq!(status(f.port, &token), 401);
+    assert!(audit(&f.dir).ends_with(&expected.map(String::from)));
+    assert_eq!(f.revision(&f.alpha), revision);
+}
+
 /// What cannot be recorded does not happen, and what cannot be decided is refused.
 #[test]
 fn no_audit_or_authority_means_no_effect() {

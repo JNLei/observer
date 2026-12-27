@@ -1733,12 +1733,8 @@ impl Authority {
             };
             let time = self.now()?;
             let now = time.wall_ns;
-            if now >= expires || !self.within_deadline(task, time)? {
-                // Whichever clock says so first. Remembered for good.
-                db.execute(
-                    "UPDATE agent_tasks SET ended_ns=?2, ended_reason='expired' WHERE id=?1",
-                    params![task, now],
-                )?;
+            if self.expired(task, expires, time)? {
+                Self::end_expired(db, task, now)?;
                 return Ok(None);
             }
             let Some(tenant) = Self::active_task(db, task, now)? else {
@@ -1762,20 +1758,54 @@ impl Authority {
     }
 
     /// Decide again before a result is released: a task may have ended or expired
-    /// while it was read.
+    /// while it was read. An expiry seen here ends the task as at a use, so that no
+    /// clock set back afterwards revives it.
     pub(crate) fn recheck_status(&self, access: &StatusAccess) -> Result<()> {
         let Some(task) = access.task else {
             return Ok(());
         };
-        self.read(|db| {
+        // Only an expiry takes the write lock.
+        let (active, expired) = self.read(|db| {
             let now = self.now()?;
-            if !self.within_deadline(task, now)? {
-                return Ok(None);
+            let expires = db
+                .query_row(
+                    "SELECT expires_ns FROM agent_tasks WHERE id=?1 AND ended_ns IS NULL",
+                    [task],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match expires {
+                None => Ok((false, None)),
+                Some(end) if self.expired(task, end, now)? => Ok((false, Some(now.wall_ns))),
+                Some(_) => Ok((Self::active_task(db, task, now.wall_ns)?.is_some(), None)),
             }
-            Self::active_task(db, task, now.wall_ns)
-        })?
-        .map(drop)
-        .ok_or(Error::Unauthenticated)
+        })?;
+        if let Some(at) = expired {
+            // What was seen counts, even if a clock has been corrected since.
+            self.write(|db| Self::end_expired(db, task, at))?;
+        }
+        if active {
+            Ok(())
+        } else {
+            Err(Error::Unauthenticated)
+        }
+    }
+
+    /// Whether either clock has reached the end of `task`, whose wall-clock end is
+    /// `expires`.
+    fn expired(&self, task: i64, expires: i64, now: Now) -> Result<bool> {
+        Ok(now.wall_ns >= expires || !self.within_deadline(task, now)?)
+    }
+
+    /// End `task` for good as expired at the wall time `at`, recorded by a trigger. If
+    /// something else ended it first, that stands.
+    fn end_expired(db: &Connection, task: i64, at: i64) -> Result<()> {
+        db.execute(
+            "UPDATE agent_tasks SET ended_ns=?2, ended_reason='expired'
+             WHERE id=?1 AND ended_ns IS NULL",
+            params![task, at],
+        )?;
+        Ok(())
     }
 
     /// The tenant of `task`, if it may be used at the wall time `now`. The caller also
@@ -2567,8 +2597,126 @@ mod tests {
         f.authority.deadlines.lock().unwrap().clear();
         let refused = Err(Error::Unauthenticated);
         assert_eq!(f.authority.recheck_status(&access), refused);
-        assert!(!f.works(&task));
         assert_eq!(f.ends(), ["expired"]);
+        assert!(!f.works(&task));
+    }
+
+    /// An expiry first seen by the last check, on either clock, ends the task once and
+    /// for good, without changing the tenant's policy revision.
+    #[test]
+    fn an_expiry_seen_during_a_read_is_kept() {
+        let f = fixture();
+        let end = 300 * SECOND;
+        let refused = Err(Error::Unauthenticated);
+        let revision = "SELECT policy_version FROM tenants";
+        let before = f.value(revision);
+        let ended = "SELECT count(*) FROM task_audit WHERE event='end'";
+        for (n, (wall, elapsed)) in [(end, 0), (0, end), (end, end)].into_iter().enumerate() {
+            let task = f.issue(300);
+            let access = f.authority.status_access(&task).unwrap();
+            // Refused before its issue, but neither clock says that it expired.
+            f.at(-1, end as u64 - 1);
+            assert_eq!(f.authority.recheck_status(&access), refused);
+            assert_eq!(f.ends().last().unwrap(), "live");
+            f.at(end - 1, end as u64 - 1);
+            assert_eq!(f.authority.recheck_status(&access), Ok(()));
+            assert_eq!(f.ends().last().unwrap(), "live");
+
+            f.at(wall, elapsed as u64);
+            assert_eq!(f.authority.recheck_status(&access), refused);
+            assert_eq!(f.ends().last().unwrap(), "expired");
+            // Not presented again before both clocks are back within its lifetime.
+            f.at(0, 0);
+            assert_eq!(f.authority.recheck_status(&access), refused);
+            assert!(!f.works(&task));
+            assert_eq!(f.value(ended), n as i64 + 1, "recorded once");
+            let recorded = "SELECT a.at_ns FROM task_audit a JOIN agent_tasks k ON k.id=a.task_id
+                JOIN tenants t ON t.id=k.tenant_id
+                WHERE a.event='end' AND a.reason='expired' AND a.actor_id IS NULL
+                    AND a.policy_revision=t.policy_version ORDER BY a.id DESC";
+            assert_eq!(f.value(recorded), WALL + wall);
+        }
+        assert_eq!(f.value(revision), before);
+    }
+
+    /// If the end cannot be recorded, the result is still withheld, and nothing is
+    /// half done.
+    #[test]
+    fn an_expiry_that_cannot_be_recorded_fails_closed() {
+        let f = fixture();
+        let end = 300 * SECOND;
+        let task = f.issue(300);
+        let access = f.authority.status_access(&task).unwrap();
+        f.at(0, end as u64);
+        let batch = |sql: &str| f.authority.db().unwrap().execute_batch(sql).unwrap();
+        batch(
+            "CREATE TRIGGER broken BEFORE INSERT ON task_audit
+                 BEGIN SELECT RAISE(ABORT,'injected'); END;",
+        );
+        let records = f.value("SELECT count(*) FROM task_audit");
+        let unavailable = Err(Error::Unavailable);
+        assert_eq!(f.authority.recheck_status(&access), unavailable);
+        batch("DROP TRIGGER broken");
+        // Readable, but locked against writing; then not even readable.
+        let other = Authority::open(&f.dir, false).unwrap();
+        for lock in ["BEGIN IMMEDIATE", "BEGIN EXCLUSIVE"] {
+            other.db().unwrap().execute_batch(lock).unwrap();
+            assert_eq!(f.authority.recheck_status(&access), unavailable);
+            other.db().unwrap().execute_batch("ROLLBACK").unwrap();
+        }
+        assert_eq!(f.ends(), ["live"]);
+        assert_eq!(f.value("SELECT count(*) FROM task_audit"), records);
+        let refused = Err(Error::Unauthenticated);
+        assert_eq!(f.authority.recheck_status(&access), refused);
+        assert_eq!(f.ends(), ["expired"]);
+        assert_eq!(f.value("SELECT count(*) FROM task_audit"), records + 1);
+    }
+
+    /// Whatever ended the task first stays the reason, also if that commits between
+    /// the last check's reading and its writing.
+    #[test]
+    fn an_earlier_end_is_not_overwritten() {
+        let f = fixture();
+        let end = 300 * SECOND;
+        let refused = Err(Error::Unauthenticated);
+        let ended = "SELECT count(*) FROM task_audit WHERE event='end'";
+        f.at(0, 0);
+        let task = f.try_issue(300).unwrap();
+        let access = f
+            .authority
+            .status_access(&Key::from_token(&task.token).unwrap())
+            .unwrap();
+        f.authority
+            .revoke_task(&f.owner, &f.tenant, &task.id)
+            .unwrap();
+        f.at(end, end as u64);
+        assert_eq!(f.authority.recheck_status(&access), refused);
+        // The write that follows a reading from before the revocation.
+        let late = f
+            .authority
+            .write(|db| Authority::end_expired(db, 1, WALL + end));
+        assert_eq!(late, Ok(()));
+        assert_eq!(f.ends(), ["revoked"]);
+        assert_eq!(f.value(ended), 1);
+
+        // The same with another connection that has revoked but not yet committed.
+        let access = f.authority.status_access(&f.issue(300)).unwrap();
+        f.at(end, end as u64);
+        let other = Authority::open(&f.dir, false).unwrap();
+        let sql = |sql: &str| other.db().unwrap().execute_batch(sql).unwrap();
+        sql("BEGIN IMMEDIATE;
+             UPDATE agent_tasks SET ended_ns=1, ended_reason='revoked', ended_by=1 WHERE id=2;");
+        std::thread::scope(|s| {
+            let check = s.spawn(|| f.authority.recheck_status(&access));
+            std::thread::sleep(Duration::from_millis(30));
+            sql("COMMIT");
+            // On a slow machine the wait for the lock may have run out.
+            let result = check.join().unwrap();
+            assert!([refused, Err(Error::Unavailable)].contains(&result));
+        });
+        assert_eq!(f.authority.recheck_status(&access), refused);
+        assert_eq!(f.ends(), ["revoked", "revoked"]);
+        assert_eq!(f.value(ended), 2);
     }
 
     /// A new process does not know how long earlier tasks have run, so it ends them,
