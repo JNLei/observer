@@ -174,7 +174,8 @@ and spending) is an entry condition for P7. See the
   [ADR-026](../adr/ADR-026-m3-local-authority.md). Slice 1, local first-owner
   bootstrap and recovery
   ([procedure](otlp-intake.md#first-owner-bootstrap-and-recovery-m3-slice-1-spec-26-s12)),
-  is merged (PR #53). Slice 2, durable
+  is merged (PR #53); expiring tickets and their audit follow with authority format 8.
+  Slice 2, durable
   [tenants and principals](otlp-intake.md#tenants-and-principals-m3-slice-2-adr-026),
   is merged (PR #54). Slice 3, the local
   [authorization](otlp-intake.md#authorization-m3-slice-3-adr-026) foundation for

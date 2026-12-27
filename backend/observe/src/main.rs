@@ -1,9 +1,9 @@
 //! Headless local OTLP/HTTP intake service (P1 I3a).
 //!
 //! The operator's Unix account is the installation trust root: `init` creates
-//! the authority and publishes a private bootstrap token, `serve` runs the
-//! intake loop, `recover-owner` re-publishes a fresh bootstrap token for local
-//! owner recovery, `allow-grant-changes` lets the owner change service-account grants
+//! the authority and publishes a private bootstrap token that lasts 15 minutes,
+//! `serve` runs the intake loop, `recover-owner` re-publishes a fresh bootstrap token
+//! for local owner recovery, `allow-grant-changes` lets the owner change service-account grants
 //! in one existing tenant, and `allow-agent-tasks` lets the owner create agents and
 //! delegate status reads to them in one tenant. Bind is loopback-only.
 

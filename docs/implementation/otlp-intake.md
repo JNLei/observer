@@ -179,7 +179,8 @@ can read the private state directory (mode 0700) can become the owner. There is
 no default credential, and no UI or hosted service is involved.
 
 1. `observer-observe init STATE_DIR` creates the authority and writes one ticket
-   to `STATE_DIR/bootstrap.token` (mode 0600). Repeated or concurrent `init`
+   to `STATE_DIR/bootstrap.token` (mode 0600). **It can be used for 15 minutes.**
+   Repeated or concurrent `init`
    succeeds, before or after the owner exists. It issues no new ticket and
    changes nothing except to upgrade an older authority (see below).
 2. `observer-observe serve STATE_DIR`, then
@@ -190,8 +191,55 @@ no default credential, and no UI or hosted service is involved.
    older `authority.sqlite` is restored (see below); its file stays but is inert.
 3. The owner token creates tenants and credentials.
 
+**Expiry.** A ticket lasts 15 minutes from its issue, by `init` or `recover-owner`. This
+is fixed. Two clocks limit it, and the earlier one counts: the wall clock, and the time
+passed on a clock that cannot be set and keeps running while the host sleeps. The second
+one means something only within one boot of the host, so **a reboot ends a ticket**, as
+does presenting it in another Linux time namespace. A restart of the server does not. A
+ticket found over is ended for good, and putting a clock right does not bring it back.
+If the wall clock is before the issue, the ticket is refused but not ended.
+
+A ticket that is over gets the same `401` as an unknown one. Run `recover-owner` for
+another; `init` never issues one again. If a clock or its boot cannot be read, tickets
+are neither issued (the command fails) nor accepted (`500`, and the ticket is kept).
+There is no fallback to the wall clock alone.
+
+| System | Second clock | Its boot | Needs |
+| --- | --- | --- | --- |
+| macOS | `CLOCK_MONOTONIC_RAW` | `kern.bootsessionuuid` | A sandbox that allows reading it; one that denies everything by default does not |
+| Linux | `CLOCK_BOOTTIME` | `boot_id`, the time namespace and its offsets | Kernel 5.6 or later with `CONFIG_TIME_NS`, and the kernel's own `/proc` with `/proc/self/ns/time` and `timens_offsets` |
+
+Limits: that macOS gives every boot a new `kern.bootsessionuuid` is not documented and was
+not tested by rebooting. If it did not, a ticket would still be refused while the host
+has been up for less time than at the issue, and otherwise limited by the wall clock and
+by the time since the new boot. Sleep was not tested either. A virtual machine that is
+paused or restored from a snapshot is not noticed: then only the wall clock limits the
+ticket, once it is corrected. No other system builds.
+
+**Audit.** `bootstrap_audit` records each step in the transaction that makes it, with
+time, number of the ticket and reason. What cannot be recorded does not happen. It holds
+no ticket, token or digest, and names no actor: that is whoever held the operator's
+account or the ticket. There is no route for it:
+
+```
+$ sqlite3 -readonly STATE_DIR/authority.sqlite \
+    "SELECT at_ns, event, ticket_no, reason FROM bootstrap_audit ORDER BY id"
+```
+
+| Event | Meaning |
+| --- | --- |
+| `issue` | `init` or `recover-owner` issued the ticket |
+| `redeem` | It made an owner token |
+| `expire` | It was presented after its time (`lifetime`), or after its clock was gone (`clock`) |
+| `recover` | `recover-owner` withdrew the owner token, if there was one |
+| `replace` | That also ended this unused ticket |
+| `invalidate` | An upgrade ended a ticket that had no time of issue (`undated`) |
+
+A ticket that nobody presents gets no `expire` record. Refused unknown tickets and failed
+commands are not recorded, and records are never removed.
+
 **Recovery.** If the owner token is lost (including a `201` that never arrived),
-or the ticket is lost, run `observer-observe recover-owner STATE_DIR`, with or
+or the ticket is lost or over, run `observer-observe recover-owner STATE_DIR`, with or
 without a running server, and repeat step 2 with the new ticket. An authority in
 an older format is the exception: stop the server first
 ([upgrade](#authority-upgrade-and-rollback)). The previous
@@ -218,14 +266,14 @@ or unprovisioned one.
    added after it, also gets new public ids, different from those handed out
    since; take a new backup after upgrading.
 2. Restore `authority.sqlite` (mode 0600), then run `recover-owner` **before**
-   `serve`. The backup may hold a ticket that has since been used, or an earlier
+   `serve`. The backup may hold a ticket that has since been used, for as long as it
+   would have lasted, or an earlier
    owner token; both work again until recovery replaces them. It also ends every
    [agent task](#agents-and-their-tasks-m3-slice-8) in the backup.
 3. If no backup is recent enough, do not serve the retained logs with it. Keep
    that state directory offline and run `init` on a new one.
 
-Limits: tickets do not expire; there is one owner; bootstrap and recovery are
-not audited.
+Limits: there is one owner.
 
 ## Tenants and principals (M3 slice 2, ADR-026)
 
@@ -474,7 +522,7 @@ refuse to upgrade while a server is running, and give up after 2 seconds if
 another process keeps reading the file; run them again. Take a new backup
 afterwards.
 
-Tokens, tickets, keys, revocations and retained batches are unchanged, and no
+Tokens, keys, revocations and retained batches are unchanged, and no
 credential gains or loses a right. Existing credentials with the same tenant and
 `service` become one service account.
 
@@ -506,6 +554,12 @@ row, right or revision, and is as final as the others: binaries up to slice 7 re
 it. Unreleased builds used 6 and cannot open 7 either; what they wrote is upgraded, and
 agents they created hold nothing, so no task can be issued to them. Create them again
 under another name.
+
+**Format 8** gives [bootstrap tickets](#first-owner-bootstrap-and-recovery-m3-slice-1-spec-26-s12)
+an end and an audit. An owner, its token and all rights stay as they are. **A ticket that
+was issued before and not used stops working**, because its age is unknown: run
+`recover-owner`. The upgrade also ends every agent task. Binaries up to format 7 refuse
+it.
 
 ## Admission order (spec §27.2)
 
@@ -728,7 +782,7 @@ After a `503` nothing has usually changed, but if the commit itself failed the
 change may have been made. Repeating it with the same revision cannot apply it
 twice; if the answer is `409`, read the grants again.
 
-Limits: refused requests, issued and rotated credentials and bootstrap are not
+Limits: refused requests and issued and rotated credentials are not
 audited, and audit records are never removed. The owner's own grants and the
 grants of a disabled account cannot be changed here.
 
@@ -919,7 +973,8 @@ host fault injection, disk fill, real data or untrusted network exposure.
   [M3 acceptance flow](#m3-acceptance-flow).
 - `bootstrap.rs` — toward TEST-053, through the real subcommands and HTTP API:
   concurrent `init`, racing and unauthorized bootstrap, replay, restart, SIGKILL
-  around bootstrap, recovery (also behind a reader, with live intake, and after a
+  around bootstrap, tickets over in another process, recovery racing redemption, the
+  audit, the upgrade from format 7, recovery (also behind a reader, with live intake, and after a
   restore), and refusal of untrusted, lost or unprovisioned authority state.
 - `principals.rs` — opaque and stable tenant and principal ids across restart and
   recovery; same-named services isolated between tenants; P1 upgrade through
@@ -1018,7 +1073,7 @@ killed. **It completes none of the three tests.**
 
 | Test | Shown by the flow | Still open |
 | --- | --- | --- |
-| TEST-053, first authority from clean storage | `init` on nothing; a wrong ticket is refused; one owner per ticket, also after a restart; recovery beside a running server ends the old token and every task, and keeps tenants, accounts and rights | Tickets do not expire. Bootstrap and recovery are not audited. Races, crashes and repeated `init` are in `bootstrap.rs`, which also reads the database |
+| TEST-053, first authority from clean storage | `init` on nothing; a wrong ticket is refused; one owner per ticket, also after a restart; recovery beside a running server ends the old token and every task, and keeps tenants, accounts and rights | Expiry, the audit, races, crashes and repeated `init` are in `bootstrap.rs` and unit tests, which also use the database. A reboot was not tested, and the audit can only be read with `sqlite3` |
 | TEST-005, same authorization for each kind of principal | The owner, a service account and an agent each do only what they were granted: the owner cannot ingest or read status, a service account lacks what it was not given, and an agent reads status through a task and nothing else | Status is the only action that two kinds of principal share. There is one human, and no environments. Rights withdrawn from the owner or an agent, and disabled principals, are tested only by editing the database |
 | TEST-006, tenant isolation | Status shows each caller only its own tenant. For the owner, a tenant without the opt-in, and another tenant's account, credential, agent or task, get the same `404` as one that does not exist | The identical `404` is shown for the owner only: a service account or task gets `403` on every management route, before anything is looked up. No principal but the owner can address another tenant. There is no telemetry query and no reference to fetch yet. Only status and body are compared, not timing |
 
