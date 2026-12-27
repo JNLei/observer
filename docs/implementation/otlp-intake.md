@@ -730,8 +730,23 @@ POST /api/v1/tenant-ids/{tenant}/agents/{agent}/tasks
 
 `task` is a label, by the same rules as names. `lifetime_seconds` may be left out: it
 is 300 unless given, and at most 900. The token is shown once, only its digest is
-stored, and it stops working at `expires_at_ms`. Nothing extends a task; issue
-another. Agent, delegator, tenant, label, scope and times never change.
+stored, and it stops working at `expires_at_ms` at the latest. Nothing extends a task;
+issue another. Agent, delegator, tenant, label, scope and times never change.
+
+**Two clocks limit it**, and the earlier one counts:
+
+- the host's wall clock, which must be before `expires_at_ms`;
+- the time that has passed since the issue, on a clock that setting the wall clock does
+  not change and that keeps running while the host sleeps (`CLOCK_MONOTONIC_RAW` on
+  macOS, `CLOCK_BOOTTIME` on Linux).
+
+So setting the wall clock back extends nothing, and setting it forward can only end a
+task early. If either clock cannot be read, the request gets `503`.
+
+**A restart ends every task.** The second limit is kept only in the memory of the
+server that issued the task. The next `serve` therefore ends all tasks before it opens
+its port, with an audit record for each, and does not start if it cannot. Issue new
+ones after a restart.
 
 **End a task early** with `DELETE /api/v1/tenant-ids/{tenant}/tasks/{task}`, which
 returns `204`, also when it had already ended. Whoever delegated it may do this even
@@ -748,17 +763,19 @@ the same transaction:
 
 - withdrawing any grant a task rests on, or disabling its agent or delegator;
 - `recover-owner`, for all tasks, although the owner stays the same principal;
+- starting `serve`, for all tasks;
 - any later format upgrade.
 
 Giving the right back does not revive the task; issue a new one. A restored backup
-may contain tasks that ended after it was made, so run `recover-owner` before `serve`,
-as [restoring a backup](#first-owner-bootstrap-and-recovery-m3-slice-1-spec-26-s12)
-requires anyway.
+may contain tasks that ended after it was made. `serve` ends those too, but still run
+`recover-owner` first, as [restoring a backup](#first-owner-bootstrap-and-recovery-m3-slice-1-spec-26-s12)
+requires.
 
 **Audit.** `task_audit` records each issue, use and end, with time, actor, reason and
-policy revision, and never the token. What cannot be recorded does not happen. A use
-is recorded when it is allowed, so the record exists even if the second check then
-withholds the result. Refused requests are not recorded. There is no route for it; with
+policy revision, and never the token. Tasks ended by starting `serve` have the reason
+`expired`, at a time that may be before `expires_at_ms`. What cannot be recorded does
+not happen. A use is recorded when it is allowed, so the record exists even if the
+second check then withholds the result. Refused requests are not recorded. There is no route for it; with
 the server running or stopped:
 
 ```
@@ -792,8 +809,10 @@ then, and expires.
 
 Limits: no route lists, disables or renames agents, lists tasks or changes what an
 agent holds, and those states are tested on the database directly. Each use of a task
-writes to the authority database. Expiry follows the host's clock: setting it back
-extends a task that was not presented after expiring. Records are never removed.
+writes to the authority database. Records are never removed. The second clock was
+tested by replacing its readings, not by putting a host to sleep, and Linux has not
+been run. It does not see a virtual machine that is paused or restored from a snapshot
+by its host: then only the wall clock limits the task, once it is corrected.
 
 ## Revocation
 
@@ -876,9 +895,11 @@ host fault injection, disk fill, real data or untrusted network exposure.
 - `agent_tasks.rs` — the operator command, issue, use and end of a task: tenant
   isolation, identical refusals, stale revisions, lifetimes, no other use, no revival
   after each right is given back, after recovery or from a backup, rights checked at
-  use, audit records and their atomicity, unavailable authority and restart. Unit tests
-  in `authority.rs` cover the exact expiry, a task ended while status is read, and how
-  a later upgrade ends tasks.
+  use, audit records and their atomicity, unavailable authority, a clock set back, and
+  a restart that ends every task or fails. Unit tests in `authority.rs` set both clocks:
+  the exact expiry on each, a clock set back for a task never presented, a task that
+  ends while status is read, a missing clock or deadline, and how a later start or
+  upgrade ends tasks.
 - `intake.rs` — TEST-030 response meanings, unauthorized never stored,
   TEST-043 tenant-from-authority (not client attributes), partial success, JSON
   path.

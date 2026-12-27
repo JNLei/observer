@@ -165,6 +165,25 @@ impl Fixture {
         column(&self.dir, &query).remove(0)
     }
 
+    /// Move every task's times by `seconds`, as a clock set back by as much sees them,
+    /// without recording anything.
+    fn set_clock_back(&self, seconds: i64) {
+        let rules = ["task_unchanged", "task_ended"].map(|name| {
+            let rule = format!("SELECT sql FROM sqlite_master WHERE name='{name}'");
+            column(&self.dir, &rule).remove(0)
+        });
+        let by = seconds * 1_000_000_000;
+        sql(
+            &self.dir,
+            &format!(
+                "BEGIN; DROP TRIGGER task_unchanged; DROP TRIGGER task_ended;
+                 UPDATE agent_tasks SET issued_ns=issued_ns+({by}), expires_ns=expires_ns+({by});
+                 {}; {}; COMMIT;",
+                rules[0], rules[1]
+            ),
+        );
+    }
+
     fn stop(&mut self) {
         self.child.kill();
         self.child.wait();
@@ -331,8 +350,7 @@ fn a_task_reads_only_its_tenants_status() {
     );
     assert_eq!(state(&f.dir), before);
 
-    // A restart keeps it, and an ended one ended.
-    f.restart();
+    // Ended, it stays ended, also after a restart.
     assert_eq!(status(f.port, &token), 200);
     assert_eq!(f.revoke(&f.alpha, &id, &f.owner).status, 204);
     let ended = state(&f.dir);
@@ -484,26 +502,100 @@ fn a_task_expires_and_is_renewed_only_by_another() {
 fn a_task_from_the_future_is_refused() {
     let f = fixture();
     let (id, token) = f.task();
-    let hour = 3_600_000_000_000u64;
-    let rule = "SELECT sql FROM sqlite_master WHERE name='task_unchanged'";
-    let rule = column(&f.dir, rule).remove(0);
-    let shift = |by: String| {
-        sql(
-            &f.dir,
-            &format!(
-                "BEGIN; DROP TRIGGER task_unchanged;
-                 UPDATE agent_tasks SET issued_ns=issued_ns{by}, expires_ns=expires_ns{by};
-                 {rule}; COMMIT;"
-            ),
-        );
-    };
-    // Any update of a task is recorded as its end, which this one is not.
-    sql(&f.dir, "DROP TRIGGER task_ended");
-    shift(format!("+{hour}"));
+    f.set_clock_back(3600);
     assert_eq!(status(f.port, &token), 401);
     assert_eq!(f.ended(&id), "live");
-    shift(format!("-{hour}"));
+    f.set_clock_back(-3600);
     assert_eq!(status(f.port, &token), 200);
+}
+
+/// Setting the clock back does not extend a task that nobody presented after it
+/// expired, neither within the server that issued it nor in the next one. The unit
+/// tests in `authority.rs` cover the exact times.
+#[test]
+fn a_clock_set_back_does_not_revive_a_task() {
+    let mut f = fixture();
+    let issue = || {
+        let r = f.issue(json!({"lifetime_seconds": 1}));
+        let expires = json_value(&r)["expires_at_ms"].as_u64().unwrap();
+        while now_ns() / 1_000_000 < expires + 20 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // As if it had just been issued.
+        f.set_clock_back(1);
+        let left = "SELECT ''||(expires_ns/1000000) FROM agent_tasks ORDER BY id DESC LIMIT 1";
+        let left: u64 = column(&f.dir, left)[0].parse().unwrap();
+        (field(&r, "id"), field(&r, "token"), left)
+    };
+    let (id, token, left) = issue();
+    assert_eq!(status(f.port, &token), 401);
+    assert!(now_ns() / 1_000_000 < left, "the wall clock allowed it");
+    assert_eq!(f.ended(&id), "expired");
+
+    let (id, token, _) = issue();
+    assert_eq!(f.ended(&id), "live", "never presented");
+    f.restart();
+    assert_eq!(f.ended(&id), "expired");
+    assert_eq!(status(f.port, &token), 401);
+}
+
+/// A server ends the tasks of the one before it, however much time they had left, and
+/// does not start if it cannot record that. A second server changes nothing.
+#[test]
+fn a_restart_ends_every_task() {
+    let mut f = fixture();
+    let (used, unused) = (f.task(), f.issue(json!({"lifetime_seconds": 900})));
+    let unused = (field(&unused, "id"), field(&unused, "token"));
+    // It exits without having opened its port.
+    let refused = || {
+        let child = std::process::Command::new(env!("CARGO_BIN_EXE_observer-observe"))
+            .arg("serve")
+            .arg(&f.dir)
+            .env("OBSERVE_LISTEN", "127.0.0.1:0")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut child = ChildGuard(child);
+        let mut line = String::new();
+        let stdout = child.0.stdout.take().unwrap();
+        std::io::BufRead::read_line(&mut std::io::BufReader::new(stdout), &mut line).unwrap();
+        assert_eq!(line, "");
+        assert!(!child.0.wait().unwrap().success());
+    };
+    let before = state(&f.dir);
+    refused();
+    assert_eq!(state(&f.dir), before);
+    assert_eq!(status(f.port, &used.1), 200);
+
+    f.child.kill();
+    f.child.wait();
+    let before = state(&f.dir);
+    // Neither while the authority cannot be written, nor without a record.
+    let db = rusqlite::Connection::open(f.dir.join("authority.sqlite")).unwrap();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    refused();
+    db.execute_batch("ROLLBACK").unwrap();
+    sql(
+        &f.dir,
+        "CREATE TRIGGER broken BEFORE INSERT ON task_audit
+             BEGIN SELECT RAISE(ABORT,'injected'); END;",
+    );
+    refused();
+    assert_eq!(state(&f.dir), before);
+    sql(&f.dir, "DROP TRIGGER broken");
+    drop(db);
+
+    f.restart();
+    let ends = ["end triage - expired", "end triage - expired"].map(String::from);
+    assert!(audit(&f.dir).ends_with(&ends));
+    for (id, token) in [&used, &unused] {
+        assert_eq!(f.ended(id), "expired");
+        assert_eq!(status(f.port, token), 401);
+    }
+    // Everything else is as before, and a new task works.
+    assert_eq!(status(f.port, &f.cred), 200);
+    f.task();
 }
 
 /// Taking away anything a task rests on ends it, and giving it back does not bring
@@ -580,7 +672,8 @@ fn nothing_revives_a_task() {
     f.task();
 }
 
-/// `recover-owner` before `serve`, as documented, ends the tasks a backup contains.
+/// `recover-owner` before `serve`, as documented, ends the tasks a backup contains, and
+/// so does `serve` alone.
 #[test]
 fn a_restored_backup_revives_no_task() {
     let mut f = fixture();
@@ -595,8 +688,13 @@ fn a_restored_backup_revives_no_task() {
     for suffix in ["-wal", "-shm"] {
         let _ = std::fs::remove_file(f.dir.join(format!("authority.sqlite{suffix}")));
     }
+    std::fs::write(&database, &backup).unwrap();
+    assert_eq!(f.ended(&id), "live");
+    f.restart();
+    assert_eq!(status(f.port, &token), 401);
+    assert_eq!(f.ended(&id), "expired");
+    f.stop();
     std::fs::write(&database, backup).unwrap();
-    assert_eq!(f.ended(&id), "live", "what the procedure is for");
     f.recover();
     assert_eq!(status(f.port, &token), 401);
     assert_eq!(f.ended(&id), "owner_recovery");

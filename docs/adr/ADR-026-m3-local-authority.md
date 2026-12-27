@@ -83,6 +83,9 @@ Consequences of 1 and 3:
   task when they return, and the owner stays the same principal through recovery. An
   upgrade that replaces `principals`, `grants` or `meta` must recreate the triggers,
   and every later upgrade ends all tasks first.
+- A task's lifetime is limited by the wall clock and by the time passed since its issue
+  on a clock that cannot be set and counts sleep. The latter means nothing in another
+  process, so it is not stored, and starting a server ends every task instead.
 - Issuing, using and ending a task are audited as part of the same transaction.
 - Older binaries cannot enforce this, so the upgraded format deliberately stops
   them. There is no rollback in place.

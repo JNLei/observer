@@ -35,6 +35,7 @@ use rusqlite::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     fs::{self, DirBuilder, File, OpenOptions},
     io::Write,
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
@@ -846,12 +847,18 @@ CREATE TRIGGER task_audit_unchanged BEFORE UPDATE ON task_audit
 PRAGMA user_version=7;
 "#;
 
-/// Every upgrade from format 7 on starts with this, so that no later step has to
-/// carry a live task, or what it rests on, across a change of tables. No server is
-/// running then, and a task lasts minutes.
-const END_TASKS: &str = "UPDATE agent_tasks
-    SET ended_ns=CAST(unixepoch('subsec')*1000 AS INTEGER)*1000000, ended_reason='upgrade'
-    WHERE ended_ns IS NULL";
+/// End every task, for `reason`. Every upgrade from format 7 on starts with this, so
+/// that no later step has to carry a live task, or what it rests on, across a change of
+/// tables. No server is running then, and a task lasts minutes.
+fn end_tasks(tx: &Transaction<'_>, reason: &str) -> Result<()> {
+    tx.execute(
+        "UPDATE agent_tasks
+         SET ended_ns=CAST(unixepoch('subsec')*1000 AS INTEGER)*1000000, ended_reason=?1
+         WHERE ended_ns IS NULL",
+        [reason],
+    )?;
+    Ok(())
+}
 
 fn format(db: &Connection) -> Result<i64> {
     Ok(db.query_row("PRAGMA user_version", [], |r| r.get(0))?)
@@ -882,7 +889,7 @@ fn upgrade(tx: &Transaction<'_>) -> Result<()> {
         tx.execute_batch(UPGRADE_7)?;
         tx.execute_batch(RULES_7)?;
     } else if from < FORMAT {
-        tx.execute_batch(END_TASKS)?;
+        end_tasks(tx, "upgrade")?;
     }
     Ok(())
 }
@@ -899,7 +906,23 @@ pub fn lock_server(dir: &Path) -> Result<File> {
     Ok(lock)
 }
 
-pub struct Authority(Mutex<Connection>);
+pub struct Authority {
+    db: Mutex<Connection>,
+    /// When each task issued by this process ends, on the [`elapsed`] clock. A task
+    /// that is not here cannot be used, because nothing else bounds its lifetime if
+    /// the wall clock is set back.
+    deadlines: Mutex<HashMap<i64, Duration>>,
+    /// Replaces both clocks in unit tests.
+    #[cfg(test)]
+    test_now: Mutex<Option<Result<Now>>>,
+}
+
+/// One reading of both clocks. A task needs both to be before its end.
+#[derive(Clone, Copy)]
+struct Now {
+    wall_ns: i64,
+    elapsed: Duration,
+}
 
 /// Lock wait on the serving path.
 const SERVE_WAIT: Duration = Duration::from_millis(100);
@@ -1002,6 +1025,27 @@ fn clock() -> Result<i64> {
     }
 }
 
+/// Time that has passed since some fixed point. Setting the wall clock does not change
+/// it, and time asleep counts, which `Instant` leaves out on both systems. It means
+/// nothing in another process or after a reboot.
+fn elapsed() -> Result<Duration> {
+    #[cfg(target_os = "macos")]
+    const CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC_RAW;
+    #[cfg(target_os = "linux")]
+    const CLOCK: libc::clockid_t = libc::CLOCK_BOOTTIME;
+    let mut t = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `t` is a valid timespec that the call only writes to.
+    if unsafe { libc::clock_gettime(CLOCK, &mut t) } != 0 {
+        return Err(Error::Internal);
+    }
+    let seconds = u64::try_from(t.tv_sec).map_err(|_| Error::Internal)?;
+    let nanos = u32::try_from(t.tv_nsec).map_err(|_| Error::Internal)?;
+    Ok(Duration::new(seconds, nanos))
+}
+
 /// An authority that cannot be used now is a retryable refusal.
 fn retryable(e: Error) -> Error {
     match e {
@@ -1057,11 +1101,33 @@ impl Authority {
         .map_err(|_| Error::Internal)?;
         db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")
             .map_err(|_| Error::Internal)?;
-        Ok(Self(Mutex::new(db)))
+        Ok(Self {
+            db: Mutex::new(db),
+            deadlines: Mutex::default(),
+            #[cfg(test)]
+            test_now: Mutex::default(),
+        })
     }
 
     fn db(&self) -> Result<MutexGuard<'_, Connection>> {
-        self.0.lock().map_err(|_| Error::Internal)
+        self.db.lock().map_err(|_| Error::Internal)
+    }
+
+    fn now(&self) -> Result<Now> {
+        #[cfg(test)]
+        if let Some(now) = *self.test_now.lock().unwrap() {
+            return now;
+        }
+        Ok(Now {
+            wall_ns: clock()?,
+            elapsed: elapsed()?,
+        })
+    }
+
+    /// Whether `task` was issued by this process and its lifetime has not passed.
+    fn within_deadline(&self, task: i64, now: Now) -> Result<bool> {
+        let deadlines = self.deadlines.lock().map_err(|_| Error::Internal)?;
+        Ok(deadlines.get(&task).is_some_and(|end| now.elapsed < *end))
     }
 
     /// Create the schema and, on first provision, a bootstrap ticket whose
@@ -1142,6 +1208,25 @@ impl Authority {
         let tx = begin_exclusive(db)?;
         upgrade(&tx)?;
         tx.commit()?;
+        Ok(())
+    }
+
+    /// End the tasks that an earlier process issued: how much of their lifetime has
+    /// passed is unknown, since the wall clock may have been set back. They count as
+    /// expired. A server calls this before it accepts requests, holding
+    /// [`lock_server`], and must not start if it fails.
+    pub(crate) fn end_earlier_tasks(&self) -> Result<()> {
+        let db = self.db()?;
+        let live: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM agent_tasks WHERE ended_ns IS NULL)",
+            [],
+            |r| r.get(0),
+        )?;
+        if live {
+            let tx = begin_exclusive(&db)?;
+            end_tasks(&tx, "expired")?;
+            tx.commit()?;
+        }
         Ok(())
     }
 
@@ -1522,7 +1607,7 @@ impl Authority {
         agent: &str,
         spec: TaskConfig,
     ) -> Result<IssuedTask> {
-        self.write(|db| {
+        let (id, end, issued) = self.write(|db| {
             let manager = Self::manager(db, key)?;
             if !name_ok(&spec.task) || !(1..=MAX_LIFETIME).contains(&spec.lifetime_seconds) {
                 return Err(Error::Invalid);
@@ -1545,7 +1630,8 @@ impl Authority {
             {
                 return Err(Error::Conflict);
             }
-            let issued_ms = clock()? / 1_000_000;
+            let now = self.now()?;
+            let issued_ms = now.wall_ns / 1_000_000;
             let expires_at_ms = issued_ms + spec.lifetime_seconds * 1000;
             let id = random_hex::<16>()?;
             let token = random_hex::<32>()?;
@@ -1565,15 +1651,24 @@ impl Authority {
                     expires_at_ms * 1_000_000
                 ],
             )?;
-            Ok(IssuedTask {
+            let issued = IssuedTask {
                 id,
                 token,
                 agent: agent.to_owned(),
                 task: spec.task,
                 scope: "read_status",
                 expires_at_ms,
-            })
-        })
+            };
+            let lifetime = Duration::from_secs(spec.lifetime_seconds as u64);
+            Ok((db.last_insert_rowid(), now.elapsed + lifetime, issued))
+        })?;
+        // After the commit: if that failed in doubt, the task stays unusable. A task
+        // whose end has passed may be forgotten, which refuses it too.
+        let mut deadlines = self.deadlines.lock().map_err(|_| Error::Unavailable)?;
+        let now = self.now().map_err(retryable)?.elapsed;
+        deadlines.retain(|_, end| now < *end);
+        deadlines.insert(id, end);
+        Ok(issued)
     }
 
     /// End a task for good. Whoever delegated it may, whatever rights they have lost
@@ -1636,9 +1731,10 @@ impl Authority {
             let Some((task, expires)) = live(db)? else {
                 return Ok(None);
             };
-            let now = clock()?;
-            if now >= expires {
-                // Remembered, so that a clock set back does not revive it.
+            let time = self.now()?;
+            let now = time.wall_ns;
+            if now >= expires || !self.within_deadline(task, time)? {
+                // Whichever clock says so first. Remembered for good.
                 db.execute(
                     "UPDATE agent_tasks SET ended_ns=?2, ended_reason='expired' WHERE id=?1",
                     params![task, now],
@@ -1671,12 +1767,19 @@ impl Authority {
         let Some(task) = access.task else {
             return Ok(());
         };
-        self.read(|db| Self::active_task(db, task, clock()?))?
-            .map(drop)
-            .ok_or(Error::Unauthenticated)
+        self.read(|db| {
+            let now = self.now()?;
+            if !self.within_deadline(task, now)? {
+                return Ok(None);
+            }
+            Self::active_task(db, task, now.wall_ns)
+        })?
+        .map(drop)
+        .ok_or(Error::Unauthenticated)
     }
 
-    /// The tenant of `task`, if it may be used at `now`.
+    /// The tenant of `task`, if it may be used at the wall time `now`. The caller also
+    /// checks [`Self::within_deadline`].
     fn active_task(db: &Connection, task: i64, now: i64) -> Result<Option<i64>> {
         Ok(db
             .query_row(
@@ -2226,7 +2329,7 @@ impl observer_ingest_log::CommitGuard for CommitCheck {
 mod tests {
     use super::*;
 
-    /// No released upgrade runs [`END_TASKS`] yet, so it is tested on its own.
+    /// No released upgrade runs [`end_tasks`] yet, so it is tested on its own.
     #[test]
     fn a_later_upgrade_ends_every_task() {
         let db = Connection::open_in_memory().unwrap();
@@ -2242,7 +2345,7 @@ mod tests {
                  VALUES('x','x',1,2,1,'t','read:status',1,2),('y','y',1,2,1,'t','read:status',1,2);",
         )
         .unwrap();
-        tx.execute_batch(END_TASKS).unwrap();
+        end_tasks(&tx, "upgrade").unwrap();
         let ended = "SELECT count(*) FROM agent_tasks k JOIN task_audit a ON a.task_id=k.id
              WHERE k.ended_reason='upgrade' AND a.event='end' AND a.reason='upgrade'";
         let ended: i64 = tx.query_row(ended, [], |r| r.get(0)).unwrap();
@@ -2251,17 +2354,34 @@ mod tests {
             .execute("UPDATE agent_tasks SET ended_ns=NULL", [])
             .is_err());
     }
-    /// Expiry is exclusive, and a task that ended while its result was being read is
-    /// refused before the result is released.
-    #[test]
-    fn a_task_is_valid_from_issue_until_just_before_expiry() {
-        use std::os::unix::fs::DirBuilderExt;
+
+    /// An authority where the owner may issue tasks to one agent.
+    struct Fixture {
+        dir: PathBuf,
+        authority: Authority,
+        owner: Key,
+        tenant: String,
+        agent: String,
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    const SECOND: i64 = 1_000_000_000;
+    /// The wall time and elapsed time at which the tests issue.
+    const WALL: i64 = 1_800_000_000 * SECOND;
+    const ELAPSED: Duration = Duration::from_secs(1000);
+
+    fn fixture() -> Fixture {
         let name = format!("observe-authority-{}", random_hex::<8>().unwrap());
         let dir = std::env::temp_dir().join(name);
-        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        DirBuilder::new().mode(0o700).create(&dir).unwrap();
         let authority = Authority::open(&dir, true).unwrap();
         authority.provision(&dir, false).unwrap();
-        let ticket = std::fs::read_to_string(dir.join("bootstrap.token")).unwrap();
+        let ticket = fs::read_to_string(dir.join("bootstrap.token")).unwrap();
         let owner = authority.bootstrap(&Key::from_token(ticket.trim()).unwrap());
         let owner = Key::from_token(&owner.unwrap().token).unwrap();
         let alpha = TenantConfig {
@@ -2269,50 +2389,226 @@ mod tests {
             capture: Capture::Full,
         };
         authority.create_tenant(&owner, alpha).unwrap();
-        let value = |sql: &str| -> i64 {
-            let db = authority.db().unwrap();
-            db.query_row(sql, [], |r| r.get(0)).unwrap()
-        };
         let tenant: String = {
             let db = authority.db().unwrap();
             db.query_row("SELECT public_id FROM tenants", [], |r| r.get(0))
                 .unwrap()
         };
         assert!(authority.allow_agent_tasks(&dir, &tenant).unwrap());
-        let revision = || value("SELECT policy_version FROM tenants");
+        let mut f = Fixture {
+            dir,
+            authority,
+            owner,
+            tenant,
+            agent: String::new(),
+        };
         let spec = AgentConfig {
             name: "triage".into(),
-            expected_revision: revision(),
+            expected_revision: f.value("SELECT policy_version FROM tenants"),
         };
-        let agent = authority.create_agent(&owner, &tenant, spec).unwrap();
-        let spec = TaskConfig {
-            task: "triage".into(),
-            expected_revision: revision(),
-            lifetime_seconds: default_lifetime(),
-        };
-        let task = authority
-            .issue_task(&owner, &tenant, &agent.account.id, spec)
-            .unwrap();
-        let issued = value("SELECT issued_ns FROM agent_tasks");
-        let expires = value("SELECT expires_ns FROM agent_tasks");
-        assert_eq!(expires - issued, 300_000_000_000);
-        assert_eq!(expires, task.expires_at_ms * 1_000_000);
-        let valid = |now| {
-            let found = authority.read(|db| Authority::active_task(db, 1, now));
-            found.unwrap().is_some()
-        };
-        let times = [issued - 1, issued, expires - 1, expires, expires + 1];
-        assert_eq!(times.map(valid), [false, true, true, false, false]);
+        let agent = f.authority.create_agent(&f.owner, &f.tenant, spec);
+        f.agent = agent.unwrap().account.id;
+        f
+    }
 
-        let access = authority.status_access(&Key::from_token(&task.token).unwrap());
-        let access = access.unwrap();
-        assert_eq!(authority.recheck_status(&access), Ok(()));
-        authority.revoke_task(&owner, &tenant, &task.id).unwrap();
-        assert_eq!(
-            authority.recheck_status(&access),
-            Err(Error::Unauthenticated)
+    impl Fixture {
+        fn value(&self, sql: &str) -> i64 {
+            let db = self.authority.db().unwrap();
+            db.query_row(sql, [], |r| r.get(0)).unwrap()
+        }
+
+        /// Set both clocks, in nanoseconds since the tests' time of issue.
+        fn at(&self, wall: i64, elapsed: u64) {
+            *self.authority.test_now.lock().unwrap() = Some(Ok(Now {
+                wall_ns: WALL + wall,
+                elapsed: ELAPSED + Duration::from_nanos(elapsed),
+            }));
+        }
+
+        fn try_issue(&self, lifetime_seconds: i64) -> Result<IssuedTask> {
+            let spec = TaskConfig {
+                task: "triage".into(),
+                expected_revision: self.value("SELECT policy_version FROM tenants"),
+                lifetime_seconds,
+            };
+            self.authority
+                .issue_task(&self.owner, &self.tenant, &self.agent, spec)
+        }
+
+        /// Issue a task at the time of issue.
+        fn issue(&self, lifetime_seconds: i64) -> Key {
+            self.at(0, 0);
+            Key::from_token(&self.try_issue(lifetime_seconds).unwrap().token).unwrap()
+        }
+
+        /// Whether the task may be used now; any error but a refusal fails the test.
+        fn works(&self, task: &Key) -> bool {
+            match self.authority.status_access(task) {
+                Ok(_) => true,
+                Err(e) => {
+                    assert_eq!(e, Error::Unauthenticated);
+                    false
+                }
+            }
+        }
+
+        /// Why each task ended, or `live`.
+        fn ends(&self) -> Vec<String> {
+            let db = self.authority.db().unwrap();
+            let sql = "SELECT COALESCE(ended_reason,'live') FROM agent_tasks ORDER BY id";
+            let mut stmt = db.prepare(sql).unwrap();
+            let ends = stmt.query_map([], |r| r.get(0)).unwrap();
+            ends.map(rusqlite::Result::unwrap).collect()
+        }
+    }
+
+    /// Expiry is exclusive on both clocks, and the earlier one counts.
+    #[test]
+    fn a_task_is_valid_from_issue_until_just_before_expiry() {
+        assert_eq!((default_lifetime(), MAX_LIFETIME), (300, 900));
+        let f = fixture();
+        for lifetime in [default_lifetime(), MAX_LIFETIME] {
+            let end = lifetime * SECOND;
+            for (wall, elapsed, valid) in [
+                (0, 0, true),
+                (end - 1, end - 1, true),
+                (end, 0, false),
+                (0, end, false),
+                (end - 1, end, false),
+                (end, end - 1, false),
+                (-1, 0, false),
+            ] {
+                let task = f.issue(lifetime);
+                f.at(wall, elapsed as u64);
+                assert_eq!(f.works(&task), valid, "{lifetime} {wall} {elapsed}");
+            }
+        }
+        assert_eq!(f.try_issue(MAX_LIFETIME + 1).err(), Some(Error::Invalid));
+    }
+
+    /// Nobody presented the task before it expired, and then the wall clock was set
+    /// back: to within its lifetime, to its issue, or before that.
+    #[test]
+    fn a_clock_set_back_does_not_extend_a_task() {
+        let f = fixture();
+        let end = 300 * SECOND;
+        // Also when only the wall clock reached the end before it was set back.
+        for (wall, elapsed) in [(end - 1, end), (0, end), (end, 0)] {
+            let task = f.issue(300);
+            f.at(wall, elapsed as u64);
+            assert!(!f.works(&task));
+            assert_eq!(f.ends().last().unwrap(), "expired");
+            f.at(0, 0);
+            assert!(!f.works(&task), "ended for good");
+        }
+        // Before its issue it is refused without being ended, but its time runs on.
+        let task = f.issue(300);
+        f.at(-3600 * SECOND, 299 * SECOND as u64);
+        assert!(!f.works(&task));
+        assert_eq!(f.ends().last().unwrap(), "live");
+        f.at(1, 299 * SECOND as u64);
+        assert!(f.works(&task));
+        f.at(-3600 * SECOND, end as u64);
+        assert!(!f.works(&task));
+        assert_eq!(f.ends().last().unwrap(), "expired");
+
+        // Also when issuing another has forgotten the expired one in between.
+        let task = f.issue(300);
+        f.at(1, end as u64);
+        f.try_issue(300).unwrap();
+        assert!(!f.authority.deadlines.lock().unwrap().is_empty());
+        assert!(!f.works(&task));
+    }
+
+    /// The second decision, before a result is released, uses both clocks as well.
+    #[test]
+    fn a_task_that_ends_during_a_read_is_refused() {
+        let f = fixture();
+        let end = 300 * SECOND;
+        for (wall, elapsed, expected) in [
+            (end - 1, end - 1, Ok(())),
+            (0, end, Err(Error::Unauthenticated)),
+            (end, 0, Err(Error::Unauthenticated)),
+        ] {
+            let task = f.issue(300);
+            let access = f.authority.status_access(&task).unwrap();
+            f.at(wall, elapsed as u64);
+            assert_eq!(f.authority.recheck_status(&access), expected);
+        }
+        f.at(0, 0);
+        let task = f.try_issue(300).unwrap();
+        let access = f
+            .authority
+            .status_access(&Key::from_token(&task.token).unwrap())
+            .unwrap();
+        assert_eq!(f.authority.recheck_status(&access), Ok(()));
+        f.authority
+            .revoke_task(&f.owner, &f.tenant, &task.id)
+            .unwrap();
+        let refused = Err(Error::Unauthenticated);
+        assert_eq!(f.authority.recheck_status(&access), refused);
+    }
+
+    /// Without a clock, or without its own record of a task's end, a server refuses.
+    #[test]
+    fn missing_time_refuses() {
+        let f = fixture();
+        let task = f.issue(300);
+        let access = f.authority.status_access(&task).unwrap();
+        *f.authority.test_now.lock().unwrap() = Some(Err(Error::Internal));
+        let unavailable = Some(Error::Unavailable);
+        assert_eq!(f.authority.status_access(&task).err(), unavailable);
+        assert_eq!(f.authority.recheck_status(&access).err(), unavailable);
+        assert_eq!(f.try_issue(300).err(), unavailable);
+        assert_eq!(f.ends(), ["live"]);
+
+        f.at(0, 0);
+        assert!(f.works(&task));
+        f.authority.deadlines.lock().unwrap().clear();
+        let refused = Err(Error::Unauthenticated);
+        assert_eq!(f.authority.recheck_status(&access), refused);
+        assert!(!f.works(&task));
+        assert_eq!(f.ends(), ["expired"]);
+    }
+
+    /// A new process does not know how long earlier tasks have run, so it ends them,
+    /// each with a record, or fails. It changes nothing if there are none.
+    #[test]
+    fn a_new_process_ends_earlier_tasks() {
+        let f = fixture();
+        let task = f.issue(300);
+        let next = Authority::open(&f.dir, false).unwrap();
+        let at = *f.authority.test_now.lock().unwrap();
+        *next.test_now.lock().unwrap() = at;
+        let batch = |sql: &str| f.authority.db().unwrap().execute_batch(sql).unwrap();
+        batch(
+            "CREATE TRIGGER broken BEFORE INSERT ON task_audit
+                 BEGIN SELECT RAISE(ABORT,'injected'); END;",
         );
-        drop(authority);
-        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(next.end_earlier_tasks(), Err(Error::Internal));
+        assert_eq!(f.ends(), ["live"]);
+        batch("DROP TRIGGER broken");
+        next.end_earlier_tasks().unwrap();
+        assert_eq!(f.ends(), ["expired"]);
+        assert_eq!(
+            next.status_access(&task).err(),
+            Some(Error::Unauthenticated)
+        );
+        assert!(!f.works(&task));
+        let recorded = "SELECT count(*) FROM task_audit WHERE event='end' AND reason='expired'
+            AND actor_id IS NULL";
+        assert_eq!(f.value(recorded), 1);
+        // Nothing to end takes no write lock.
+        batch("BEGIN IMMEDIATE");
+        assert_eq!(next.end_earlier_tasks(), Ok(()));
+        batch("COMMIT");
+        assert_eq!(f.value(recorded), 1);
+    }
+
+    #[test]
+    fn elapsed_time_runs() {
+        let start = elapsed().unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(elapsed().unwrap() - start >= Duration::from_millis(5));
     }
 }
