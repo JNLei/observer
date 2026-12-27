@@ -23,6 +23,10 @@ Bounds: at most 12 kills and 960 records; 10 minutes for the rounds, server
 starts included (build time is extra). A round the budget does not reach makes
 the run fail.
 
+SIGTERM or SIGINT to the runner drops the round in progress, which kills and
+reaps that round's store; its data directory stays. SIGKILL of the runner cannot
+be handled and can leave the store running.
+
 ## Reading the report
 
 - `recovery_passed` is the recovery result. Latency is per arm: the write call,

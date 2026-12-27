@@ -4,6 +4,7 @@
 use anyhow::{bail, ensure, Result};
 use std::path::PathBuf;
 use storage_bench::process_crash::{self, Binaries};
+use tokio::signal::unix::{signal, SignalKind};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -20,7 +21,15 @@ async fn main() -> Result<()> {
         clickhouse,
         victoriatraces,
     };
-    let passed = process_crash::run(&binaries, &out).await?;
+    // Cancelled from outside, drop the run: each store's `Drop` then kills and
+    // reaps the child it owns. SIGKILL of this process still leaves it.
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let passed = tokio::select! {
+        passed = process_crash::run(&binaries, &out) => passed?,
+        _ = terminate.recv() => bail!("cancelled by SIGTERM"),
+        _ = interrupt.recv() => bail!("cancelled by SIGINT"),
+    };
     ensure!(passed, "not passed; see {}", out.display());
     Ok(())
 }
