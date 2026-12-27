@@ -126,8 +126,14 @@ fn loopback_only(server: &ClickHouseServer) -> Result<String> {
 }
 
 /// The settings behind `synced_before_ack`, and evidence that the server calls
-/// sync for an insert. Neither shows that data survives a power failure.
-async fn durability(server: &ClickHouseServer, adapter: &ClickHouse) -> Result<String> {
+/// sync for an insert, for the writer of each signal. Neither shows that data
+/// survives a power failure.
+pub(crate) async fn durability(server: &ClickHouseServer, adapter: &ClickHouse) -> Result<String> {
+    let default = server
+        .admin("SELECT default FROM system.settings WHERE name = 'async_insert'")
+        .await?;
+    let tenant = TenantId::new("proof-sync")?;
+    let mut details = Vec::new();
     for signal in SIGNALS {
         let ddl = server
             .admin(&format!(
@@ -143,42 +149,45 @@ async fn durability(server: &ClickHouseServer, adapter: &ClickHouse) -> Result<S
         ] {
             ensure!(ddl.contains(setting), "{signal:?} lacks {setting}");
         }
-    }
-    let writer = server.password(Signal::Logs, Role::Writer);
-    let reply = Pool::new(server.address(), user(Signal::Logs, Role::Writer), writer)
-        .send(&[], "SELECT getSetting('async_insert')".into())
-        .await?;
-    let asynchronous = String::from_utf8_lossy(&reply.body).trim().to_owned();
-    ensure!(
-        asynchronous == "false" || asynchronous == "0",
-        "{asynchronous}"
-    );
-    let default = server
-        .admin("SELECT default FROM system.settings WHERE name = 'async_insert'")
-        .await?;
+        let writer = server.password(signal, Role::Writer);
+        let reply = Pool::new(server.address(), user(signal, Role::Writer), writer)
+            .send(&[], "SELECT getSetting('async_insert')".into())
+            .await?;
+        let asynchronous = String::from_utf8_lossy(&reply.body).trim().to_owned();
+        ensure!(
+            asynchronous == "false" || asynchronous == "0",
+            "{signal:?} writer async_insert is {asynchronous}"
+        );
 
-    let tenant = TenantId::new("proof-sync")?;
-    let attempt = AttemptId::new("proof-sync-insert")?;
-    let call = Call::new(&tenant).named(&attempt);
-    adapter
-        .write(call, &BatchId::new("b1")?, &logs(1, 8)?)
+        let attempt = AttemptId::new(format!("proof-sync-insert-{signal:?}"))?;
+        let call = Call::new(&tenant).named(&attempt);
+        let rows = match signal {
+            Signal::Logs => logs(1, 8)?,
+            Signal::Spans => vec![span("s1", 1)?],
+        };
+        adapter.write(call, &BatchId::new("b1")?, &rows).await?;
+        let counts = logged(
+            server,
+            &tenant,
+            &attempt,
+            "concat(toString(ProfileEvents['FileSync']), ' ', \
+             toString(ProfileEvents['DirectorySync']))",
+        )
         .await?;
-    let counts = logged(
-        server,
-        &tenant,
-        &attempt,
-        "concat(toString(ProfileEvents['FileSync']), ' ', toString(ProfileEvents['DirectorySync']))",
-    )
-    .await?;
-    let synced: Vec<u64> = counts.split(' ').filter_map(|n| n.parse().ok()).collect();
-    ensure!(
-        synced.len() == 2 && synced.iter().all(|n| *n > 0),
-        "insert made {counts} file and directory syncs"
-    );
+        let synced: Vec<u64> = counts.split(' ').filter_map(|n| n.parse().ok()).collect();
+        ensure!(
+            synced.len() == 2 && synced.iter().all(|n| *n > 0),
+            "{signal:?} insert made {counts} file and directory syncs"
+        );
+        details.push(format!(
+            "{signal:?}: table fsync settings set, writer async_insert {asynchronous}, one insert \
+             made {} file and {} directory syncs",
+            synced[0], synced[1]
+        ));
+    }
     Ok(format!(
-        "writer async_insert off (server default {default}); one insert made {} file and {} \
-         directory syncs; survival of a power failure is not tested",
-        synced[0], synced[1]
+        "{} (server async_insert default {default}); survival of a power failure is not tested",
+        details.join("; ")
     ))
 }
 

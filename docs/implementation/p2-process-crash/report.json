@@ -1,0 +1,385 @@
+{
+  "arms": [
+    {
+      "arm": "clickhouse-logs",
+      "restart_to_ready_ms": {
+        "max": 116.093542,
+        "median": 116.03491700000001,
+        "min": 115.902083,
+        "samples": 3
+      },
+      "rounds_planned": 3,
+      "rounds_recovered": 3,
+      "write_ms_including_any_barrier": {
+        "max": 6.3035,
+        "median": 2.293667,
+        "min": 1.92025,
+        "samples": 12
+      }
+    },
+    {
+      "arm": "loki-logs",
+      "restart_to_ready_ms": {
+        "max": 10461.070749999999,
+        "median": 10353.062,
+        "min": 10352.144375,
+        "samples": 3
+      },
+      "rounds_planned": 3,
+      "rounds_recovered": 3,
+      "write_ms_including_any_barrier": {
+        "max": 12.905083,
+        "median": 5.0491045,
+        "min": 2.981541,
+        "samples": 12
+      }
+    },
+    {
+      "arm": "clickhouse-spans",
+      "restart_to_ready_ms": {
+        "max": 115.756625,
+        "median": 115.15829099999999,
+        "min": 114.913375,
+        "samples": 3
+      },
+      "rounds_planned": 3,
+      "rounds_recovered": 3,
+      "write_ms_including_any_barrier": {
+        "max": 3.510792,
+        "median": 2.09825,
+        "min": 1.91775,
+        "samples": 12
+      }
+    },
+    {
+      "arm": "victoriatraces-barrier-spans",
+      "restart_to_ready_ms": {
+        "max": 58.155125000000005,
+        "median": 57.859542,
+        "min": 57.547458000000006,
+        "samples": 3
+      },
+      "rounds_planned": 3,
+      "rounds_recovered": 3,
+      "write_ms_including_any_barrier": {
+        "max": 228.54375,
+        "median": 181.021021,
+        "min": 139.976292,
+        "samples": 12
+      }
+    }
+  ],
+  "budget_s": 600,
+  "elapsed_s": 68.663287709,
+  "kills": 12,
+  "records_verified": 960,
+  "recovery_passed": true,
+  "scope": "store process SIGKILL only; not power loss, kernel or disk failure; not sync-before-ack proof; no engine comparison or selection",
+  "seed": 42,
+  "settings_evidence_observed": true,
+  "trials": [
+    {
+      "acknowledged": 80,
+      "arm": "clickhouse-logs",
+      "evidence": {
+        "both_writers": "Logs: table fsync settings set, writer async_insert false, one insert made 11 file and 3 directory syncs; Spans: table fsync settings set, writer async_insert false, one insert made 11 file and 3 directory syncs (server async_insert default 1); survival of a power failure is not tested",
+        "observed": true
+      },
+      "failure": null,
+      "id_reads": 80,
+      "killed": true,
+      "raw_range_rows": 80,
+      "recovered": true,
+      "restart_ms": 115.902083,
+      "round": 1,
+      "trace_reads": 80,
+      "verified": 80,
+      "verify_ms": 333.092916,
+      "write_ms": [
+        6.3035,
+        2.3397919999999996,
+        2.2698750000000003,
+        1.92025
+      ]
+    },
+    {
+      "acknowledged": 80,
+      "arm": "loki-logs",
+      "evidence": {
+        "effective_wal": "  wal:\n    enabled: true\n    dir: /var/folders/9m/0mk_16cs57n1mmzxbmd58j2w0000gn/T/obs-pc-26623-1/loki/wal\n    checkpoint_duration: 5m0s\n    flush_on_shutdown: false\n    replay_memory_ceiling: 128MB\n    disk_full_threshold: 0.9",
+        "observed": true,
+        "sync_events": "not observed"
+      },
+      "failure": null,
+      "id_reads": 80,
+      "killed": true,
+      "raw_range_rows": 80,
+      "recovered": true,
+      "restart_ms": 10353.062,
+      "round": 1,
+      "trace_reads": 80,
+      "verified": 80,
+      "verify_ms": 204.521708,
+      "write_ms": [
+        10.746375,
+        5.003167,
+        3.678583,
+        5.095042
+      ]
+    },
+    {
+      "acknowledged": 80,
+      "arm": "clickhouse-spans",
+      "evidence": {
+        "both_writers": "Logs: table fsync settings set, writer async_insert false, one insert made 11 file and 3 directory syncs; Spans: table fsync settings set, writer async_insert false, one insert made 11 file and 3 directory syncs (server async_insert default 1); survival of a power failure is not tested",
+        "observed": true
+      },
+      "failure": null,
+      "id_reads": 80,
+      "killed": true,
+      "raw_range_rows": 80,
+      "recovered": true,
+      "restart_ms": 114.913375,
+      "round": 1,
+      "trace_reads": 10,
+      "verified": 80,
+      "verify_ms": 199.54029200000002,
+      "write_ms": [
+        3.510792,
+        2.1376250000000003,
+        2.021916,
+        1.91775
+      ]
+    },
+    {
+      "acknowledged": 80,
+      "arm": "victoriatraces-barrier-spans",
+      "evidence": {
+        "effective_flags": [
+          "-retentionPeriod=\"7d\"",
+          "-storageDataPath=\"/var/folders/9m/0mk_16cs57n1mmzxbmd58j2w0000gn/T/obs-pc-26623-3/data\""
+        ],
+        "observed": true,
+        "sync_events": "not observed"
+      },
+      "failure": null,
+      "id_reads": 80,
+      "killed": true,
+      "raw_range_rows": 80,
+      "recovered": true,
+      "restart_ms": 58.155125000000005,
+      "round": 1,
+      "trace_reads": 10,
+      "verified": 80,
+      "verify_ms": 58.769417,
+      "write_ms": [
+        139.976292,
+        165.179959,
+        199.93349999999998,
+        218.949083
+      ]
+    },
+    {
+      "acknowledged": 80,
+      "arm": "clickhouse-logs",
+      "evidence": {
+        "both_writers": "Logs: table fsync settings set, writer async_insert false, one insert made 11 file and 3 directory syncs; Spans: table fsync settings set, writer async_insert false, one insert made 11 file and 3 directory syncs (server async_insert default 1); survival of a power failure is not tested",
+        "observed": true
+      },
+      "failure": null,
+      "id_reads": 80,
+      "killed": true,
+      "raw_range_rows": 80,
+      "recovered": true,
+      "restart_ms": 116.093542,
+      "round": 2,
+      "trace_reads": 80,
+      "verified": 80,
+      "verify_ms": 304.673375,
+      "write_ms": [
+        3.429458,
+        2.317459,
+        2.038958,
+        2.1342079999999997
+      ]
+    },
+    {
+      "acknowledged": 80,
+      "arm": "loki-logs",
+      "evidence": {
+        "effective_wal": "  wal:\n    enabled: true\n    dir: /var/folders/9m/0mk_16cs57n1mmzxbmd58j2w0000gn/T/obs-pc-26623-5/loki/wal\n    checkpoint_duration: 5m0s\n    flush_on_shutdown: false\n    replay_memory_ceiling: 128MB\n    disk_full_threshold: 0.9",
+        "observed": true,
+        "sync_events": "not observed"
+      },
+      "failure": null,
+      "id_reads": 80,
+      "killed": true,
+      "raw_range_rows": 80,
+      "recovered": true,
+      "restart_ms": 10461.070749999999,
+      "round": 2,
+      "trace_reads": 80,
+      "verified": 80,
+      "verify_ms": 200.388041,
+      "write_ms": [
+        9.4215,
+        5.4845,
+        3.517042,
+        3.7905
+      ]
+    },
+    {
+      "acknowledged": 80,
+      "arm": "clickhouse-spans",
+      "evidence": {
+        "both_writers": "Logs: table fsync settings set, writer async_insert false, one insert made 11 file and 3 directory syncs; Spans: table fsync settings set, writer async_insert false, one insert made 11 file and 3 directory syncs (server async_insert default 1); survival of a power failure is not tested",
+        "observed": true
+      },
+      "failure": null,
+      "id_reads": 80,
+      "killed": true,
+      "raw_range_rows": 80,
+      "recovered": true,
+      "restart_ms": 115.756625,
+      "round": 2,
+      "trace_reads": 10,
+      "verified": 80,
+      "verify_ms": 189.16912499999998,
+      "write_ms": [
+        3.2395829999999997,
+        2.158625,
+        2.023292,
+        1.957
+      ]
+    },
+    {
+      "acknowledged": 80,
+      "arm": "victoriatraces-barrier-spans",
+      "evidence": {
+        "effective_flags": [
+          "-retentionPeriod=\"7d\"",
+          "-storageDataPath=\"/var/folders/9m/0mk_16cs57n1mmzxbmd58j2w0000gn/T/obs-pc-26623-7/data\""
+        ],
+        "observed": true,
+        "sync_events": "not observed"
+      },
+      "failure": null,
+      "id_reads": 80,
+      "killed": true,
+      "raw_range_rows": 80,
+      "recovered": true,
+      "restart_ms": 57.547458000000006,
+      "round": 2,
+      "trace_reads": 10,
+      "verified": 80,
+      "verify_ms": 56.866416,
+      "write_ms": [
+        140.4165,
+        158.621041,
+        196.86208299999998,
+        228.54375
+      ]
+    },
+    {
+      "acknowledged": 80,
+      "arm": "clickhouse-logs",
+      "evidence": {
+        "both_writers": "Logs: table fsync settings set, writer async_insert false, one insert made 11 file and 3 directory syncs; Spans: table fsync settings set, writer async_insert false, one insert made 11 file and 3 directory syncs (server async_insert default 1); survival of a power failure is not tested",
+        "observed": true
+      },
+      "failure": null,
+      "id_reads": 80,
+      "killed": true,
+      "raw_range_rows": 80,
+      "recovered": true,
+      "restart_ms": 116.03491700000001,
+      "round": 3,
+      "trace_reads": 80,
+      "verified": 80,
+      "verify_ms": 305.96299999999997,
+      "write_ms": [
+        3.426333,
+        2.234375,
+        2.404542,
+        2.123458
+      ]
+    },
+    {
+      "acknowledged": 80,
+      "arm": "loki-logs",
+      "evidence": {
+        "effective_wal": "  wal:\n    enabled: true\n    dir: /var/folders/9m/0mk_16cs57n1mmzxbmd58j2w0000gn/T/obs-pc-26623-9/loki/wal\n    checkpoint_duration: 5m0s\n    flush_on_shutdown: false\n    replay_memory_ceiling: 128MB\n    disk_full_threshold: 0.9",
+        "observed": true,
+        "sync_events": "not observed"
+      },
+      "failure": null,
+      "id_reads": 80,
+      "killed": true,
+      "raw_range_rows": 80,
+      "recovered": true,
+      "restart_ms": 10352.144375,
+      "round": 3,
+      "trace_reads": 80,
+      "verified": 80,
+      "verify_ms": 203.659791,
+      "write_ms": [
+        12.905083,
+        6.457542,
+        3.329667,
+        2.981541
+      ]
+    },
+    {
+      "acknowledged": 80,
+      "arm": "clickhouse-spans",
+      "evidence": {
+        "both_writers": "Logs: table fsync settings set, writer async_insert false, one insert made 11 file and 3 directory syncs; Spans: table fsync settings set, writer async_insert false, one insert made 11 file and 3 directory syncs (server async_insert default 1); survival of a power failure is not tested",
+        "observed": true
+      },
+      "failure": null,
+      "id_reads": 80,
+      "killed": true,
+      "raw_range_rows": 80,
+      "recovered": true,
+      "restart_ms": 115.15829099999999,
+      "round": 3,
+      "trace_reads": 10,
+      "verified": 80,
+      "verify_ms": 191.08191699999998,
+      "write_ms": [
+        3.155833,
+        2.136708,
+        2.059792,
+        1.9437499999999999
+      ]
+    },
+    {
+      "acknowledged": 80,
+      "arm": "victoriatraces-barrier-spans",
+      "evidence": {
+        "effective_flags": [
+          "-retentionPeriod=\"7d\"",
+          "-storageDataPath=\"/var/folders/9m/0mk_16cs57n1mmzxbmd58j2w0000gn/T/obs-pc-26623-11/data\""
+        ],
+        "observed": true,
+        "sync_events": "not observed"
+      },
+      "failure": null,
+      "id_reads": 80,
+      "killed": true,
+      "raw_range_rows": 80,
+      "recovered": true,
+      "restart_ms": 57.859542,
+      "round": 3,
+      "trace_reads": 10,
+      "verified": 80,
+      "verify_ms": 58.954833,
+      "write_ms": [
+        153.219458,
+        162.12175000000002,
+        197.399958,
+        213.983667
+      ]
+    }
+  ]
+}

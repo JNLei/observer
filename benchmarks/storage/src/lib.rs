@@ -15,6 +15,7 @@ pub mod loki;
 #[cfg(test)]
 mod memory;
 pub mod peer;
+pub mod process_crash;
 pub mod promote;
 pub mod recovery;
 pub mod suite;

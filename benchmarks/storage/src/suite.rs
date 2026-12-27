@@ -185,56 +185,14 @@ impl<A: Adapter> Suite<'_, A> {
         }
     }
 
-    /// Corpus log records `1..=count` of corpus tenant `owner`, decoded from the
-    /// generator's own OTLP request. Record IDs are the same for every tenant,
-    /// as trace and span IDs already are.
+    /// [`log_rows`] with this run's seed and times.
     fn rows(&self, corpus: Corpus, owner: &str, count: u64) -> Result<Vec<Row>> {
-        (1..=count)
-            .map(|seq| {
-                let mut log = record::log_record(corpus, self.config.seed, owner, seq, RUN);
-                record::rebase_log(&mut log, self.config.time_base_ns);
-                let request = ExportLogsServiceRequest::decode(
-                    wire::encode_logs_request(vec![log]).as_slice(),
-                )?;
-                let mut group = request.resource_logs.into_iter().next().context("group")?;
-                let mut scope = group.scope_logs.pop().context("scope")?;
-                Ok(Row {
-                    id: RecordId::new(format!("log-{seq}"))?,
-                    data: Data::Log(Box::new(LogData {
-                        resource: group.resource,
-                        scope: scope.scope,
-                        resource_schema_url: group.schema_url,
-                        scope_schema_url: scope.schema_url,
-                        record: scope.log_records.pop().context("record")?,
-                    })),
-                })
-            })
-            .collect()
+        log_rows(self.config, corpus, owner, count)
     }
 
-    /// [`Self::rows`] for spans. Spans form trees of 8 that share a trace ID.
+    /// [`span_rows`] with this run's seed and times.
     fn spans(&self, corpus: Corpus, owner: &str, count: u64) -> Result<Vec<Row>> {
-        (1..=count)
-            .map(|seq| {
-                let mut span = record::span(corpus, self.config.seed, owner, seq, RUN);
-                record::rebase_span(&mut span, self.config.time_base_ns);
-                let request = ExportTraceServiceRequest::decode(
-                    wire::encode_traces_request(vec![span]).as_slice(),
-                )?;
-                let mut group = request.resource_spans.into_iter().next().context("group")?;
-                let mut scope = group.scope_spans.pop().context("scope")?;
-                Ok(Row {
-                    id: RecordId::new(format!("span-{seq}"))?,
-                    data: Data::Span(Box::new(SpanData {
-                        resource: group.resource,
-                        scope: scope.scope,
-                        resource_schema_url: group.schema_url,
-                        scope_schema_url: scope.schema_url,
-                        span: scope.spans.pop().context("span")?,
-                    })),
-                })
-            })
-            .collect()
+        span_rows(self.config, corpus, owner, count)
     }
 
     /// The signal the checks that are not about one signal run on.
@@ -374,8 +332,7 @@ impl<A: Adapter> Suite<'_, A> {
         untruncated(page)
     }
 
-    /// Ask the corpus reconciler whether `stored` is exactly `owner`'s records
-    /// `1..=count`.
+    /// [`reconcile_corpus`] with this run's seed and times.
     fn reconcile(
         &self,
         corpus: Corpus,
@@ -383,56 +340,7 @@ impl<A: Adapter> Suite<'_, A> {
         count: u64,
         stored: &[StoredRow],
     ) -> Result<()> {
-        let signal = match stored.first().context("nothing stored")?.data.signal() {
-            Signal::Logs => "logs",
-            Signal::Spans => "traces",
-        };
-        let intent = reconcile::Intent {
-            tenant: owner.into(),
-            signal: signal.into(),
-            first_seq: 1,
-            last_seq: count,
-        };
-        let result = reconcile::ResultLine {
-            tenant: owner.into(),
-            signal: signal.into(),
-            first_seq: 1,
-            last_seq: count,
-            http_status: 200,
-            rejected: 0,
-            outcome: "success".into(),
-        };
-        let deliveries = stored
-            .iter()
-            .map(|row| delivery(owner, row))
-            .collect::<Result<Vec<_>>>()?;
-        let verdict = reconcile::reconcile_rebased(
-            self.config.time_base_ns,
-            self.config.seed,
-            "a0",
-            RUN,
-            &[intent],
-            &[result],
-            &deliveries,
-            &[],
-            corpus,
-        );
-        for (name, found) in [
-            ("missing", &verdict.acked_missing),
-            ("corrupt", &verdict.corrupt),
-            ("duplicate", &verdict.duplicate_deliveries),
-            ("stranded", &verdict.stranded),
-            ("foreign run", &verdict.foreign_run),
-        ] {
-            ensure!(found.is_empty(), "reconcile {name}: {found:?}");
-        }
-        ensure!(
-            verdict.unique_delivered_count == verdict.intent_record_count,
-            "reconcile saw {} of {} records",
-            verdict.unique_delivered_count,
-            verdict.intent_record_count
-        );
-        Ok(())
+        reconcile_corpus(self.config, corpus, owner, count, stored)
     }
 
     async fn round_trip(&self) -> Result<String> {
@@ -1389,6 +1297,128 @@ impl<A: Adapter> Suite<'_, A> {
     }
 }
 
+/// Corpus log records `1..=count` of corpus tenant `owner`, decoded from the
+/// generator's own OTLP request. Record IDs are the same for every tenant,
+/// as trace and span IDs already are.
+pub(crate) fn log_rows(
+    config: &Config,
+    corpus: Corpus,
+    owner: &str,
+    count: u64,
+) -> Result<Vec<Row>> {
+    (1..=count)
+        .map(|seq| {
+            let mut log = record::log_record(corpus, config.seed, owner, seq, RUN);
+            record::rebase_log(&mut log, config.time_base_ns);
+            let request =
+                ExportLogsServiceRequest::decode(wire::encode_logs_request(vec![log]).as_slice())?;
+            let mut group = request.resource_logs.into_iter().next().context("group")?;
+            let mut scope = group.scope_logs.pop().context("scope")?;
+            Ok(Row {
+                id: RecordId::new(format!("log-{seq}"))?,
+                data: Data::Log(Box::new(LogData {
+                    resource: group.resource,
+                    scope: scope.scope,
+                    resource_schema_url: group.schema_url,
+                    scope_schema_url: scope.schema_url,
+                    record: scope.log_records.pop().context("record")?,
+                })),
+            })
+        })
+        .collect()
+}
+
+/// [`log_rows`] for spans. Spans form trees of 8 that share a trace ID.
+pub(crate) fn span_rows(
+    config: &Config,
+    corpus: Corpus,
+    owner: &str,
+    count: u64,
+) -> Result<Vec<Row>> {
+    (1..=count)
+        .map(|seq| {
+            let mut span = record::span(corpus, config.seed, owner, seq, RUN);
+            record::rebase_span(&mut span, config.time_base_ns);
+            let request = ExportTraceServiceRequest::decode(
+                wire::encode_traces_request(vec![span]).as_slice(),
+            )?;
+            let mut group = request.resource_spans.into_iter().next().context("group")?;
+            let mut scope = group.scope_spans.pop().context("scope")?;
+            Ok(Row {
+                id: RecordId::new(format!("span-{seq}"))?,
+                data: Data::Span(Box::new(SpanData {
+                    resource: group.resource,
+                    scope: scope.scope,
+                    resource_schema_url: group.schema_url,
+                    scope_schema_url: scope.schema_url,
+                    span: scope.spans.pop().context("span")?,
+                })),
+            })
+        })
+        .collect()
+}
+
+/// Ask the corpus reconciler whether `stored` is exactly `owner`'s records
+/// `1..=count`.
+pub(crate) fn reconcile_corpus(
+    config: &Config,
+    corpus: Corpus,
+    owner: &str,
+    count: u64,
+    stored: &[StoredRow],
+) -> Result<()> {
+    let signal = match stored.first().context("nothing stored")?.data.signal() {
+        Signal::Logs => "logs",
+        Signal::Spans => "traces",
+    };
+    let intent = reconcile::Intent {
+        tenant: owner.into(),
+        signal: signal.into(),
+        first_seq: 1,
+        last_seq: count,
+    };
+    let result = reconcile::ResultLine {
+        tenant: owner.into(),
+        signal: signal.into(),
+        first_seq: 1,
+        last_seq: count,
+        http_status: 200,
+        rejected: 0,
+        outcome: "success".into(),
+    };
+    let deliveries = stored
+        .iter()
+        .map(|row| delivery(owner, row))
+        .collect::<Result<Vec<_>>>()?;
+    let verdict = reconcile::reconcile_rebased(
+        config.time_base_ns,
+        config.seed,
+        "a0",
+        RUN,
+        &[intent],
+        &[result],
+        &deliveries,
+        &[],
+        corpus,
+    );
+    for (name, found) in [
+        ("missing", &verdict.acked_missing),
+        ("corrupt", &verdict.corrupt),
+        ("duplicate", &verdict.duplicate_deliveries),
+        ("stranded", &verdict.stranded),
+        ("foreign run", &verdict.foreign_run),
+    ] {
+        ensure!(found.is_empty(), "reconcile {name}: {found:?}");
+    }
+    ensure!(
+        verdict.unique_delivered_count == verdict.intent_record_count,
+        "reconcile saw {} of {} records",
+        verdict.unique_delivered_count,
+        verdict.intent_record_count
+    );
+    Ok(())
+}
+
 fn encoded_len(row: &Row) -> usize {
     match &row.data {
         Data::Log(log) => log.record.encoded_len(),
@@ -1416,7 +1446,7 @@ fn page_is(page: Page, written: &[Row], truncated: bool) -> Result<()> {
 
 /// Collapse identical repeats of one record. Rows that share an ID but differ are
 /// a conflict and are all kept. Expects rows ordered by time, then ID.
-fn logical(rows: Vec<StoredRow>) -> Vec<StoredRow> {
+pub(crate) fn logical(rows: Vec<StoredRow>) -> Vec<StoredRow> {
     let mut kept: Vec<StoredRow> = Vec::with_capacity(rows.len());
     for row in rows {
         let repeat = kept
@@ -1434,7 +1464,7 @@ fn logical(rows: Vec<StoredRow>) -> Vec<StoredRow> {
 /// `stored` must be exactly `written`, in event time then ID order, with the
 /// promoted columns the written records call for. Versions that share a time and
 /// ID may come in either order.
-fn same(written: &[Row], stored: &[StoredRow]) -> Result<()> {
+pub(crate) fn same(written: &[Row], stored: &[StoredRow]) -> Result<()> {
     let mut expected: Vec<&Row> = written.iter().collect();
     expected.sort_by(|a, b| (a.data.time_ns(), &a.id).cmp(&(b.data.time_ns(), &b.id)));
     let ids = |rows: &mut dyn Iterator<Item = &RecordId>| {
@@ -1610,7 +1640,7 @@ fn in_trace(rows: &[Row], trace: TraceId) -> Result<Vec<Row>> {
     Ok(found)
 }
 
-fn trace_of(row: &Row) -> Result<TraceId> {
+pub(crate) fn trace_of(row: &Row) -> Result<TraceId> {
     let id = match &row.data {
         Data::Log(log) => &log.record.trace_id,
         Data::Span(span) => &span.span.trace_id,

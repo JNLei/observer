@@ -1,0 +1,123 @@
+Sun Dec 27 20:45:50 UTC 2026
+15:45  up 9 days, 18:37, 6 users, load averages: 1.86 2.16 2.85
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+   Compiling unicode-ident v1.0.27
+   Compiling libc v0.2.191
+   Compiling cfg-if v1.0.5
+   Compiling bytes v1.12.2
+   Compiling anyhow v1.0.104
+   Compiling futures-core v0.3.34
+   Compiling pin-project-lite v0.2.18
+   Compiling getrandom v0.3.4
+   Compiling zerocopy v0.8.66
+   Compiling version_check v0.9.5
+   Compiling either v1.19.0
+   Compiling itoa v1.0.19
+   Compiling serde_core v1.0.229
+   Compiling generic-array v0.14.7
+   Compiling find-msvc-tools v0.1.18
+   Compiling shlex v2.0.1
+   Compiling cc v1.15.0
+   Compiling itertools v0.15.0
+   Compiling typenum v1.20.1
+   Compiling thiserror v2.0.21
+   Compiling futures-sink v0.3.34
+   Compiling pkg-config v0.3.34
+   Compiling vcpkg v0.2.15
+   Compiling autocfg v1.5.2
+   Compiling syn v3.0.10
+   Compiling syn v2.0.119
+   Compiling num-traits v0.2.19
+   Compiling http v1.5.0
+   Compiling serde v1.0.229
+   Compiling smallvec v1.16.6
+   Compiling errno v0.3.15
+   Compiling rand_core v0.9.5
+   Compiling futures-task v0.3.34
+   Compiling libsqlite3-sys v0.37.0
+   Compiling slab v0.4.12
+   Compiling httparse v1.10.1
+   Compiling foldhash v0.2.0
+   Compiling signal-hook-registry v1.4.9
+   Compiling hashbrown v0.16.1
+   Compiling http-body v1.1.0
+   Compiling socket2 v0.6.5
+   Compiling mio v1.2.5
+   Compiling try-lock v0.2.5
+   Compiling crc32fast v1.5.5
+   Compiling zmij v1.0.23
+   Compiling want v0.3.2
+   Compiling hashlink v0.11.1
+   Compiling block-buffer v0.10.4
+   Compiling crypto-common v0.1.7
+   Compiling futures-channel v0.3.34
+   Compiling percent-encoding v2.3.2
+   Compiling httpdate v1.0.3
+   Compiling serde_json v1.0.154
+   Compiling atomic-waker v1.1.2
+   Compiling adler2 v2.0.1
+   Compiling prost-derive v0.14.6
+   Compiling bitflags v2.13.2
+   Compiling simd-adler32 v0.3.10
+   Compiling fallible-iterator v0.3.0
+   Compiling fallible-streaming-iterator v0.1.9
+   Compiling ordered-float v2.10.1
+   Compiling miniz_oxide v0.9.1
+   Compiling ppv-lite86 v0.2.21
+   Compiling digest v0.10.7
+   Compiling cpufeatures v0.2.17
+   Compiling rand_chacha v0.9.0
+   Compiling memchr v2.8.3
+   Compiling sha2 v0.10.9
+   Compiling rand v0.9.5
+   Compiling futures-macro v0.3.34
+   Compiling thiserror-impl v2.0.21
+   Compiling tokio-macros v2.7.2
+   Compiling serde_derive v1.0.229
+   Compiling prost v0.14.6
+   Compiling flate2 v1.1.11
+   Compiling futures-util v0.3.34
+   Compiling tokio v1.54.1
+   Compiling prost-types v0.14.6
+   Compiling http-body-util v0.1.5
+   Compiling base64 v0.22.1
+   Compiling opentelemetry v0.33.1
+   Compiling hex v0.4.3
+   Compiling futures-executor v0.3.34
+   Compiling opentelemetry_sdk v0.33.1
+   Compiling serde-value v0.7.0
+   Compiling opentelemetry-proto v0.33.1
+   Compiling prost-reflect v0.16.5
+   Compiling hyper v1.12.0
+   Compiling hyper-util v0.1.21
+   Compiling rusqlite v0.39.0
+   Compiling observer-ingest-log v0.1.0 (<repo>/backend/ingest-log)
+   Compiling p1-bench v0.1.0 (<repo>/benchmarks/ingest/p1)
+   Compiling observer-observe v0.1.0 (<repo>/backend/observe)
+   Compiling storage-bench v0.1.0 (<repo>/benchmarks/storage)
+    Finished `release` profile [optimized] target(s) in 25.57s
+commit d13766a9e2c7a2afe638de735138ddc0c52f3cc7
+Darwin 24.6.0 arm64
+93a42457a30a682cecc9e6d1bd94b6abe81eb1d176b795791c6a2d811136f597  <repo>/benchmarks/ingest/bin/loki
+e991ddbd16ad7d85c00372ad28529ea30c2a09b71d5d23ef02a018c0a6865059  <repo>/benchmarks/ingest/bin/loki-darwin-arm64.zip
+dc713c366a0a25bd8681b4fba41ec4ab4bb5dadf1532e42523f972e326d10100  <repo>/benchmarks/ingest/bin/clickhouse
+ac8c3ee49c2ff8d51358353f843a92c06d112922b1f731717f5c3139d7cf7e05  <repo>/benchmarks/ingest/bin/victoria-traces
+d7f528a3625199ec6c67b63b9edba40a7d05e311b97728ee9ff4e7a8ff822639  <repo>/target/release/storage-crash
+2f4c7b11ef74b4b13f794f87a781000673c557ed96b51a9e67921f6eff711144  benchmarks/storage/loki.yaml
+report: <repo>/benchmarks/ingest/results/process-crash.bo49Zz/report.json
+PASS clickhouse-logs round 1
+PASS loki-logs round 1
+PASS clickhouse-spans round 1
+PASS victoriatraces-barrier-spans round 1
+PASS clickhouse-logs round 2
+PASS loki-logs round 2
+PASS clickhouse-spans round 2
+PASS victoriatraces-barrier-spans round 2
+PASS clickhouse-logs round 3
+PASS loki-logs round 3
+PASS clickhouse-spans round 3
+PASS victoriatraces-barrier-spans round 3
+exit 0
+15:47  up 9 days, 18:39, 6 users, load averages: 2.47 2.46 2.90
+Sun Dec 27 20:47:28 UTC 2026
