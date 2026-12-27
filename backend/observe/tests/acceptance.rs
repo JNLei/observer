@@ -146,8 +146,21 @@ fn an_installation_works_through_commands_and_api_alone() {
     assert_eq!(held["grants"], json!([]));
     let change = json!({"expected_revision": held["policy_revision"],
         "add": ["ingest_logs", "read_status"]});
-    assert_eq!(api.post(&grants, change.clone(), &owner).status, 200);
-    assert_eq!(api.post(&grants, change, &owner).status, 409, "stale");
+    assert_eq!(api.post(&grants, change, &owner).status, 200);
+    // The old revision alone refuses a change that is possible at the current one.
+    let withdraw = |revision: &Value| {
+        let change = json!({"expected_revision": revision, "remove": ["read_status"]});
+        api.post(&grants, change, &owner)
+    };
+    let both = json!(["ingest_logs", "read_status"]);
+    assert_eq!(withdraw(&held["policy_revision"]).status, 409);
+    let current = json_value(&api.get(&grants, &owner));
+    assert_eq!(current["grants"], both);
+    let withdrawn = withdraw(&current["policy_revision"]);
+    assert_eq!(withdrawn.status, 200);
+    let now = &json_value(&withdrawn)["policy_revision"];
+    let give_back = json!({"expected_revision": now, "add": ["read_status"]});
+    assert_eq!(api.post(&grants, give_back, &owner).status, 200);
     let issued = api.post(&credentials, wanted, &owner);
     let (service, service_id) = (field(&issued, "token"), field(&issued, "id"));
     assert_eq!(api.uses(&service), [200, 403, 200]);
@@ -246,7 +259,6 @@ fn an_installation_works_through_commands_and_api_alone() {
     let owner = field(&api.bootstrap(&second), "token");
     assert_eq!(api.bootstrap(&second).status, 401);
     assert_eq!(api.tenants(&owner), known);
-    let both = json!(["ingest_logs", "read_status"]);
     assert_eq!(json_value(&api.get(&grants, &owner))["grants"], both);
     let (_, used) = api.task(&owner, &alpha, &agent);
     let (_, unused) = api.task(&owner, &alpha, &agent);

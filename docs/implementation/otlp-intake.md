@@ -290,6 +290,53 @@ the rules for those states are enforced and tested on the database directly. Env
 are not modelled, and delegation covers only an agent's
 [status reads](#agents-and-their-tasks-m3-slice-8).
 
+## Creating tenants and issuing credentials (P1 routes)
+
+Both routes take the owner token and `Content-Type: application/json`. They come from
+P1, so issuing and [revoking](#revocation) address the tenant by name, not public id.
+
+| Route | Body | Needs | `201` reply |
+| --- | --- | --- | --- |
+| `POST /api/v1/tenants` | `{"tenant":"NAME","capture":"metadata_only"}` | `create tenants` | `outcome`, always `created`, and `id`, the tenant's public id |
+| `POST /api/v1/tenants/{name}/credentials` | `{"service":"NAME","permissions":["ingest_logs","ingest_spans"]}` | `issue credentials` on that tenant | `id`, `token`, `principal`, the service account's public id |
+| `DELETE /api/v1/tenants/{name}/credentials/{credential}` | Empty | `revoke credentials` on that tenant | None: it answers `204` |
+
+- `capture` may be left out: `metadata_only` is the default, `full` keeps
+  [content](#capture-and-redaction-metadata-only-default).
+- `permissions` holds one or both of the two values, each once. Reading status cannot
+  be requested.
+- Names have 1 to 48 characters, `a-z`, `0-9`, `_` and `-`, and start with a letter.
+- Any other field is refused.
+
+```
+$ curl -H "Authorization: Bearer $OWNER" -H "Content-Type: application/json" \
+    -d '{"tenant":"alpha"}' http://127.0.0.1:4318/api/v1/tenants
+{"id":"03c2…","outcome":"created"}
+
+$ curl -H "Authorization: Bearer $OWNER" -H "Content-Type: application/json" \
+    -d '{"service":"api","permissions":["ingest_logs"]}' \
+    http://127.0.0.1:4318/api/v1/tenants/alpha/credentials
+{"id":"71ab…","principal":"5e90…","token":"…"}
+```
+
+The token is shown once; store it privately. The first credential for a new `service`
+creates its service account with the requested permissions and `read status`. For an
+existing service account it grants nothing, and the account must already hold every
+requested permission; see
+[changing grants](#changing-a-service-accounts-grants-m3-slice-7).
+
+| Reply | When |
+| --- | --- |
+| `400` | Malformed body, unknown field or permission, a bad name, or a permission missing or repeated |
+| `401` | No bearer, or a malformed one |
+| `403` | The bearer is not the current owner token, the owner is disabled, or, for a new tenant, lacks `create tenants` |
+| `404` | Credentials only: no such tenant, no grant on it, or no such credential to revoke. All are identical |
+| `409` | The tenant name is taken; or the service account is disabled or lacks a requested permission |
+| `415` | Another content type, or an encoded body |
+| `413` | A body over 4096 bytes, or any body when revoking |
+| `500` | Authority unavailable. If the commit itself failed, the change may still have been made; revoking can be repeated |
+| `503` + `Retry-After` | Too many revocations at once |
+
 ## Listing tenants and service accounts (M3 slice 4)
 
 Both routes take the owner token and only read.
@@ -966,13 +1013,14 @@ additionally account for I2's separate maintenance syncs. Records for TEST-056,
 
 `acceptance.rs` never opens the database, and takes ids and policy revisions from
 replies, so it shows that this much can be managed without a UI or a manual edit. It
-is one flow with one process. **It completes none of the three tests.**
+is one sequential flow with one server at a time: the second starts after the first was
+killed. **It completes none of the three tests.**
 
 | Test | Shown by the flow | Still open |
 | --- | --- | --- |
 | TEST-053, first authority from clean storage | `init` on nothing; a wrong ticket is refused; one owner per ticket, also after a restart; recovery beside a running server ends the old token and every task, and keeps tenants, accounts and rights | Tickets do not expire. Bootstrap and recovery are not audited. Races, crashes and repeated `init` are in `bootstrap.rs`, which also reads the database |
 | TEST-005, same authorization for each kind of principal | The owner, a service account and an agent each do only what they were granted: the owner cannot ingest or read status, a service account lacks what it was not given, and an agent reads status through a task and nothing else | Status is the only action that two kinds of principal share. There is one human, and no environments. Rights withdrawn from the owner or an agent, and disabled principals, are tested only by editing the database |
-| TEST-006, tenant isolation | Status shows each caller only its own tenant. A tenant without the opt-in, and another tenant's account, credential, agent or task, get the same reply as one that does not exist | There is no telemetry query and no reference to fetch yet. Only status and body are compared, not timing |
+| TEST-006, tenant isolation | Status shows each caller only its own tenant. For the owner, a tenant without the opt-in, and another tenant's account, credential, agent or task, get the same `404` as one that does not exist | The identical `404` is shown for the owner only: a service account or task gets `403` on every management route, before anything is looked up. No principal but the owner can address another tenant. There is no telemetry query and no reference to fetch yet. Only status and body are compared, not timing |
 
 **No public way yet** to list or disable agents, disable a service account, list
 credentials or tasks, withdraw an operator opt-in, let anyone but its issuer end a
