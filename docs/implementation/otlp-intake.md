@@ -561,6 +561,11 @@ was issued before and not used stops working**, because its age is unknown: run
 `recover-owner`. The upgrade also ends every agent task. Binaries up to format 7 refuse
 it.
 
+**Format 9** makes room for the rights to
+[list agents and disable principals](#listing-agents-and-disabling-principals-m3-slice-9)
+and for their audit. It gives nobody a right and changes no id, state or revision. It ends
+every agent task. Binaries up to format 8 refuse it.
+
 ## Admission order (spec §27.2)
 
 ```
@@ -640,8 +645,9 @@ A batch is checked for the last time just before its log commits. A change that
 withdraws a grant, disables an account or alters capture must not take effect
 between those two steps, or it could return while a batch it forbids is still
 being accepted. `App::order_change` is the one internal function for such
-changes. [Changing grants](#changing-a-service-accounts-grants-m3-slice-7) uses it;
-any later route that makes such a change must too.
+changes. [Changing grants](#changing-a-service-accounts-grants-m3-slice-7) and
+[disabling a service account](#listing-agents-and-disabling-principals-m3-slice-9) use
+it; any later route that makes such a change must too.
 
 1. Let a commit that is already waiting go first. Then wait until none is in
    progress on the affected signals, logs before spans, and keep new ones out.
@@ -817,7 +823,9 @@ POST /api/v1/tenant-ids/{tenant}/agents
 ```
 
 It is given `read status` on its tenant, in the same transaction and with an audit
-record. **Keep the id:** no route lists agents.
+record. Keep the id, or
+[list the agents](#listing-agents-and-disabling-principals-m3-slice-9) if the operator
+has allowed that.
 
 **Issue a task:**
 
@@ -913,8 +921,8 @@ then, and expires.
 - **Revision.** Creating or disabling an agent advances the tenant's policy
   revision. Issuing, using and ending a task does not.
 
-Limits: no route lists, disables or renames agents, lists tasks or changes what an
-agent holds, and those states are tested on the database directly. Each use of a task
+Limits: no route renames agents, lists tasks or changes what an agent holds, and those
+states are tested on the database directly. Each use of a task
 writes to the authority database. Records are never removed.
 
 The second clock is tested by replacing its readings and by reading the real one while
@@ -924,6 +932,99 @@ tested:** a host that sleeps, on either system, and a virtual machine that is pa
 restored from a snapshot while running. That it counts sleep rests on the systems'
 documentation. It is not expected to see such a pause or restore: then only the wall
 clock limits the task, once it is corrected.
+
+## Listing agents and disabling principals (M3 slice 9)
+
+Three rights, each for one tenant. **Nobody has any of them until the local operator gives
+it to the active owner**, in new and old tenants alike. Neither creating a tenant or an
+agent nor an upgrade does:
+
+| Command | Grant | Route |
+| --- | --- | --- |
+| `allow-agent-discovery` | `discover agents` | `GET /api/v1/tenant-ids/{tenant}/agents` |
+| `allow-agent-disable` | `disable agents` | `POST /api/v1/tenant-ids/{tenant}/agents/{agent}/disable` |
+| `allow-service-account-disable` | `disable service accounts` | `POST /api/v1/tenant-ids/{tenant}/service-accounts/{account}/disable` |
+
+```
+$ observer-observe allow-agent-disable STATE_DIR TENANT_ID
+ALLOWED
+```
+
+The commands work like
+[`allow-grant-changes`](#changing-a-service-accounts-grants-m3-slice-7). No command takes
+a right back. [Listing service accounts](#listing-tenants-and-service-accounts-m3-slice-4)
+is as before.
+
+**Listing** answers `{"policy_revision": 14, "agents": [{"id": "…", "name": "triage",
+"state": "active"}]}`, with pages, consistency and replies as for service accounts.
+
+**Disabling is permanent.** There is no route or command to enable or delete a principal,
+and its name stays taken. Send the tenant's current revision:
+
+```
+POST /api/v1/tenant-ids/{tenant}/agents/{agent}/disable
+{"expected_revision": 14}
+
+200 {"policy_revision": 15, "state": "disabled"}
+```
+
+- **An agent:** its running tasks end in the same transaction, and it gets no new ones.
+- **A service account:** every credential it has, rotated ones included, is refused on
+  every route. No credential can be issued or rotated for it, and its grants cannot be
+  changed. Everything still stored for its credentials is held for good, as when
+  [revoking](#revocation) each of them. To deliver it first, stop the service and wait as
+  described for [rotation](#creating-service-accounts-and-rotating-credentials-m3-slice-5).
+- **Status:** a read in progress is checked again before its result is released, so it
+  gets `401`. For a service account the same check now also covers a revoked credential
+  (`401`) and a withdrawn `read status` (`403`).
+
+**Order.** Disabling a service account is
+[ordered against commits](#order-of-authority-changes-and-commits-m3-slice-6-internal) on
+both signals: each batch is accepted before it, and then held, or refused. So while either
+signal is stalled it fails with `503` and changes nothing. **Revoking single credentials
+still works then**, at once.
+
+**Holds follow** when the signals are released, one per credential and signal. A batch
+that is not held yet is not sent either, because the
+[sink consumer](#sink-consumer-p1-i3b) checks its credential first. A batch that passed
+that check just before may still go out, and what was sent stays sent. If a hold fails,
+the reply is `503`, the account is disabled all the same, and the other signal is held.
+Then:
+
+| The log | What completes the holds |
+| --- | --- |
+| Still runs, e.g. after a full disk or queue | Repeating the request |
+| Stopped on the error, so it refuses all batches too | A restart. `serve` holds what is missing and does not start if it cannot |
+
+**Repeating** a disable is safe: with any `expected_revision` it returns `200` and the
+current revision, and changes and records nothing. It only finishes missing holds. So
+after a `503` or a lost reply, send the same request again. A `409` then means that it had
+not been made and the revision has moved on.
+
+**Audit.** `principal_audit` records each disable in the transaction that makes it, with
+time, actor, tenant, principal and resulting revision, by internal key and without
+secrets. If it cannot be recorded, nothing changes. A principal that was disabled by
+editing the database has no record. There is no route for it:
+
+```
+$ sqlite3 -readonly STATE_DIR/authority.sqlite "SELECT a.at_ns, a.event, p.kind,
+    b.public_id AS actor, t.public_id AS tenant, p.public_id AS principal, a.policy_revision
+  FROM principal_audit a JOIN tenants t ON t.id=a.tenant_id
+  JOIN principals p ON p.id=a.principal_id JOIN principals b ON b.id=a.actor_id ORDER BY a.id"
+```
+
+| Reply to a disable | When |
+| --- | --- |
+| `400` | Malformed body or unknown field |
+| `401` | No bearer, or a malformed one |
+| `403` | The bearer is not the current owner token, or the owner is disabled |
+| `404` | No such tenant or principal, it belongs to another tenant or is of another kind, or the grant is missing. All are identical |
+| `409` | Stale revision, and the principal is still active |
+| `503` + `Retry-After` | A commit or another change is in the way, another service account is being disabled, a hold failed, or the authority is unavailable |
+
+Limits: the owner cannot be disabled here. One service account is disabled at a time, and
+the holds take two writes per credential it ever had, which the request waits for; if the
+client leaves, they still finish.
 
 ## Revocation
 
@@ -1016,6 +1117,12 @@ host fault injection, disk fill, real data or untrusted network exposure.
   ends or expires while status is read, with its record, its failure and a revocation at
   the same time, a missing clock or deadline, and how a later start or
   upgrade ends tasks.
+- `lifecycle.rs` — listing agents and disabling principals: one opt-in per right and
+  tenant, pages, identical refusals, stale and repeated requests, audit records and their
+  atomicity, both signals in order with commits (commit first needs `failpoints`), a
+  stalled signal, failed holds repaired by repeating or restarting, queued batches never
+  sent, and the upgrade from format 8. Unit tests in `authority.rs` disable, revoke or
+  withdraw while status is read.
 - `intake.rs` — TEST-030 response meanings, unauthorized never stored,
   TEST-043 tenant-from-authority (not client attributes), partial success, JSON
   path.
@@ -1068,17 +1175,17 @@ additionally account for I2's separate maintenance syncs. Records for TEST-056,
 
 `acceptance.rs` never opens the database, and takes ids and policy revisions from
 replies, so it shows that this much can be managed without a UI or a manual edit. It
-is one sequential flow with one server at a time: the second starts after the first was
-killed. **It completes none of the three tests.**
+is two sequential flows, the second for disabling principals, each with one server at a
+time: another starts after the first was killed. The owner has accepted TEST-053. **It does
+not complete TEST-005 or TEST-006.**
 
 | Test | Shown by the flow | Still open |
 | --- | --- | --- |
 | TEST-053, first authority from clean storage | `init` on nothing; a wrong ticket is refused; one owner per ticket, also after a restart; recovery beside a running server ends the old token and every task, and keeps tenants, accounts and rights | Expiry, the audit, races, crashes and repeated `init` are in `bootstrap.rs` and unit tests, which also use the database. A reboot was not tested, and the audit can only be read with `sqlite3` |
-| TEST-005, same authorization for each kind of principal | The owner, a service account and an agent each do only what they were granted: the owner cannot ingest or read status, a service account lacks what it was not given, and an agent reads status through a task and nothing else | Status is the only action that two kinds of principal share. There is one human, and no environments. Rights withdrawn from the owner or an agent, and disabled principals, are tested only by editing the database |
+| TEST-005, same authorization for each kind of principal | The owner, a service account and an agent each do only what they were granted: the owner cannot ingest or read status, a service account lacks what it was not given, and an agent reads status through a task and nothing else | Status is the only action that two kinds of principal share. There is one human, and no environments. A disabled agent or service account can do nothing more, also after a restart and recovery. Rights withdrawn from the owner or an agent, and a disabled owner, are tested only by editing the database |
 | TEST-006, tenant isolation | Status shows each caller only its own tenant. For the owner, a tenant without the opt-in, and another tenant's account, credential, agent or task, get the same `404` as one that does not exist | The identical `404` is shown for the owner only: a service account or task gets `403` on every management route, before anything is looked up. No principal but the owner can address another tenant. There is no telemetry query and no reference to fetch yet. Only status and body are compared, not timing |
 
-**No public way yet** to list or disable agents, disable a service account, list
-credentials or tasks, withdraw an operator opt-in, let anyone but its issuer end a
+**No public way yet** to enable or delete a principal, disable the owner, list credentials or tasks, withdraw an operator opt-in, let anyone but its issuer end a
 task, or read the audit other than with `sqlite3`. Credentials are still issued and
 revoked by tenant name. The flow does without these.
 

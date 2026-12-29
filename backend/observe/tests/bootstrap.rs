@@ -629,7 +629,7 @@ fn an_upgrade_ends_an_unused_undated_ticket() {
         let dir = clean(&root);
         ok("init", &dir);
         let old = ticket(&dir);
-        sql(&dir, TO_FORMAT_7);
+        sql(&dir, &format!("{TO_FORMAT_8}{TO_FORMAT_7}"));
         let version = "SELECT ''||user_version FROM pragma_user_version";
         let everything = "SELECT name||COALESCE(sql,'') FROM sqlite_master ORDER BY 1";
         let before = column(&dir, everything);
@@ -654,7 +654,7 @@ fn an_upgrade_ends_an_unused_undated_ticket() {
             ok(op, &dir);
         }
         let (port, _child) = serve_any_port(&dir);
-        assert_eq!(column(&dir, version), ["8"]);
+        assert_eq!(column(&dir, version), ["9"]);
         assert_eq!(bootstrap(port, &old).status, 401);
         let mut expected = vec!["invalidate - undated"];
         if op != "recover-owner" {
@@ -706,7 +706,7 @@ fn an_upgrade_keeps_the_owner_and_ends_tasks() {
     let before = column(&dir, kept);
     let schema = "SELECT name||' '||COALESCE(sql,'') FROM sqlite_master ORDER BY 1";
     let current = column(&dir, schema);
-    sql(&dir, TO_FORMAT_7);
+    sql(&dir, &format!("{TO_FORMAT_8}{TO_FORMAT_7}"));
 
     let (port, child) = serve_any_port(&dir);
     assert_eq!(column(&dir, kept), before);

@@ -8,6 +8,7 @@ use crate::{
     api::api,
     authority::{
         AccountPermission, Action, Authority, Capture, CommitCheck, Grant, GrantChange, Key,
+        MemberKind,
     },
     capture::{self, RedactionConfig},
     otlp::{self, Limits},
@@ -92,6 +93,10 @@ pub struct App {
     /// One [`App::order_change`] at a time. Apart from `revokes`, so that neither
     /// can use up the other.
     changes: Semaphore,
+    /// One [`App::disable_service_account`] at a time, including its wait for the
+    /// writers, so that repeating it while one is stalled cannot pin the shared blocking
+    /// pool. Apart from `revokes`, so that revoking still works then.
+    disables: Semaphore,
     /// Bounds concurrent `GET /v1/status` snapshots (each uses an independent
     /// read-only connection, never the writer).
     status: Arc<Semaphore>,
@@ -184,6 +189,7 @@ impl App {
             spans_commit: Arc::new(Semaphore::new(cfg.commit_concurrency.max(1))),
             revokes: Arc::new(Semaphore::new(cfg.revoke_concurrency.max(1))),
             changes: Semaphore::new(1),
+            disables: Semaphore::new(1),
             status: Arc::new(Semaphore::new(cfg.status_concurrency.max(1))),
             logs_sink_visibility: cfg.logs_sink_visibility,
             spans_sink_visibility: cfg.spans_sink_visibility,
@@ -281,7 +287,7 @@ impl App {
     /// This blocks its thread for the wait and the transaction: a route must run
     /// it in `spawn_blocking`, never on an async worker.
     ///
-    /// So far only [`Self::change_grants`] makes such a change.
+    /// [`Self::change_grants`] and [`Self::disable_service_account`] make such changes.
     #[doc(hidden)]
     pub fn order_change<T>(
         &self,
@@ -343,6 +349,54 @@ impl App {
             (false, false) => return self.authority.write(apply),
         };
         self.order_change(affects, ORDER_WAIT, apply)
+    }
+
+    /// Disable the service account with public id `account` in the tenant with public id
+    /// `tenant` for good, hold its batches, and return the tenant's policy revision.
+    ///
+    /// The caller needs `disable:service_accounts` on that tenant. It is decided and
+    /// ordered against commits like [`Self::change_grants`], on both signals. Then, with
+    /// the commits released, everything that is still stored for its credentials is held,
+    /// as when each of them is revoked.
+    ///
+    /// `Unavailable` means that it was not disabled, or that it was and a batch may not be
+    /// held yet. Such a batch is not sent either way, because the consumer checks its
+    /// credential first. Repeating the request makes the change or finishes the holds,
+    /// unless the failure has stopped that log. The next start finishes them in any case.
+    ///
+    /// Blocks like [`Self::order_change`], and then for as long as the writers take.
+    pub fn disable_service_account(
+        &self,
+        key: &Key,
+        tenant: &str,
+        account: &str,
+        expected_revision: i64,
+    ) -> Result<i64> {
+        let _permit = self
+            .disables
+            .try_acquire()
+            .map_err(|_| Error::Unavailable)?;
+        let kind = MemberKind::ServiceAccount;
+        let before = self
+            .authority
+            .check_disable(key, tenant, kind, account, expected_revision)?;
+        let done = match before {
+            Some(done) => done,
+            None => self.order_change(Affects::Both, ORDER_WAIT, |db| {
+                Authority::disable(db, key, tenant, kind, account, expected_revision)
+            })?,
+        };
+        // A signal that fails does not keep the other from being held.
+        let mut failed = false;
+        for (tenant, credential) in done.credentials {
+            for log in [&self.logs, &self.spans] {
+                failed |= log.hold_authority(tenant, credential).is_err();
+            }
+        }
+        if failed {
+            return Err(Error::Unavailable);
+        }
+        Ok(done.policy_revision)
     }
 
     /// Revoke a credential across both signals: durably mark it revoked (the
