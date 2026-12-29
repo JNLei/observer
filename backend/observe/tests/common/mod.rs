@@ -232,7 +232,20 @@ pub fn gzip(data: &[u8]) -> Vec<u8> {
 // Provisioning
 // ---------------------------------------------------------------------------
 
-/// Turns a current authority back into format 8: no right to list or disable agents or
+/// Turns a current authority without members back into format 9.
+pub const TO_FORMAT_9: &str = "
+    DROP TABLE member_audit;
+    DROP TABLE members;
+    DELETE FROM sqlite_sequence WHERE name='member_audit';
+    DELETE FROM grants WHERE action='manage';
+    PRAGMA writable_schema=ON;
+    UPDATE sqlite_master SET sql=replace(sql,',
+        ''manage:members''','')
+        WHERE name='grants';
+    PRAGMA writable_schema=RESET;
+    PRAGMA user_version=9;";
+
+/// Turns a format 9 authority back into format 8: no right to list or disable agents or
 /// to disable service accounts, nor room for one, and no record of disabling.
 pub const TO_FORMAT_8: &str = "
     DROP TABLE principal_audit;

@@ -14,7 +14,7 @@ SQLite authority, numeric tenant keys in the ingest logs, and a bootstrap ticket
 
 | | Choice | Implemented |
 | --- | --- | --- |
-| 1 | **Embedded, typed, default-deny grants** in the local service, not an external policy engine | Yes, for the ingest, status, credential, listing, grant, agent and task routes. Environments and any other delegation are later slices |
+| 1 | **Embedded, typed, default-deny grants** in the local service, not an external policy engine | Yes, for the ingest, status, credential, listing, grant, agent, task and member routes. Environments and any other delegation are later slices |
 | 2 | **Immutable internal tenant keys plus opaque public ids.** Names are labels. Principals follow the same rule | Yes |
 | 3 | **Transactional policy revisions, read per operation** | Yes, per tenant. The decision is repeated on current state before each commit |
 | 4 | **Deny when current authority is unavailable.** No cached or stale allowance | Each request and commit reads the local authority and fails if it cannot. No timing guarantee is claimed |
@@ -23,7 +23,8 @@ SQLite authority, numeric tenant keys in the ingest logs, and a bootstrap ticket
 Consequences of 2 for the data model:
 
 - The first owner is an installation-wide human principal that survives owner
-  recovery. Other humans are not modelled yet.
+  recovery. Every other human is a member of exactly one tenant, for good. Only the
+  owner is installation-wide, so a member's tenant is kept beside the principal.
 - A service account belongs to exactly one tenant. Credentials act for it, so
   rotating a credential does not change who acted.
 - An agent also belongs to exactly one tenant. Names are unique per tenant and kind,
@@ -106,6 +107,20 @@ Consequences of 1 and 3:
   needs the writers that the change keeps out. Until it is done, the consumer's check of
   the credential keeps the batches from being sent; repeating the request or a restart
   completes it.
+- Managing members is one right (owner decision, 2026-12-29). Only the local operator can
+  give it to the owner, one tenant at a time; new tenants do not bring it.
+- A new member holds nothing and can be granted status reads only. Management and
+  delegation stay with the owner.
+- **The owner has custody of member tokens** (owner decision, 2026-12-29): it receives each
+  one when it is issued or replaced, and can use it as the member. Nothing shows which of
+  the two did. Attributing reads to a human needs a sign-in the owner cannot see, which is
+  a later decision.
+- A member has one token, stored as a digest. Replacing it ends the old one at once,
+  unlike the rotation of credentials: a member has no stored batches to protect.
+- Revoking a member is one-way, like disabling, and removes the digest. Rules in the
+  database keep a membership from being moved, deleted or reopened. Creating, replacing
+  and revoking are audited in the same transaction.
+- Member changes are not ordered against commits, because no commit rests on a member.
 - Older binaries cannot enforce this, so the upgraded format deliberately stops
   them. There is no rollback in place.
 
@@ -133,6 +148,8 @@ engine would add a component without removing one.
 
 ## Still open
 
+- Any other right for members, several tenants for one human, a sign-in or a token that
+  the owner does not see, and whether member tokens expire.
 - Who else may delegate or hold `revoke:tasks`, any scope but status, onward
   delegation, and agents that run without a human's task.
 - Listing tasks, enabling or deleting principals, disabling the owner, and withdrawing an
@@ -155,6 +172,6 @@ Storage engines stay with G2 ([ADR-025](ADR-025-g2-engine-decision.md)).
 
 `backend/observe/tests/bootstrap.rs`, `principals.rs`, `authorization.rs`,
 `discovery.rs`, `service_accounts.rs`, `rotation.rs`, `commit_order.rs`,
-`grant_changes.rs`, `policy_api.rs`, `agents.rs`, `agent_tasks.rs`, `lifecycle.rs` and
-`acceptance.rs`. The owner has accepted TEST-053. TEST-005 and TEST-006 are not complete;
+`grant_changes.rs`, `policy_api.rs`, `agents.rs`, `agent_tasks.rs`, `lifecycle.rs`,
+`members.rs` and `acceptance.rs`. The owner has accepted TEST-053. TEST-005 and TEST-006 are not complete;
 see [what the acceptance flow shows](../implementation/otlp-intake.md#m3-acceptance-flow).

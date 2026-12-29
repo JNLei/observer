@@ -378,7 +378,7 @@ fn existing_tenants_need_the_operator() {
     crash(child);
     sql(
         &dir,
-        &format!("{TO_FORMAT_8}{TO_FORMAT_7}{TO_FORMAT_5}{TO_FORMAT_3}"),
+        &format!("{TO_FORMAT_9}{TO_FORMAT_8}{TO_FORMAT_7}{TO_FORMAT_5}{TO_FORMAT_3}"),
     );
     let rows = "SELECT id||' '||principal_id||' '||COALESCE(tenant_id,'-')||action||resource
         FROM grants UNION ALL SELECT 'tenant '||id||' '||policy_version FROM tenants ORDER BY 1";
@@ -394,7 +394,7 @@ fn existing_tenants_need_the_operator() {
     drop(lock);
 
     let (port, child) = serve_any_port(&dir);
-    assert_eq!(column(&dir, version), ["9"]);
+    assert_eq!(column(&dir, version), ["10"]);
     assert_eq!(column(&dir, rows), before);
     assert_eq!(audit(&dir), Vec::<String>::new());
     let mine = path(&alpha, &account(&dir, "alpha", "svc"));

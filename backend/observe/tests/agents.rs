@@ -362,7 +362,10 @@ fn upgrading_keeps_every_row_and_rule() {
          UPDATE sqlite_sequence SET seq=3000 WHERE name='grant_audit';",
     );
     let current = schema(&dir);
-    sql(&dir, &format!("{TO_FORMAT_8}{TO_FORMAT_7}{TO_FORMAT_5}"));
+    sql(
+        &dir,
+        &format!("{TO_FORMAT_9}{TO_FORMAT_8}{TO_FORMAT_7}{TO_FORMAT_5}"),
+    );
     assert_eq!(version(&dir), "5");
     let highest = "SELECT name||' '||seq FROM sqlite_sequence
         WHERE name IN ('principals','grants','grant_audit') ORDER BY seq";
@@ -403,7 +406,7 @@ fn upgrading_keeps_every_row_and_rule() {
 
     for _ in 0..2 {
         assert!(observe("init", &dir));
-        assert_eq!(version(&dir), "9");
+        assert_eq!(version(&dir), "10");
         assert_eq!(rows(&dir), before);
         assert_eq!(column(&dir, highest), kept);
         assert_eq!(schema(&dir), current);
@@ -461,7 +464,10 @@ fn upgrading_many_principals_takes_no_quadratic_time() {
     let (_, child, ..) = start_full(&dir, "full");
     crash(child);
     let current = schema(&dir);
-    sql(&dir, &format!("{TO_FORMAT_8}{TO_FORMAT_7}{TO_FORMAT_5}"));
+    sql(
+        &dir,
+        &format!("{TO_FORMAT_9}{TO_FORMAT_8}{TO_FORMAT_7}{TO_FORMAT_5}"),
+    );
     sql(
         &dir,
         "BEGIN;
@@ -485,7 +491,7 @@ fn upgrading_many_principals_takes_no_quadratic_time() {
     assert!(observe("init", &dir));
     let took = start.elapsed();
     eprintln!("upgraded 20000 principals in {took:?}");
-    assert_eq!(version(&dir), "9");
+    assert_eq!(version(&dir), "10");
     assert!(rows(&dir) == before, "a row changed");
     assert_eq!(schema(&dir), current, "nothing temporary is left");
     assert!(took < std::time::Duration::from_secs(5), "{took:?}");
@@ -505,7 +511,7 @@ fn an_unreleased_format_upgrades_too() {
     let current = schema(&dir);
     sql(
         &dir,
-        &format!("{TO_FORMAT_8}{TO_FORMAT_7}{}", to_format_6()),
+        &format!("{TO_FORMAT_9}{TO_FORMAT_8}{TO_FORMAT_7}{}", to_format_6()),
     );
     assert_eq!(version(&dir), "6");
     let before = rows(&dir);
@@ -517,7 +523,7 @@ fn an_unreleased_format_upgrades_too() {
     assert_eq!(rows(&dir), before);
 
     let (port, _child) = serve_any_port(&dir);
-    assert_eq!(version(&dir), "9");
+    assert_eq!(version(&dir), "10");
     assert_eq!((rows(&dir), schema(&dir)), (before, current));
     assert_eq!(agent(&dir, &old), [format!("{alpha} svc 0")]);
     assert_eq!(uses(port, &cred), [200, 200, 200]);

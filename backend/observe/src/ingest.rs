@@ -8,7 +8,7 @@ use crate::{
     api::api,
     authority::{
         AccountPermission, Action, Authority, Capture, CommitCheck, Grant, GrantChange, Key,
-        MemberKind,
+        PrincipalKind,
     },
     capture::{self, RedactionConfig},
     otlp::{self, Limits},
@@ -376,7 +376,7 @@ impl App {
             .disables
             .try_acquire()
             .map_err(|_| Error::Unavailable)?;
-        let kind = MemberKind::ServiceAccount;
+        let kind = PrincipalKind::ServiceAccount;
         let before = self
             .authority
             .check_disable(key, tenant, kind, account, expected_revision)?;

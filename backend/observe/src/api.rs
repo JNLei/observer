@@ -1,6 +1,6 @@
 //! Authority management API (bootstrap, tenants, credentials, revocation, listing
 //! of tenants, service accounts and agents, service-account grants, agents' tasks, and
-//! disabling).
+//! disabling; members with their grants and tokens).
 //!
 //! Port of the v0.3 management endpoints only; the Evidence/query/delivery API
 //! is out of scope for I3a. All writes go through `spawn_blocking` because they
@@ -8,8 +8,8 @@
 
 use crate::{
     authority::{
-        public_id_ok, AgentConfig, Authority, CredentialConfig, DisableConfig, GrantChange,
-        MemberKind, ServiceAccountConfig, TaskConfig, TenantConfig,
+        public_id_ok, AgentConfig, AtRevision, Authority, CredentialConfig, GrantChange,
+        MemberConfig, PrincipalKind, ServiceAccountConfig, TaskConfig, TenantConfig,
     },
     ingest::{self, json_reply, reply, App, JSON},
     Error, Result,
@@ -59,6 +59,17 @@ async fn read<T: Send + 'static>(
     .map_err(|_| Error::Internal)?
 }
 
+/// Run a change to its end, even if the caller leaves.
+async fn write<T: Send + 'static>(
+    app: &App,
+    f: impl FnOnce(&Authority) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let authority = app.authority().clone();
+    tokio::task::spawn_blocking(move || f(&authority))
+        .await
+        .map_err(|_| Error::Internal)?
+}
+
 /// A page that cannot name what follows it is refused, not passed off as the last.
 fn page_reply(body: Value, next: Option<String>) -> Result<Reply> {
     let mut reply = json_reply(200, body);
@@ -74,6 +85,62 @@ fn disabled_reply(revision: i64) -> Reply {
         200,
         json!({"policy_revision": revision, "state": "disabled"}),
     )
+}
+
+/// The routes below `members` of one tenant.
+async fn members(
+    app: &App,
+    req: Request<Incoming>,
+    key: crate::Key,
+    method: Method,
+    tenant: String,
+    rest: &[String],
+) -> Result<Reply> {
+    let rest: Vec<_> = rest.iter().map(String::as_str).collect();
+    let member = rest.first().map(|id| id.to_string()).unwrap_or_default();
+    match (method, rest.as_slice()) {
+        (Method::GET, []) => {
+            let after = position(req.headers())?;
+            let (revision, page) = read(app, move |a| a.members(&key, &tenant, &after)).await?;
+            let body = json!({"policy_revision": revision, "members": page.items});
+            page_reply(body, page.next)
+        }
+        (Method::POST, []) => {
+            let spec: MemberConfig = ingest::json_body(req).await?;
+            let created = write(app, move |a| a.create_member(&key, &tenant, spec)).await?;
+            Ok(json_reply(201, json!(created)))
+        }
+        (Method::GET, [_, "grants"]) => {
+            let held = read(app, move |a| a.member_grants(&key, &tenant, &member)).await?;
+            Ok(json_reply(200, json!(held)))
+        }
+        (Method::POST, [_, "grants"]) => {
+            let change: GrantChange = ingest::json_body(req).await?;
+            let revision = write(app, move |a| {
+                a.change_member_grants(&key, &tenant, &member, &change)
+            })
+            .await?;
+            Ok(json_reply(200, json!({"policy_revision": revision})))
+        }
+        (Method::POST, [_, "replace-token"]) => {
+            let at: AtRevision = ingest::json_body(req).await?;
+            let replaced = write(app, move |a| {
+                a.replace_member_token(&key, &tenant, &member, at.expected_revision)
+            })
+            .await?;
+            Ok(json_reply(201, json!(replaced)))
+        }
+        (Method::POST, [_, "revoke"]) => {
+            let at: AtRevision = ingest::json_body(req).await?;
+            let revision = write(app, move |a| {
+                a.revoke_member(&key, &tenant, &member, at.expected_revision)
+            })
+            .await?;
+            let body = json!({"policy_revision": revision, "state": "revoked"});
+            Ok(json_reply(200, body))
+        }
+        _ => Err(Error::Missing),
+    }
 }
 
 pub(crate) async fn api(app: Arc<App>, req: Request<Incoming>, _started: Instant) -> Result<Reply> {
@@ -98,7 +165,7 @@ pub(crate) async fn api(app: Arc<App>, req: Request<Incoming>, _started: Instant
             let after = position(req.headers())?;
             let tenant = (*tenant).to_string();
             let (revision, page) = read(&app, move |authority| {
-                authority.members(&key, &tenant, MemberKind::ServiceAccount, &after)
+                authority.tenant_principals(&key, &tenant, PrincipalKind::ServiceAccount, &after)
             })
             .await?;
             page_reply(
@@ -147,7 +214,7 @@ pub(crate) async fn api(app: Arc<App>, req: Request<Incoming>, _started: Instant
             &Method::POST,
             ["api", "v1", "tenant-ids", tenant, "service-accounts", account, "disable"],
         ) => {
-            let spec: DisableConfig = ingest::json_body(req).await?;
+            let spec: AtRevision = ingest::json_body(req).await?;
             let (tenant, account) = ((*tenant).to_string(), (*account).to_string());
             let app2 = app.clone();
             // Runs to its end even if the caller leaves.
@@ -162,7 +229,7 @@ pub(crate) async fn api(app: Arc<App>, req: Request<Incoming>, _started: Instant
             let after = position(req.headers())?;
             let tenant = (*tenant).to_string();
             let (revision, page) = read(&app, move |authority| {
-                authority.members(&key, &tenant, MemberKind::Agent, &after)
+                authority.tenant_principals(&key, &tenant, PrincipalKind::Agent, &after)
             })
             .await?;
             page_reply(
@@ -171,7 +238,7 @@ pub(crate) async fn api(app: Arc<App>, req: Request<Incoming>, _started: Instant
             )
         }
         (&Method::POST, ["api", "v1", "tenant-ids", tenant, "agents", agent, "disable"]) => {
-            let spec: DisableConfig = ingest::json_body(req).await?;
+            let spec: AtRevision = ingest::json_body(req).await?;
             let (tenant, agent) = ((*tenant).to_string(), (*agent).to_string());
             let authority = app.authority().clone();
             let revision = tokio::task::spawn_blocking(move || {
@@ -180,6 +247,11 @@ pub(crate) async fn api(app: Arc<App>, req: Request<Incoming>, _started: Instant
             .await
             .map_err(|_| Error::Internal)??;
             Ok(disabled_reply(revision))
+        }
+        (method, ["api", "v1", "tenant-ids", tenant, "members", rest @ ..]) => {
+            let (method, tenant) = (method.clone(), (*tenant).to_string());
+            let rest: Vec<_> = rest.iter().map(|part| part.to_string()).collect();
+            members(&app, req, key, method, tenant, &rest).await
         }
         (&Method::POST, ["api", "v1", "tenant-ids", tenant, "agents"]) => {
             let spec: AgentConfig = ingest::json_body(req).await?;
@@ -259,7 +331,7 @@ pub(crate) async fn api(app: Arc<App>, req: Request<Incoming>, _started: Instant
             // or not) is refused 503 when the bound is saturated, so it can
             // never exhaust the blocking pool. Default-deny authorization still
             // applies: the tenant comes only from the active credential's
-            // grant or the agent's task, never from a parameter.
+            // grant, the membership or the agent's task, never from a parameter.
             let permit = app
                 .status_permits()
                 .clone()

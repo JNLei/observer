@@ -192,7 +192,10 @@ and spending) is an entry condition for P7. See the
   [agents and their tasks](otlp-intake.md#agents-and-their-tasks-m3-slice-8): short-lived,
   audited delegation of status reads, and is merged (PR #60). Slice 9 adds
   [listing agents and disabling principals](otlp-intake.md#listing-agents-and-disabling-principals-m3-slice-9),
-  each allowed by the operator per tenant. The owner has accepted TEST-053. The slices
+  each allowed by the operator per tenant, and is merged (PR #66). Slice 10 adds
+  [members](otlp-intake.md#members-m3-slice-10): humans of one tenant who can be granted
+  status reads, managed by the owner where the operator allows it. The owner has accepted
+  TEST-053. The slices
   work toward TEST-005 and TEST-006; neither is complete. An
   [acceptance flow](otlp-intake.md#m3-acceptance-flow) through commands and API alone
   records what is shown and what is open. Any other delegation, environments, the rest
