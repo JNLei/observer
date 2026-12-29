@@ -23,6 +23,9 @@ VictoriaTraces authenticates nobody); any performance ranking.
 evidence pack stand. In particular F4 (a durability bar before selection) is not
 met by this run: a killed process keeps the operating system's cache.
 
+The follow-on [durability and license decision brief](p2-durability-license.md)
+puts the open choices to the owner.
+
 ## Result of the run
 
 | Arm | Rounds recovered | Kills | Rows acknowledged / verified | Trace / ID reads | Write call ms, min / median / max | Kill to ready ms, median |
