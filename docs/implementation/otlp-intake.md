@@ -285,13 +285,14 @@ current routes still address tenants by it and it stays unique.
 | Principal | Scope | Created by |
 | --- | --- | --- |
 | Human, the first owner | Installation | The first successful bootstrap, in the same transaction that consumes the ticket. Recovery replaces its token, not the principal |
+| Human, a member | One tenant, for good | [Its own route](#members-m3-slice-10) |
 | Service account | One tenant | [Its own route](#creating-service-accounts-and-rotating-credentials-m3-slice-5), or the first credential issued for a `service` in that tenant. Later credentials for the same tenant and service share it |
 | Agent | One tenant | [Its own route](#agents-and-their-tasks-m3-slice-8) |
 
 Replies gain fields and lose none: bootstrap and credential issue return
 `principal`, tenant creation returns `id`.
 
-Limits: there is no route to rename or disable principals.
+Limits: there is no route to rename or delete principals.
 
 ## Authorization (M3 slice 3, ADR-026)
 
@@ -301,18 +302,21 @@ and one kind of resource. Without it the request is refused.
 | Grant | Tenant | Held by |
 | --- | --- | --- |
 | ingest logs, ingest spans | Its own | A service account, from its first credential or an explicit [change](#changing-a-service-accounts-grants-m3-slice-7) |
-| read status | Its own | A service account, likewise. The first credential brings it without being asked. An agent, from its creation, usable only through a [task](#agents-and-their-tasks-m3-slice-8) |
+| read status | Its own | A service account, likewise. The first credential brings it without being asked. An agent, from its creation, usable only through a [task](#agents-and-their-tasks-m3-slice-8). A [member](#members-m3-slice-10), only by an explicit change |
 | issue, revoke credentials | Each tenant separately | The owner who created the tenant |
 | create tenants | Installation | The first owner |
 | discover tenant, discover service accounts | Each tenant separately | The owner who created the tenant; see [listing](#listing-tenants-and-service-accounts-m3-slice-4) |
 | change grants | Each tenant separately | The owner who created the tenant; on older tenants, only after the [operator command](#changing-a-service-accounts-grants-m3-slice-7) |
 | create agents, delegate status, and read status to delegate it | Each tenant separately | The owner, only after an [operator command](#agents-and-their-tasks-m3-slice-8) |
+| discover agents, disable agents, disable service accounts | Each tenant separately | The owner, only after an [operator command](#listing-agents-and-disabling-principals-m3-slice-9) for each |
+| manage members | Each tenant separately | The owner, only after an [operator command](#members-m3-slice-10) |
 | revoke tasks | Each tenant separately | Nobody yet; whoever delegated a task needs no grant to end it |
 
 - **Credential scope.** A credential can use only the permissions it was issued
   with, even if its service account holds more through another credential.
 - **No owner bypass.** The owner token cannot ingest or read status, and manages
-  a tenant only through that tenant's grants.
+  a tenant only through that tenant's grants. An owner who may manage members can still
+  read status [as one of them](#members-m3-slice-10).
 - **No existence leaks.** A caller that is not the owner gets the same `403`
   whether or not the tenant or credential exists. An owner without the grant gets
   the same `404` as for a missing tenant.
@@ -322,7 +326,7 @@ and one kind of resource. Without it the request is refused.
   policy that changed in between, because the payload was prepared under the old
   one.
 - **Policy revision.** Each tenant's `policy_version` advances in the same
-  transaction as any change to its credentials, grants, service accounts or
+  transaction as any change to its credentials, grants, service accounts, members or
   capture policy, and never moves back. Each batch records the one it was
   authorized under. An unrelated change does not refuse a batch in progress.
 - **Unreadable authority.** Ingest and status return `503` and store nothing.
@@ -333,7 +337,7 @@ and one kind of resource. Without it the request is refused.
   already accepted under it.
 
 Limits: grants bind kinds of resource, not single credentials. No route
-yet disables a principal, changes the owner's grants or changes the capture policy;
+yet disables the owner, changes the owner's grants or changes the capture policy;
 the rules for those states are enforced and tested on the database directly. Environments
 are not modelled, and delegation covers only an agent's
 [status reads](#agents-and-their-tasks-m3-slice-8).
@@ -565,6 +569,10 @@ it.
 [list agents and disable principals](#listing-agents-and-disabling-principals-m3-slice-9)
 and for their audit. It gives nobody a right and changes no id, state or revision. It ends
 every agent task. Binaries up to format 8 refuse it.
+
+**Format 10** adds [members](#members-m3-slice-10) and their audit, and makes room for the
+right to manage them. It gives nobody a right and changes no id, state or revision. It
+ends every agent task. Binaries up to format 9 refuse it.
 
 ## Admission order (spec §27.2)
 
@@ -1026,6 +1034,85 @@ Limits: the owner cannot be disabled here. One service account is disabled at a 
 the holds take two writes per credential it ever had, which the request waits for; if the
 client leaves, they still finish.
 
+## Members (M3 slice 10)
+
+A member is a human other than the first owner. It belongs to **one tenant, for good**, and
+can do **one thing, if granted: read that tenant's `GET /v1/status`**. It cannot send or
+query telemetry, manage anything or delegate to an agent.
+
+**The local operator allows this per tenant.** Nothing else gives the owner the right to
+manage members, neither creating a tenant nor an upgrade:
+
+```
+$ observer-observe allow-member-management STATE_DIR TENANT_ID
+ALLOWED
+```
+
+> **The owner can act as any member.** The owner's client receives each member's token when
+> it is issued or replaced, hands it to the human, and can use it itself. The owner can
+> also replace a token or grant the status right at any time. A use of the token does not
+> show who used it, and status reads are not recorded. So a member's reads are no evidence
+> that this human made them. Allow this only where that is acceptable.
+
+The command works like [`allow-grant-changes`](#changing-a-service-accounts-grants-m3-slice-7)
+and cannot be taken back. All routes are below `/api/v1/tenant-ids/{tenant}/members` and
+take the owner token:
+
+| Request | Body | Reply |
+| --- | --- | --- |
+| `GET …/members` | | `200 {"policy_revision", "members": [{"id", "name", "state"}]}`, in pages as for [service accounts](#listing-tenants-and-service-accounts-m3-slice-4) |
+| `POST …/members` | `{"name", "expected_revision"}` | `201 {"id", "name", "state", "policy_revision", "token"}` |
+| `GET …/members/{member}/grants` | | `200 {"policy_revision", "state", "grants"}` |
+| `POST …/members/{member}/grants` | `{"expected_revision", "add", "remove"}`, only with `read_status` | `200 {"policy_revision"}` |
+| `POST …/members/{member}/replace-token` | `{"expected_revision"}` | `201 {"token", "policy_revision"}` |
+| `POST …/members/{member}/revoke` | `{"expected_revision"}` | `200 {"policy_revision", "state": "revoked"}` |
+
+- **A new member has no grant.** Its token gets `403` on status until `read_status` is
+  added, and again once it is removed.
+- **The token** is random and appears only in the two `201` replies. Only its SHA-256 is
+  stored. It does not expire.
+- **Replacing** ends the old token in the same transaction. The grant stays.
+- **Revoking is permanent.** The token is dead and there is no new one, also after a
+  restart or [owner recovery](#first-owner-bootstrap-and-recovery-m3-slice-1-spec-26-s12).
+  The name stays taken. The same person can only be added as a new member under another
+  name, without the old grant. Restoring an older backup does bring the access back, as
+  for [everything else](#authority-upgrade-and-rollback).
+- **Status** decides as for a service account: active member, current token and grant,
+  before the logs are read and again before the result is released. A replaced or
+  revoked token gets `401`, a withdrawn grant `403`.
+- **Owner recovery does not end member tokens.** If the owner token was stolen, also
+  replace the token of every member, or revoke the member.
+
+**After a lost reply,** list the members first. If a create went through, the member is
+there but its token is lost: replace it. If a replacement went through, the old token is
+dead: replace it again at the current revision. A revoke can simply be repeated: with any
+`expected_revision` it returns `200` and changes and records nothing.
+
+**Audit.** `member_audit` records each create, replacement and revoke in the transaction
+that makes it, with time, actor, member and resulting revision, and without names or
+tokens. Grants are recorded in [`grant_audit`](#changing-a-service-accounts-grants-m3-slice-7).
+If a change cannot be recorded, it is not made. There is no route for either:
+
+```
+$ sqlite3 -readonly STATE_DIR/authority.sqlite "SELECT a.at_ns, a.event,
+    b.public_id AS actor, t.public_id AS tenant, p.public_id AS member, a.policy_revision
+  FROM member_audit a JOIN members m ON m.principal_id=a.member_id
+  JOIN tenants t ON t.id=m.tenant_id JOIN principals p ON p.id=a.member_id
+  JOIN principals b ON b.id=a.actor_id ORDER BY a.id"
+```
+
+| Reply | When |
+| --- | --- |
+| `400` | Malformed body, name or continuation, unknown field, or a grant other than `read_status` |
+| `401` | No bearer, or a malformed one |
+| `403` | The bearer is not the current owner token, or the owner is disabled |
+| `404` | No such tenant or member, it belongs to another tenant or is another kind of principal, or the operator has not allowed it. All are identical |
+| `409` | Stale revision, name taken, or the member is revoked and the request is not a revoke |
+| `503` + `Retry-After` | The authority is unavailable or too many reads are in progress |
+
+Limits: a member has one tenant and one token. It cannot choose or replace the token
+itself, and there is no sign-in.
+
 ## Revocation
 
 `revoke` sets `revoked_ns` (never deletes, idempotent: a retried revoke never
@@ -1123,6 +1210,11 @@ host fault injection, disk fill, real data or untrusted network exposure.
   stalled signal, failed holds repaired by repeating or restarting, queued batches never
   sent, and the upgrade from format 8. Unit tests in `authority.rs` disable, revoke or
   withdraw while status is read.
+- `members.rs` — members of a tenant: the opt-in, pages, refusal before and after the
+  grant, replacement, revoking across restart, `init` and recovery, identical refusals,
+  stale and repeated requests, audit records and their atomicity, tokens in no file or
+  output, access lost while status is read (needs `failpoints`; also a unit test in
+  `authority.rs`), and the upgrade from format 9.
 - `intake.rs` — TEST-030 response meanings, unauthorized never stored,
   TEST-043 tenant-from-authority (not client attributes), partial success, JSON
   path.
@@ -1175,18 +1267,18 @@ additionally account for I2's separate maintenance syncs. Records for TEST-056,
 
 `acceptance.rs` never opens the database, and takes ids and policy revisions from
 replies, so it shows that this much can be managed without a UI or a manual edit. It
-is two sequential flows, the second for disabling principals, each with one server at a
-time: another starts after the first was killed. The owner has accepted TEST-053. **It does
+is three sequential flows, the second for disabling principals and the third for members,
+each with one server at a time: another starts after the first was killed. The owner has accepted TEST-053. **It does
 not complete TEST-005 or TEST-006.**
 
 | Test | Shown by the flow | Still open |
 | --- | --- | --- |
 | TEST-053, first authority from clean storage | `init` on nothing; a wrong ticket is refused; one owner per ticket, also after a restart; recovery beside a running server ends the old token and every task, and keeps tenants, accounts and rights | Expiry, the audit, races, crashes and repeated `init` are in `bootstrap.rs` and unit tests, which also use the database. A reboot was not tested, and the audit can only be read with `sqlite3` |
-| TEST-005, same authorization for each kind of principal | The owner, a service account and an agent each do only what they were granted: the owner cannot ingest or read status, a service account lacks what it was not given, and an agent reads status through a task and nothing else | Status is the only action that two kinds of principal share. There is one human, and no environments. A disabled agent or service account can do nothing more, also after a restart and recovery. Rights withdrawn from the owner or an agent, and a disabled owner, are tested only by editing the database |
-| TEST-006, tenant isolation | Status shows each caller only its own tenant. For the owner, a tenant without the opt-in, and another tenant's account, credential, agent or task, get the same `404` as one that does not exist | The identical `404` is shown for the owner only: a service account or task gets `403` on every management route, before anything is looked up. No principal but the owner can address another tenant. There is no telemetry query and no reference to fetch yet. Only status and body are compared, not timing |
+| TEST-005, same authorization for each kind of principal | The owner, a service account and an agent each do only what they were granted: the owner cannot ingest or read status, a service account lacks what it was not given, and an agent reads status through a task and nothing else | Status is the only action that kinds of principal share: a member, a service account and an agent are each refused and allowed it alike. There are no environments. A revoked member and a disabled agent or service account can do nothing more, also after a restart and recovery. The owner can use a member's token, so the flow does not tell humans apart. Rights withdrawn from the owner or an agent, and a disabled owner, are tested only by editing the database |
+| TEST-006, tenant isolation | Status shows each caller only its own tenant. For the owner, a tenant without the opt-in, and another tenant's account, credential, agent, task or member, get the same `404` as one that does not exist | The identical `404` is shown for the owner only: a service account, member or task gets `403` on every management route, before anything is looked up. No principal but the owner can address another tenant. There is no telemetry query and no reference to fetch yet. Only status and body are compared, not timing |
 
 **No public way yet** to enable or delete a principal, disable the owner, list credentials or tasks, withdraw an operator opt-in, let anyone but its issuer end a
-task, or read the audit other than with `sqlite3`. Credentials are still issued and
+task, let a member replace its own token, or read the audit other than with `sqlite3`. Credentials are still issued and
 revoked by tenant name. The flow does without these.
 
 ## No claims

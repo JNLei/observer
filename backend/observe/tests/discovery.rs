@@ -488,7 +488,7 @@ fn upgrade_adds_discovery_only_where_management_remains() {
     sql(
         &dir,
         &format!(
-            "{TO_FORMAT_8}{TO_FORMAT_7}{TO_FORMAT_5}{TO_FORMAT_2}
+            "{TO_FORMAT_9}{TO_FORMAT_8}{TO_FORMAT_7}{TO_FORMAT_5}{TO_FORMAT_2}
              DELETE FROM grants WHERE action='issue' AND {};
              DELETE FROM grants WHERE action='revoke' AND {};
              DELETE FROM grants WHERE resource='credentials' AND {};",
@@ -518,7 +518,7 @@ fn upgrade_adds_discovery_only_where_management_remains() {
     assert_eq!(version(&dir), 2);
 
     let (port, child) = serve_any_port(&dir);
-    assert_eq!(version(&dir), 9);
+    assert_eq!(version(&dir), 10);
     assert_eq!([kept, identities].map(|q| column(&dir, q)), before);
     let number = |line: &String| line.split(' ').nth(1).unwrap().parse::<i64>().unwrap();
     for (old, new) in old_revisions.iter().zip(column(&dir, revisions)) {

@@ -412,6 +412,106 @@ fn principals_are_disabled_through_commands_and_api_alone() {
     check(api, &owner, false);
 }
 
+/// One decision for a human, a service account and an agent: each reads its tenant's
+/// status while it is granted that, and the owner manages all three with the same kind
+/// of requests. A member's access ends for good, also across a restart and a recovery.
+#[test]
+fn humans_services_and_agents_are_authorized_alike_through_commands_and_api_alone() {
+    let root = TempDir::new();
+    let dir = root.0.join("state");
+    run_init(&dir);
+    let (port, mut child) = serve_any_port(&dir);
+    let api = Api(port);
+    let owner = field(&api.bootstrap(&ticket(&dir)), "token");
+    let [alpha, bravo] = ["alpha", "bravo"]
+        .map(|name| field(&api.post(TENANTS, json!({"tenant": name}), &owner), "id"));
+    let base = |tenant: &str| format!("/api/v1/tenant-ids/{tenant}");
+    let members = |tenant: &str| format!("{}/members", base(tenant));
+    let create = |tenant: &str, name: &str| {
+        let now = api.revision(&owner, tenant);
+        let body = json!({"name": name, "expected_revision": now});
+        api.post(&members(tenant), body, &owner)
+    };
+    let missing = seen(create(&alpha, "ann"));
+    assert_eq!(missing.0, 404);
+    assert_eq!(seen(api.get(&members(NOTHING), &owner)), missing);
+    let allowed = (true, "ALLOWED".to_string());
+    assert_eq!(allow(&dir, "member-management", &alpha), allowed);
+    assert_eq!(seen(create(&bravo, "ann")), missing);
+
+    // Three principals of alpha. Each is refused until it holds the grant.
+    let ann = create(&alpha, "ann");
+    let (ann, human) = (field(&ann, "id"), field(&ann, "token"));
+    let wanted = json!({"service": "api", "permissions": ["ingest_logs"]});
+    let issued = api.post(&format!("{TENANTS}/alpha/credentials"), wanted, &owner);
+    let (account, service) = (field(&issued, "principal"), field(&issued, "token"));
+    assert!(allow_agent_tasks(&dir, &alpha).0);
+    let now = api.revision(&owner, &alpha);
+    let agent = field(&create_agent_at(api, &owner, &alpha, now), "id");
+    let (task_path, task) = api.task(&owner, &alpha, &agent);
+    let right = |path: &str, change: &str| {
+        let now = api.revision(&owner, &alpha);
+        let body = json!({"expected_revision": now, change: ["read_status"]});
+        assert_eq!(api.post(path, body, &owner).status, 200);
+    };
+    let of_ann = format!("{}/{ann}/grants", members(&alpha));
+    let of_api = format!("{}/service-accounts/{account}/grants", base(&alpha));
+    let status = |token: &str| seen(api.get("/v1/status", token));
+    right(&of_api, "remove");
+    let denied = status(&human);
+    assert_eq!(denied.0, 403);
+    assert_eq!(status(&service), denied);
+    right(&of_ann, "add");
+    right(&of_api, "add");
+    let tenant = api.status(&task);
+    assert_eq!([&human, &service].map(|t| api.status(t)), [tenant; 2]);
+    // Taking it from one leaves the others, and taking it from all makes them equal.
+    right(&of_ann, "remove");
+    assert_eq!(status(&human), denied);
+    assert_eq!([&task, &service].map(|t| api.status(t)), [tenant; 2]);
+    right(&of_ann, "add");
+    assert_eq!(api.delete(&task_path, &owner).status, 204);
+    let unknown = status(&"0".repeat(64));
+    assert_eq!(unknown.0, 401);
+    assert_eq!(status(&task), unknown);
+
+    // A new token replaces the old one, and revoking ends both.
+    let on_ann = |api: Api, owner: &str, what: &str, now: i64| {
+        let path = format!("{}/{ann}/{what}", members(&alpha));
+        api.post(&path, json!({"expected_revision": now}), owner)
+    };
+    let now = api.revision(&owner, &alpha);
+    let second = field(&on_ann(api, &owner, "replace-token", now), "token");
+    assert_eq!(on_ann(api, &owner, "replace-token", now).status, 409);
+    assert_eq!(status(&human), unknown);
+    assert_eq!(api.uses(&second), [401, 401, 200]);
+    assert_eq!(on_ann(api, &owner, "revoke", now).status, 409);
+    assert_eq!(on_ann(api, &owner, "revoke", now + 1).status, 200);
+    let check = |api: Api, owner: &str| {
+        for ended in [&human, &second] {
+            assert_eq!(api.uses(ended), [401, 401, 401]);
+        }
+        assert_eq!(on_ann(api, owner, "revoke", now).status, 200);
+        assert_eq!(on_ann(api, owner, "replace-token", now + 2).status, 409);
+        let v = json_value(&api.get(&members(&alpha), owner));
+        let entry = json!([{"id": ann, "name": "ann", "state": "revoked"}]);
+        assert_eq!(v["members"], entry);
+        assert_eq!(v["policy_revision"], now + 2);
+        assert_eq!(api.uses(&service), [200, 403, 200]);
+    };
+    check(api, &owner);
+    assert_eq!(create(&alpha, "ann").status, 409);
+
+    child.kill();
+    child.wait();
+    let (port, _child) = serve_any_port(&dir);
+    let api = Api(port);
+    check(api, &owner);
+    recover(&dir);
+    let owner = field(&api.bootstrap(&ticket(&dir)), "token");
+    check(api, &owner);
+}
+
 /// Create the agent `triage` at `revision`.
 fn create_agent_at(api: Api, token: &str, tenant: &str, revision: i64) -> Response {
     let path = format!("/api/v1/tenant-ids/{tenant}/agents");

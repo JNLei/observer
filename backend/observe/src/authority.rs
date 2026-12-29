@@ -16,8 +16,9 @@
 //! Identity model (M3, ADR-026): tenants and principals have an immutable
 //! numeric key, a random opaque public id and a name that is only a label.
 //! Numeric tenant keys scope the ingest logs and never change. A principal is
-//! an installation-wide human (so far only the first owner), or a service account
-//! or agent belonging to one tenant; every credential acts for a service account.
+//! an installation-wide human, the first owner; a member, which is a human belonging
+//! to one tenant for good; or a service account or agent belonging to one tenant. Every
+//! credential acts for a service account, and a member has one token of its own.
 //! An agent has no credential of its own. It acts only through a task token, which
 //! a human delegates to it for minutes and which can only read its tenant's status.
 //!
@@ -136,6 +137,8 @@ pub(crate) enum Permission {
     DiscoverAgents,
     DisableAgents,
     DisableServiceAccounts,
+    /// List and create members, change their grants, replace their tokens and revoke them.
+    ManageMembers,
 }
 
 impl Permission {
@@ -157,7 +160,17 @@ impl Permission {
             Self::DiscoverAgents => ("discover", "agents"),
             Self::DisableAgents => ("disable", "agents"),
             Self::DisableServiceAccounts => ("disable", "service_accounts"),
+            Self::ManageMembers => ("manage", "members"),
         }
+    }
+
+    /// SQL: whether principal row `p` holds this permission on tenant row `t`.
+    fn held_sql(self) -> String {
+        let (action, resource) = self.parts();
+        format!(
+            "EXISTS(SELECT 1 FROM grants g WHERE g.principal_id=p.id
+                AND g.tenant_id=t.id AND g.action='{action}' AND g.resource='{resource}')"
+        )
     }
 
     /// SQL: whether [`ACTIVE_CREDENTIAL`] row `c` may use this permission, i.e.
@@ -179,13 +192,10 @@ impl Permission {
             | Self::RevokeTask
             | Self::DiscoverAgents
             | Self::DisableAgents
-            | Self::DisableServiceAccounts => "0",
+            | Self::DisableServiceAccounts
+            | Self::ManageMembers => "0",
         };
-        let (action, resource) = self.parts();
-        format!(
-            "({scope} AND EXISTS(SELECT 1 FROM grants g WHERE g.principal_id=p.id
-                AND g.tenant_id=t.id AND g.action='{action}' AND g.resource='{resource}'))"
-        )
+        format!("({scope} AND {})", self.held_sql())
     }
 }
 
@@ -198,15 +208,16 @@ impl From<Action> for Permission {
     }
 }
 
-/// The kinds of principal that belong to one tenant. Neither the kind nor the tenant of
+/// The kinds of principal that belong to one tenant by themselves. A human belongs to
+/// one through its row in `members` instead, unless it is the first owner. Neither the kind nor the tenant of
 /// a principal ever changes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum MemberKind {
+pub enum PrincipalKind {
     Agent,
     ServiceAccount,
 }
 
-impl MemberKind {
+impl PrincipalKind {
     /// As stored in `principals`.
     fn name(self) -> &'static str {
         match self {
@@ -286,7 +297,7 @@ impl GrantChange {
     }
 }
 
-/// A service account's grants, and the policy revision they were read at.
+/// The grants of a service account or member, and the policy revision they were read at.
 #[derive(Serialize)]
 pub(crate) struct AccountGrants {
     pub policy_revision: i64,
@@ -317,13 +328,24 @@ impl By {
     }
 }
 
-/// A service account named by a caller that may change its grants.
+/// A service account or member named by a caller that may change its grants.
 struct PolicyTarget {
     manager: i64,
     tenant: i64,
-    account: i64,
-    disabled: bool,
+    principal: i64,
+    /// Whether a service account is disabled or a member revoked.
+    over: bool,
     revision: i64,
+}
+
+impl PolicyTarget {
+    /// Only an active principal can be changed, and only on a current view.
+    fn check(&self, expected_revision: i64) -> Result<()> {
+        if self.over || self.revision != expected_revision {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
 }
 
 /// SQL: credentials that may act at all. Neither the credential nor its service
@@ -331,6 +353,11 @@ struct PolicyTarget {
 const ACTIVE_CREDENTIAL: &str = "credentials c JOIN tenants t ON t.id=c.tenant_id
     JOIN principals p ON p.id=c.principal_id AND p.tenant_id=c.tenant_id
         AND p.kind='service_account' AND p.disabled_at IS NULL AND c.revoked_ns IS NULL";
+
+/// SQL: members that may act at all: not revoked, and so with a token.
+const ACTIVE_MEMBER: &str = "members m JOIN tenants t ON t.id=m.tenant_id
+    JOIN principals p ON p.id=m.principal_id AND p.kind='human' AND p.first_owner=0
+        AND p.disabled_at IS NULL AND m.revoked_ns IS NULL";
 
 /// Resolved, trusted grant produced only by [`Authority::authorize`].
 #[derive(Clone, Debug)]
@@ -433,6 +460,27 @@ pub(crate) struct AgentConfig {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct MemberConfig {
+    pub name: String,
+    pub expected_revision: i64,
+}
+
+/// Reply to creating a member. Only this and [`ReplacedToken`] ever hold its token.
+#[derive(Serialize)]
+pub(crate) struct CreatedMember {
+    #[serde(flatten)]
+    pub member: CreatedPrincipal,
+    pub token: String,
+}
+
+#[derive(Serialize)]
+pub(crate) struct ReplacedToken {
+    pub token: String,
+    pub policy_revision: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct TaskConfig {
     /// Label of the task, by the rules of [`name_ok`].
     pub task: String,
@@ -443,7 +491,7 @@ pub(crate) struct TaskConfig {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct DisableConfig {
+pub(crate) struct AtRevision {
     pub expected_revision: i64,
 }
 
@@ -492,8 +540,8 @@ pub(crate) struct StatusAccess {
 
 /// What a [`StatusAccess`] rests on.
 enum StatusBasis {
-    /// A service account's credential.
-    Credential(Key),
+    /// The credential of a service account or the token of a member.
+    Bearer(Key),
     /// An agent's task.
     Task(i64),
 }
@@ -545,7 +593,7 @@ CREATE TABLE IF NOT EXISTS credentials (
 "#;
 
 /// Authority format, in `PRAGMA user_version`. A newer one is refused.
-const FORMAT: i64 = 9;
+const FORMAT: i64 = 10;
 
 /// Format 0 to 1: identities. A P1 binary could still write to format 1, so its
 /// rows may lack them until [`BACKFILL`].
@@ -973,7 +1021,7 @@ CREATE TRIGGER grants_immutable BEFORE UPDATE ON grants
 /// Format 8 to 9: `grants` can also store the rights to list and disable agents and to
 /// disable service accounts, by the same kind of rebuild as before, and disabling is
 /// recorded. No row changes and nobody gains a right: that takes the local operator, for
-/// each right and tenant, e.g. [`Authority::allow_agent_disable`]. [`GRANT_RULES`] must
+/// each right and tenant, e.g. [`Authority::allow_agent_disable`]. [`UPGRADE_10`] must
 /// follow.
 ///
 /// Older binaries do not check a service account again before they release a status, and
@@ -1016,6 +1064,80 @@ CREATE TRIGGER principal_audit_kept BEFORE DELETE ON principal_audit
 CREATE TRIGGER principal_audit_unchanged BEFORE UPDATE ON principal_audit
     BEGIN SELECT RAISE(ABORT,'audit records are only added'); END;
 PRAGMA user_version=9;
+"#;
+
+/// Format 9 to 10: members, i.e. humans other than the first owner, each in one tenant.
+/// `grants` can also store the right to manage them, by the same kind of rebuild. No row
+/// changes and nobody gains a right: that takes [`Authority::allow_member_management`].
+/// [`GRANT_RULES`] must follow.
+///
+/// A member is a principal of kind `human`, with everything else here: its key allows one
+/// membership, tenant and name never change, and only the digest of its token is stored.
+/// Revoking removes that and is final, so the name stays taken and nothing brings the
+/// access back. Rules in the database see to it, whoever makes the change.
+///
+/// Older binaries know no members and are stopped.
+const UPGRADE_10: &str = r#"
+CREATE TABLE upgrade_sequence AS SELECT name,seq FROM sqlite_sequence WHERE name='grants';
+CREATE TABLE grants_new (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    principal_id INTEGER NOT NULL REFERENCES principals(id),
+    tenant_id INTEGER REFERENCES tenants(id),
+    action TEXT NOT NULL,
+    resource TEXT NOT NULL,
+    CHECK(action||':'||resource IN ('ingest:logs','ingest:spans','read:status',
+        'create:tenants','issue:credentials','revoke:credentials',
+        'discover:tenant','discover:service_accounts','change:grants',
+        'create:agents','delegate:status','revoke:tasks',
+        'discover:agents','disable:agents','disable:service_accounts',
+        'manage:members')),
+    CHECK((tenant_id IS NULL) = (resource='tenants'))
+);
+INSERT INTO grants_new SELECT id,principal_id,tenant_id,action,resource FROM grants;
+DROP TABLE grants;
+ALTER TABLE grants_new RENAME TO grants;
+CREATE UNIQUE INDEX grants_binding
+    ON grants(principal_id, COALESCE(tenant_id,0), action, resource);
+DELETE FROM sqlite_sequence WHERE name='grants';
+INSERT INTO sqlite_sequence(name,seq) SELECT name,seq FROM upgrade_sequence;
+DROP TABLE upgrade_sequence;
+
+CREATE TABLE members (
+    principal_id INTEGER PRIMARY KEY REFERENCES principals(id),
+    tenant_id INTEGER NOT NULL REFERENCES tenants(id),
+    name TEXT NOT NULL,
+    digest BLOB UNIQUE,
+    revoked_ns INTEGER,
+    UNIQUE(tenant_id, name),
+    CHECK((digest IS NULL) = (revoked_ns IS NOT NULL))
+);
+CREATE TRIGGER member_human BEFORE INSERT ON members
+    WHEN NOT EXISTS(SELECT 1 FROM principals
+        WHERE id=NEW.principal_id AND kind='human' AND first_owner=0)
+    BEGIN SELECT RAISE(ABORT,'a member is a human other than the first owner'); END;
+CREATE TRIGGER member_unchanged BEFORE UPDATE ON members
+    WHEN OLD.revoked_ns IS NOT NULL OR (NEW.principal_id,NEW.tenant_id,NEW.name)
+        IS NOT (OLD.principal_id,OLD.tenant_id,OLD.name)
+    BEGIN SELECT RAISE(ABORT,'a membership can only be ended, once'); END;
+CREATE TRIGGER member_kept BEFORE DELETE ON members
+    BEGIN SELECT RAISE(ABORT,'a membership can only be ended, once'); END;
+CREATE TRIGGER policy_member_new AFTER INSERT ON members
+    BEGIN UPDATE tenants SET policy_version=policy_version+1 WHERE id=NEW.tenant_id; END;
+CREATE TRIGGER policy_member AFTER UPDATE ON members
+    BEGIN UPDATE tenants SET policy_version=policy_version+1 WHERE id=NEW.tenant_id; END;
+CREATE TABLE member_audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at_ns INTEGER NOT NULL,
+    event TEXT NOT NULL CHECK(event IN ('create','replace_token','revoke')),
+    actor_id INTEGER NOT NULL REFERENCES principals(id),
+    member_id INTEGER NOT NULL REFERENCES members(principal_id),
+    policy_revision INTEGER NOT NULL
+);
+CREATE TRIGGER member_audit_kept BEFORE DELETE ON member_audit
+    BEGIN SELECT RAISE(ABORT,'audit records are only added'); END;
+CREATE TRIGGER member_audit_unchanged BEFORE UPDATE ON member_audit
+    BEGIN SELECT RAISE(ABORT,'audit records are only added'); END;
+PRAGMA user_version=10;
 "#;
 
 /// End every task, for `reason`. Every upgrade from format 7 on starts with this, so
@@ -1067,6 +1189,9 @@ fn upgrade(tx: &Transaction<'_>) -> Result<()> {
     }
     if from < 9 {
         tx.execute_batch(UPGRADE_9)?;
+    }
+    if from < 10 {
+        tx.execute_batch(UPGRADE_10)?;
         tx.execute_batch(GRANT_RULES)?;
     }
     Ok(())
@@ -1541,6 +1666,13 @@ impl Authority {
         self.allow(dir, tenant, &[Permission::DisableServiceAccounts])
     }
 
+    /// Local operator opt-in, like [`Self::allow_grant_changes`]: let the owner manage this
+    /// tenant's members. That includes receiving each member's token, so the owner can act
+    /// as any of them, within what it grants them.
+    pub fn allow_member_management(&self, dir: &Path, tenant: &str) -> Result<bool> {
+        self.allow(dir, tenant, &[Permission::ManageMembers])
+    }
+
     /// Give the active owner `permissions` in one tenant, as the local operator. True
     /// if any was missing.
     fn allow(&self, dir: &Path, tenant: &str, permissions: &[Permission]) -> Result<bool> {
@@ -1757,11 +1889,11 @@ impl Authority {
     /// The principals of one kind after public id `after` of the tenant with public id
     /// `tenant`, and that tenant's policy revision. Like [`Self::managed_tenant`],
     /// a tenant without the grant looks exactly like one that does not exist.
-    pub(crate) fn members(
+    pub(crate) fn tenant_principals(
         &self,
         key: &Key,
         tenant: &str,
-        kind: MemberKind,
+        kind: PrincipalKind,
         after: &str,
     ) -> Result<(i64, Page<PrincipalEntry>)> {
         self.read(|db| {
@@ -2002,18 +2134,49 @@ impl Authority {
         })
     }
 
-    /// Decide whether `key` may read a tenant's status, and which one: as a service
-    /// account's credential, or as an agent's task. The use of a task is recorded in
+    /// Decide whether `key` may read a tenant's status, and which one: as the credential of
+    /// a service account, the token of a member, or an agent's task. The use of a task is recorded in
     /// the transaction that decides it, or refused.
     pub(crate) fn status_access(&self, key: &Key) -> Result<StatusAccess> {
-        match self.authorize_status(key) {
-            Ok(grant) => Ok(StatusAccess {
-                tenant_id: grant.tenant_id,
-                basis: StatusBasis::Credential(key.clone()),
+        match self.bearer_status(key) {
+            Ok(tenant_id) => Ok(StatusAccess {
+                tenant_id,
+                basis: StatusBasis::Bearer(key.clone()),
             }),
             Err(Error::Unauthenticated) => self.use_task(key),
             Err(e) => Err(e),
         }
+    }
+
+    /// The tenant whose status a service account or member may read with `key`.
+    fn bearer_status(&self, key: &Key) -> Result<u64> {
+        match self.authorize_status(key) {
+            Ok(grant) => Ok(grant.tenant_id),
+            Err(Error::Unauthenticated) => self.decide_member(key, Permission::ReadStatus),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// [`Self::decide`] for a member, on its own tenant, which is returned.
+    fn decide_member(&self, key: &Key, permission: Permission) -> Result<u64> {
+        let (tenant, allowed) = self
+            .read(|db| {
+                Ok(db
+                    .query_row(
+                        &format!(
+                            "SELECT t.id, {} FROM {ACTIVE_MEMBER} WHERE m.digest=?1",
+                            permission.held_sql()
+                        ),
+                        [key.0.as_slice()],
+                        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?)),
+                    )
+                    .optional()?)
+            })?
+            .ok_or(Error::Unauthenticated)?;
+        if !allowed {
+            return Err(Error::Denied);
+        }
+        Ok(tenant as u64)
     }
 
     fn use_task(&self, key: &Key) -> Result<StatusAccess> {
@@ -2059,12 +2222,12 @@ impl Authority {
     }
 
     /// Decide again before a result is released: meanwhile the service account may have
-    /// been disabled, its credential revoked or its grant withdrawn, or a task may have
-    /// ended or expired. An expiry seen here ends the task as at a use, so that no
+    /// been disabled or its credential revoked, the member revoked or its token replaced,
+    /// the grant of either withdrawn, or a task may have ended or expired. An expiry seen here ends the task as at a use, so that no
     /// clock set back afterwards revives it.
     pub(crate) fn recheck_status(&self, access: &StatusAccess) -> Result<()> {
         let task = match &access.basis {
-            StatusBasis::Credential(key) => return self.authorize_status(key).map(drop),
+            StatusBasis::Bearer(key) => return self.bearer_status(key).map(drop),
             StatusBasis::Task(task) => *task,
         };
         // Only an expiry takes the write lock.
@@ -2194,8 +2357,8 @@ impl Authority {
                 Ok(PolicyTarget {
                     manager,
                     tenant,
-                    account: r.get(0)?,
-                    disabled: r.get(1)?,
+                    principal: r.get(0)?,
+                    over: r.get(1)?,
                     revision,
                 })
             },
@@ -2213,21 +2376,22 @@ impl Authority {
     ) -> Result<AccountGrants> {
         self.read(|db| {
             let target = Self::policy_target(db, key, tenant, account)?;
-            let mut grants = Vec::new();
-            for permission in AccountPermission::ALL {
-                if Self::granted(db, target.account, Some(target.tenant), permission.into())? {
-                    grants.push(permission);
-                }
+            Self::held(db, &target, "disabled")
+        })
+    }
+
+    /// What `target` holds. `over` names its state if it is not active.
+    fn held(db: &Connection, target: &PolicyTarget, over: &'static str) -> Result<AccountGrants> {
+        let mut grants = Vec::new();
+        for permission in AccountPermission::ALL {
+            if Self::granted(db, target.principal, Some(target.tenant), permission.into())? {
+                grants.push(permission);
             }
-            Ok(AccountGrants {
-                policy_revision: target.revision,
-                state: if target.disabled {
-                    "disabled"
-                } else {
-                    "active"
-                },
-                grants,
-            })
+        }
+        Ok(AccountGrants {
+            policy_revision: target.revision,
+            state: if target.over { over } else { "active" },
+            grants,
         })
     }
 
@@ -2244,9 +2408,7 @@ impl Authority {
             return Err(Error::Invalid);
         }
         let target = Self::policy_target(db, key, tenant, account)?;
-        if target.disabled || target.revision != change.expected_revision {
-            return Err(Error::Conflict);
-        }
+        target.check(change.expected_revision)?;
         Ok(target)
     }
 
@@ -2272,23 +2434,261 @@ impl Authority {
         change: &GrantChange,
     ) -> Result<i64> {
         let target = Self::grant_change_target(db, key, tenant, account, change)?;
+        Self::apply_grants(db, &target, change)
+    }
+
+    /// Make `change`, which was decided for `target` in the same transaction, and return
+    /// the tenant's new policy revision.
+    fn apply_grants(db: &Connection, target: &PolicyTarget, change: &GrantChange) -> Result<i64> {
         let by = By::GrantChange(target.manager);
         for permission in &change.remove {
-            if !Self::withdraw(db, by, target.account, target.tenant, (*permission).into())? {
+            if !Self::withdraw(
+                db,
+                by,
+                target.principal,
+                target.tenant,
+                (*permission).into(),
+            )? {
                 return Err(Error::Conflict);
             }
         }
         for permission in &change.add {
-            if !Self::grant(db, by, target.account, target.tenant, (*permission).into())? {
+            if !Self::grant(
+                db,
+                by,
+                target.principal,
+                target.tenant,
+                (*permission).into(),
+            )? {
                 return Err(Error::Conflict);
             }
         }
         // The grant triggers advanced it.
+        Self::revision(db, target.tenant)
+    }
+
+    fn revision(db: &Connection, tenant: i64) -> Result<i64> {
         Ok(db.query_row(
             "SELECT policy_version FROM tenants WHERE id=?1",
-            [target.tenant],
+            [tenant],
             |r| r.get(0),
         )?)
+    }
+
+    /// The members after public id `after` of the tenant with public id `tenant`, and that
+    /// tenant's policy revision, as [`Self::tenant_principals`].
+    pub(crate) fn members(
+        &self,
+        key: &Key,
+        tenant: &str,
+        after: &str,
+    ) -> Result<(i64, Page<PrincipalEntry>)> {
+        self.read(|db| {
+            let manager = Self::manager(db, key)?;
+            let (tenant, revision) =
+                Self::tenant_by_id(db, manager, tenant, Permission::ManageMembers)?;
+            let mut stmt = db.prepare(
+                "SELECT p.public_id, m.name, m.revoked_ns IS NOT NULL
+                 FROM members m JOIN principals p ON p.id=m.principal_id
+                 WHERE m.tenant_id=?1 AND p.public_id > ?2 ORDER BY p.public_id LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(params![tenant, after, PAGE as i64 + 1], |r| {
+                Ok(PrincipalEntry {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    state: if r.get(2)? { "revoked" } else { "active" },
+                })
+            })?;
+            let page = Page::new(rows.collect::<rusqlite::Result<_>>()?, |p| &p.id);
+            Ok((revision, page))
+        })
+    }
+
+    /// Create a member of the tenant with public id `tenant` and return its token, which
+    /// is not stored. It holds no grant, so it can do nothing yet.
+    pub(crate) fn create_member(
+        &self,
+        key: &Key,
+        tenant: &str,
+        spec: MemberConfig,
+    ) -> Result<CreatedMember> {
+        self.write(|db| {
+            let manager = Self::manager(db, key)?;
+            if !name_ok(&spec.name) {
+                return Err(Error::Invalid);
+            }
+            let (tenant, revision) =
+                Self::tenant_by_id(db, manager, tenant, Permission::ManageMembers)?;
+            let taken: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM members WHERE tenant_id=?1 AND name=?2)",
+                params![tenant, spec.name],
+                |r| r.get(0),
+            )?;
+            if taken || revision != spec.expected_revision {
+                return Err(Error::Conflict);
+            }
+            let id = random_hex::<16>()?;
+            let token = random_hex::<32>()?;
+            db.execute(
+                "INSERT INTO principals(public_id,kind,name) VALUES(?1,'human',?2)",
+                params![id, spec.name],
+            )?;
+            let member = db.last_insert_rowid();
+            db.execute(
+                "INSERT INTO members(principal_id,tenant_id,name,digest) VALUES(?1,?2,?3,?4)",
+                params![
+                    member,
+                    tenant,
+                    spec.name,
+                    Key::from_secret(token.as_bytes()).0.as_slice()
+                ],
+            )?;
+            let policy_revision = Self::record_member(db, "create", manager, member)?;
+            Ok(CreatedMember {
+                member: CreatedPrincipal {
+                    account: PrincipalEntry {
+                        id,
+                        name: spec.name,
+                        state: "active",
+                    },
+                    policy_revision,
+                },
+                token,
+            })
+        })
+    }
+
+    /// The member with public id `member` of the tenant with public id `tenant`, if `key`
+    /// may manage it. A tenant without the grant, a member of another tenant and any other
+    /// principal look exactly like missing ones.
+    fn member_target(
+        db: &Connection,
+        key: &Key,
+        tenant: &str,
+        member: &str,
+    ) -> Result<PolicyTarget> {
+        let manager = Self::manager(db, key)?;
+        let (tenant, revision) =
+            Self::tenant_by_id(db, manager, tenant, Permission::ManageMembers)?;
+        db.query_row(
+            "SELECT p.id, m.revoked_ns IS NOT NULL
+             FROM members m JOIN principals p ON p.id=m.principal_id
+             WHERE p.public_id=?1 AND m.tenant_id=?2",
+            params![member, tenant],
+            |r| {
+                Ok(PolicyTarget {
+                    manager,
+                    tenant,
+                    principal: r.get(0)?,
+                    over: r.get(1)?,
+                    revision,
+                })
+            },
+        )
+        .optional()?
+        .ok_or(Error::Missing)
+    }
+
+    pub(crate) fn member_grants(
+        &self,
+        key: &Key,
+        tenant: &str,
+        member: &str,
+    ) -> Result<AccountGrants> {
+        self.read(|db| {
+            let target = Self::member_target(db, key, tenant, member)?;
+            Self::held(db, &target, "revoked")
+        })
+    }
+
+    /// Change a member's grants by the rules of [`Self::change_grants`], and return the
+    /// tenant's new policy revision. A member can only be given the right to read status,
+    /// on which no commit depends, so this is not ordered against any.
+    pub(crate) fn change_member_grants(
+        &self,
+        key: &Key,
+        tenant: &str,
+        member: &str,
+        change: &GrantChange,
+    ) -> Result<i64> {
+        if !change.well_formed()
+            || change.names(AccountPermission::IngestLogs)
+            || change.names(AccountPermission::IngestSpans)
+        {
+            return Err(Error::Invalid);
+        }
+        self.write(|db| {
+            let target = Self::member_target(db, key, tenant, member)?;
+            target.check(change.expected_revision)?;
+            Self::apply_grants(db, &target, change)
+        })
+    }
+
+    /// Give a member another token. The old one stops working in the same transaction.
+    pub(crate) fn replace_member_token(
+        &self,
+        key: &Key,
+        tenant: &str,
+        member: &str,
+        expected_revision: i64,
+    ) -> Result<ReplacedToken> {
+        self.write(|db| {
+            let target = Self::member_target(db, key, tenant, member)?;
+            target.check(expected_revision)?;
+            let token = random_hex::<32>()?;
+            db.execute(
+                "UPDATE members SET digest=?2 WHERE principal_id=?1",
+                params![
+                    target.principal,
+                    Key::from_secret(token.as_bytes()).0.as_slice()
+                ],
+            )?;
+            let policy_revision =
+                Self::record_member(db, "replace_token", target.manager, target.principal)?;
+            Ok(ReplacedToken {
+                token,
+                policy_revision,
+            })
+        })
+    }
+
+    /// End a membership for good and return the tenant's policy revision. Repeating it
+    /// changes and records nothing, whatever revision it names, as [`Self::disable`].
+    pub(crate) fn revoke_member(
+        &self,
+        key: &Key,
+        tenant: &str,
+        member: &str,
+        expected_revision: i64,
+    ) -> Result<i64> {
+        self.write(|db| {
+            let target = Self::member_target(db, key, tenant, member)?;
+            if target.over {
+                return Ok(target.revision);
+            }
+            target.check(expected_revision)?;
+            db.execute(
+                "UPDATE members SET digest=NULL, revoked_ns=?2 WHERE principal_id=?1",
+                params![target.principal, clock()?],
+            )?;
+            Self::record_member(db, "revoke", target.manager, target.principal)
+        })
+    }
+
+    /// Record what `actor` did to a member and return the tenant's policy revision, which
+    /// the change has advanced. The caller's transaction covers both.
+    fn record_member(db: &Connection, event: &str, actor: i64, member: i64) -> Result<i64> {
+        let recorded = db
+            .query_row(
+                "INSERT INTO member_audit(at_ns,event,actor_id,member_id,policy_revision)
+                 SELECT ?1,?2,?3,m.principal_id,t.policy_version
+                 FROM members m JOIN tenants t ON t.id=m.tenant_id WHERE m.principal_id=?4
+                 RETURNING policy_revision",
+                params![clock()?, event, actor, member],
+                |r| r.get(0),
+            )
+            .optional()?;
+        recorded.ok_or(Error::Internal)
     }
 
     /// Decide whether `key` may disable the principal of this kind with public id `id` in
@@ -2302,7 +2702,7 @@ impl Authority {
         db: &Connection,
         key: &Key,
         tenant: &str,
-        kind: MemberKind,
+        kind: PrincipalKind,
         id: &str,
         expected_revision: i64,
     ) -> Result<DisableTarget> {
@@ -2348,7 +2748,7 @@ impl Authority {
         &self,
         key: &Key,
         tenant: &str,
-        kind: MemberKind,
+        kind: PrincipalKind,
         id: &str,
         expected_revision: i64,
     ) -> Result<Option<Disabled>> {
@@ -2371,7 +2771,7 @@ impl Authority {
         db: &Connection,
         key: &Key,
         tenant: &str,
-        kind: MemberKind,
+        kind: PrincipalKind,
         id: &str,
         expected_revision: i64,
     ) -> Result<Disabled> {
@@ -2410,7 +2810,7 @@ impl Authority {
         agent: &str,
         expected_revision: i64,
     ) -> Result<i64> {
-        let kind = MemberKind::Agent;
+        let kind = PrincipalKind::Agent;
         self.write(|db| Self::disable(db, key, tenant, kind, agent, expected_revision))
             .map(|done| done.policy_revision)
     }
@@ -3469,12 +3869,15 @@ mod tests {
                 .authority
                 .allow_service_account_disable(&f.dir, &f.tenant)
                 .unwrap());
-            let account = f
-                .authority
-                .members(&f.owner, &f.tenant, MemberKind::ServiceAccount, "");
+            let account = f.authority.tenant_principals(
+                &f.owner,
+                &f.tenant,
+                PrincipalKind::ServiceAccount,
+                "",
+            );
             let (revision, page) = account.unwrap();
             let id = &page.items[0].id;
-            let kind = MemberKind::ServiceAccount;
+            let kind = PrincipalKind::ServiceAccount;
             f.authority
                 .write(|db| Authority::disable(db, &f.owner, &f.tenant, kind, id, revision))
                 .unwrap();
@@ -3505,6 +3908,49 @@ mod tests {
                 _ => (),
             }
             assert_eq!(f.authority.recheck_status(&access), expected, "{what}");
+        }
+    }
+
+    /// So is one by a member, whatever ended its access.
+    #[test]
+    fn a_status_read_by_a_member_is_checked_again() {
+        for (what, expected) in [
+            ("nothing", Ok(())),
+            ("withdraw", Err(Error::Denied)),
+            ("replace", Err(Error::Unauthenticated)),
+            ("revoke", Err(Error::Unauthenticated)),
+            ("disable", Err(Error::Unauthenticated)),
+        ] {
+            let f = fixture();
+            let (a, owner, tenant) = (&f.authority, &f.owner, &f.tenant);
+            let now = || f.value("SELECT policy_version FROM tenants");
+            assert!(a.allow_member_management(&f.dir, tenant).unwrap());
+            let spec = MemberConfig {
+                name: "ann".into(),
+                expected_revision: now(),
+            };
+            let ann = a.create_member(owner, tenant, spec).unwrap();
+            let (key, id) = (Key::from_token(&ann.token).unwrap(), ann.member.account.id);
+            assert_eq!(a.status_access(&key).err(), Some(Error::Denied));
+            let change = |body: &str| {
+                let body = body.replace("NOW", &now().to_string());
+                let change: GrantChange = serde_json::from_str(&body).unwrap();
+                a.change_member_grants(owner, tenant, &id, &change).unwrap();
+            };
+            change(r#"{"expected_revision":NOW,"add":["read_status"]}"#);
+            let access = a.status_access(&key).unwrap();
+            match what {
+                "withdraw" => change(r#"{"expected_revision":NOW,"remove":["read_status"]}"#),
+                "replace" => drop(a.replace_member_token(owner, tenant, &id, now()).unwrap()),
+                "revoke" => drop(a.revoke_member(owner, tenant, &id, now()).unwrap()),
+                "disable" => a
+                    .db()
+                    .unwrap()
+                    .execute_batch("UPDATE principals SET disabled_at=1 WHERE name='ann'")
+                    .unwrap(),
+                _ => (),
+            }
+            assert_eq!(a.recheck_status(&access), expected, "{what}");
         }
     }
 
