@@ -3,11 +3,15 @@
 //! The operator's Unix account is the installation trust root: `init` creates
 //! the authority and publishes a private bootstrap token that lasts 15 minutes,
 //! `serve` runs the intake loop, `recover-owner` re-publishes a fresh bootstrap token
-//! for local owner recovery, `allow-grant-changes` lets the owner change service-account grants
-//! in one existing tenant, and `allow-agent-tasks` lets the owner create agents and
-//! delegate status reads to them in one tenant. Bind is loopback-only.
+//! for local owner recovery, and each `allow-…` command gives the owner one more kind of
+//! right in one tenant (see [`opt_in`]). Bind is loopback-only.
 
-use std::{env, net::SocketAddr, path::PathBuf, sync::Arc};
+use std::{
+    env,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use observer_observe::{
     authority::{lock_server, Authority},
@@ -22,10 +26,27 @@ fn main() {
     if let Err(e) = run() {
         eprintln!(
             "observe: {e:?} (usage: observe init|serve|recover-owner ABSOLUTE_STATE_DIR, \
-             or observe allow-grant-changes|allow-agent-tasks ABSOLUTE_STATE_DIR TENANT_ID)"
+             or observe allow-grant-changes|allow-agent-tasks|allow-agent-discovery|\
+             allow-agent-disable|allow-service-account-disable ABSOLUTE_STATE_DIR TENANT_ID)"
         );
         std::process::exit(1);
     }
+}
+
+type OptIn = fn(&Authority, &Path, &str) -> Result<bool>;
+
+/// The operator command `op` that gives the owner rights in one tenant, if it is one.
+fn opt_in(op: &str) -> Option<OptIn> {
+    Some(match op {
+        // See and change service accounts' grants.
+        "allow-grant-changes" => Authority::allow_grant_changes,
+        // Create agents and delegate status reads to them.
+        "allow-agent-tasks" => Authority::allow_agent_tasks,
+        "allow-agent-discovery" => Authority::allow_agent_discovery,
+        "allow-agent-disable" => Authority::allow_agent_disable,
+        "allow-service-account-disable" => Authority::allow_service_account_disable,
+        _ => return None,
+    })
 }
 
 fn run() -> Result<()> {
@@ -35,17 +56,12 @@ fn run() -> Result<()> {
         .and_then(|v| v.into_string().ok())
         .ok_or(Error::Invalid)?;
     let dir = PathBuf::from(args.next().ok_or(Error::Invalid)?);
-    if matches!(op.as_str(), "allow-grant-changes" | "allow-agent-tasks") {
+    if let Some(allow) = opt_in(&op) {
         let tenant = args.next().and_then(|v| v.into_string().ok());
         let (Some(tenant), None) = (tenant, args.next()) else {
             return Err(Error::Invalid);
         };
-        let authority = Authority::open(&dir, false)?;
-        let added = if op == "allow-agent-tasks" {
-            authority.allow_agent_tasks(&dir, &tenant)?
-        } else {
-            authority.allow_grant_changes(&dir, &tenant)?
-        };
+        let added = allow(&Authority::open(&dir, false)?, &dir, &tenant)?;
         println!("{}", if added { "ALLOWED" } else { "ALREADY ALLOWED" });
         return Ok(());
     }

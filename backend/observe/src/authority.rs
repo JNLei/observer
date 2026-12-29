@@ -133,6 +133,9 @@ pub(crate) enum Permission {
     DelegateStatus,
     /// End a task that someone else delegated.
     RevokeTask,
+    DiscoverAgents,
+    DisableAgents,
+    DisableServiceAccounts,
 }
 
 impl Permission {
@@ -151,6 +154,9 @@ impl Permission {
             Self::CreateAgent => ("create", "agents"),
             Self::DelegateStatus => ("delegate", "status"),
             Self::RevokeTask => ("revoke", "tasks"),
+            Self::DiscoverAgents => ("discover", "agents"),
+            Self::DisableAgents => ("disable", "agents"),
+            Self::DisableServiceAccounts => ("disable", "service_accounts"),
         }
     }
 
@@ -170,7 +176,10 @@ impl Permission {
             | Self::ChangeGrants
             | Self::CreateAgent
             | Self::DelegateStatus
-            | Self::RevokeTask => "0",
+            | Self::RevokeTask
+            | Self::DiscoverAgents
+            | Self::DisableAgents
+            | Self::DisableServiceAccounts => "0",
         };
         let (action, resource) = self.parts();
         format!(
@@ -185,6 +194,38 @@ impl From<Action> for Permission {
         match action {
             Action::IngestLogs => Self::IngestLogs,
             Action::IngestSpans => Self::IngestSpans,
+        }
+    }
+}
+
+/// The kinds of principal that belong to one tenant. Neither the kind nor the tenant of
+/// a principal ever changes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MemberKind {
+    Agent,
+    ServiceAccount,
+}
+
+impl MemberKind {
+    /// As stored in `principals`.
+    fn name(self) -> &'static str {
+        match self {
+            Self::Agent => "agent",
+            Self::ServiceAccount => "service_account",
+        }
+    }
+
+    fn discover(self) -> Permission {
+        match self {
+            Self::Agent => Permission::DiscoverAgents,
+            Self::ServiceAccount => Permission::DiscoverServiceAccounts,
+        }
+    }
+
+    fn disable(self) -> Permission {
+        match self {
+            Self::Agent => Permission::DisableAgents,
+            Self::ServiceAccount => Permission::DisableServiceAccounts,
         }
     }
 }
@@ -400,6 +441,30 @@ pub(crate) struct TaskConfig {
     pub lifetime_seconds: i64,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DisableConfig {
+    pub expected_revision: i64,
+}
+
+/// A disabled principal.
+#[derive(Debug)]
+pub(crate) struct Disabled {
+    /// The tenant's policy revision now.
+    pub policy_revision: i64,
+    /// Every credential it ever had, as ingest-log keys. Agents have none.
+    pub credentials: Vec<(u64, u64)>,
+}
+
+/// A principal named by a caller that may disable it.
+struct DisableTarget {
+    manager: i64,
+    tenant: i64,
+    principal: i64,
+    disabled: bool,
+    revision: i64,
+}
+
 /// Task lifetimes in seconds (owner decision, 2026-12-27). The database enforces
 /// the longest too.
 const MAX_LIFETIME: i64 = 15 * 60;
@@ -422,8 +487,15 @@ pub(crate) struct IssuedTask {
 /// Permission to read one tenant's status, from [`Authority::status_access`].
 pub(crate) struct StatusAccess {
     pub tenant_id: u64,
-    /// The task it rests on, unless it is a service account's own.
-    task: Option<i64>,
+    basis: StatusBasis,
+}
+
+/// What a [`StatusAccess`] rests on.
+enum StatusBasis {
+    /// A service account's credential.
+    Credential(Key),
+    /// An agent's task.
+    Task(i64),
 }
 
 /// SQL: tasks that may be used, apart from their expiry. Nobody ended the task, the
@@ -473,7 +545,7 @@ CREATE TABLE IF NOT EXISTS credentials (
 "#;
 
 /// Authority format, in `PRAGMA user_version`. A newer one is refused.
-const FORMAT: i64 = 8;
+const FORMAT: i64 = 9;
 
 /// Format 0 to 1: identities. A P1 binary could still write to format 1, so its
 /// rows may lack them until [`BACKFILL`].
@@ -796,22 +868,10 @@ CREATE TABLE task_audit (
 /// Whatever takes away something a task rests on ends the task in the same
 /// transaction, whoever makes the change, and an ended task stays ended. So nothing
 /// that is given back revives one. Issuing and ending are recorded by triggers for
-/// the same reason.
+/// the same reason. The rules on `grants` are in [`GRANT_RULES`].
 const RULES_7: &str = r#"
 CREATE TRIGGER policy_principal AFTER UPDATE ON principals WHEN NEW.tenant_id IS NOT NULL
     BEGIN UPDATE tenants SET policy_version=policy_version+1 WHERE id=NEW.tenant_id; END;
-CREATE TRIGGER policy_grant_new AFTER INSERT ON grants WHEN NEW.tenant_id IS NOT NULL
-    BEGIN UPDATE tenants SET policy_version=policy_version+1 WHERE id=NEW.tenant_id; END;
-CREATE TRIGGER policy_grant_gone AFTER DELETE ON grants WHEN OLD.tenant_id IS NOT NULL
-    BEGIN UPDATE tenants SET policy_version=policy_version+1 WHERE id=OLD.tenant_id;
-        UPDATE agent_tasks SET ended_ns=CAST(unixepoch('subsec')*1000 AS INTEGER)*1000000,
-                ended_reason='withdrawn'
-            WHERE ended_ns IS NULL AND tenant_id=OLD.tenant_id
-                AND ((agent_id=OLD.principal_id AND OLD.action='read')
-                    OR (delegator_id=OLD.principal_id AND OLD.action IN ('read','delegate')));
-    END;
-CREATE TRIGGER grants_immutable BEFORE UPDATE ON grants
-    BEGIN SELECT RAISE(ABORT,'grants are added or removed, not changed'); END;
 CREATE TRIGGER grant_audit_kept BEFORE DELETE ON grant_audit
     BEGIN SELECT RAISE(ABORT,'audit records are only added'); END;
 CREATE TRIGGER grant_audit_unchanged BEFORE UPDATE ON grant_audit
@@ -893,6 +953,71 @@ CREATE TRIGGER bootstrap_audit_unchanged BEFORE UPDATE ON bootstrap_audit
 PRAGMA user_version=8;
 "#;
 
+/// The rules on `grants`: what [`RULES_7`] says, a new policy revision with each change,
+/// and no change in place. A later upgrade that replaces the table must run this again.
+const GRANT_RULES: &str = r#"
+CREATE TRIGGER policy_grant_new AFTER INSERT ON grants WHEN NEW.tenant_id IS NOT NULL
+    BEGIN UPDATE tenants SET policy_version=policy_version+1 WHERE id=NEW.tenant_id; END;
+CREATE TRIGGER policy_grant_gone AFTER DELETE ON grants WHEN OLD.tenant_id IS NOT NULL
+    BEGIN UPDATE tenants SET policy_version=policy_version+1 WHERE id=OLD.tenant_id;
+        UPDATE agent_tasks SET ended_ns=CAST(unixepoch('subsec')*1000 AS INTEGER)*1000000,
+                ended_reason='withdrawn'
+            WHERE ended_ns IS NULL AND tenant_id=OLD.tenant_id
+                AND ((agent_id=OLD.principal_id AND OLD.action='read')
+                    OR (delegator_id=OLD.principal_id AND OLD.action IN ('read','delegate')));
+    END;
+CREATE TRIGGER grants_immutable BEFORE UPDATE ON grants
+    BEGIN SELECT RAISE(ABORT,'grants are added or removed, not changed'); END;
+"#;
+
+/// Format 8 to 9: `grants` can also store the rights to list and disable agents and to
+/// disable service accounts, by the same kind of rebuild as before, and disabling is
+/// recorded. No row changes and nobody gains a right: that takes the local operator, for
+/// each right and tenant, e.g. [`Authority::allow_agent_disable`]. [`GRANT_RULES`] must
+/// follow.
+///
+/// Older binaries do not check a service account again before they release a status, and
+/// are stopped.
+const UPGRADE_9: &str = r#"
+CREATE TABLE upgrade_sequence AS SELECT name,seq FROM sqlite_sequence WHERE name='grants';
+CREATE TABLE grants_new (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    principal_id INTEGER NOT NULL REFERENCES principals(id),
+    tenant_id INTEGER REFERENCES tenants(id),
+    action TEXT NOT NULL,
+    resource TEXT NOT NULL,
+    CHECK(action||':'||resource IN ('ingest:logs','ingest:spans','read:status',
+        'create:tenants','issue:credentials','revoke:credentials',
+        'discover:tenant','discover:service_accounts','change:grants',
+        'create:agents','delegate:status','revoke:tasks',
+        'discover:agents','disable:agents','disable:service_accounts')),
+    CHECK((tenant_id IS NULL) = (resource='tenants'))
+);
+INSERT INTO grants_new SELECT id,principal_id,tenant_id,action,resource FROM grants;
+DROP TABLE grants;
+ALTER TABLE grants_new RENAME TO grants;
+CREATE UNIQUE INDEX grants_binding
+    ON grants(principal_id, COALESCE(tenant_id,0), action, resource);
+DELETE FROM sqlite_sequence WHERE name='grants';
+INSERT INTO sqlite_sequence(name,seq) SELECT name,seq FROM upgrade_sequence;
+DROP TABLE upgrade_sequence;
+
+CREATE TABLE principal_audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at_ns INTEGER NOT NULL,
+    event TEXT NOT NULL CHECK(event='disable'),
+    actor_id INTEGER NOT NULL REFERENCES principals(id),
+    tenant_id INTEGER NOT NULL REFERENCES tenants(id),
+    principal_id INTEGER NOT NULL REFERENCES principals(id),
+    policy_revision INTEGER NOT NULL
+);
+CREATE TRIGGER principal_audit_kept BEFORE DELETE ON principal_audit
+    BEGIN SELECT RAISE(ABORT,'audit records are only added'); END;
+CREATE TRIGGER principal_audit_unchanged BEFORE UPDATE ON principal_audit
+    BEGIN SELECT RAISE(ABORT,'audit records are only added'); END;
+PRAGMA user_version=9;
+"#;
+
 /// End every task, for `reason`. Every upgrade from format 7 on starts with this, so
 /// that no later step has to carry a live task, or what it rests on, across a change of
 /// tables. No server is running then, and a task lasts minutes.
@@ -939,6 +1064,10 @@ fn upgrade(tx: &Transaction<'_>) -> Result<()> {
     }
     if from < 8 {
         tx.execute_batch(UPGRADE_8)?;
+    }
+    if from < 9 {
+        tx.execute_batch(UPGRADE_9)?;
+        tx.execute_batch(GRANT_RULES)?;
     }
     Ok(())
 }
@@ -1394,6 +1523,24 @@ impl Authority {
         )
     }
 
+    /// Local operator opt-in, like [`Self::allow_grant_changes`]: let the owner list this
+    /// tenant's agents.
+    pub fn allow_agent_discovery(&self, dir: &Path, tenant: &str) -> Result<bool> {
+        self.allow(dir, tenant, &[Permission::DiscoverAgents])
+    }
+
+    /// Local operator opt-in, like [`Self::allow_grant_changes`]: let the owner disable
+    /// this tenant's agents for good.
+    pub fn allow_agent_disable(&self, dir: &Path, tenant: &str) -> Result<bool> {
+        self.allow(dir, tenant, &[Permission::DisableAgents])
+    }
+
+    /// Local operator opt-in, like [`Self::allow_grant_changes`]: let the owner disable
+    /// this tenant's service accounts for good.
+    pub fn allow_service_account_disable(&self, dir: &Path, tenant: &str) -> Result<bool> {
+        self.allow(dir, tenant, &[Permission::DisableServiceAccounts])
+    }
+
     /// Give the active owner `permissions` in one tenant, as the local operator. True
     /// if any was missing.
     fn allow(&self, dir: &Path, tenant: &str, permissions: &[Permission]) -> Result<bool> {
@@ -1607,31 +1754,32 @@ impl Authority {
         })
     }
 
-    /// The service accounts after public id `after` of the tenant with public id
+    /// The principals of one kind after public id `after` of the tenant with public id
     /// `tenant`, and that tenant's policy revision. Like [`Self::managed_tenant`],
     /// a tenant without the grant looks exactly like one that does not exist.
-    pub(crate) fn service_accounts(
+    pub(crate) fn members(
         &self,
         key: &Key,
         tenant: &str,
+        kind: MemberKind,
         after: &str,
     ) -> Result<(i64, Page<PrincipalEntry>)> {
         self.read(|db| {
             let manager = Self::manager(db, key)?;
-            let (tenant, revision) =
-                Self::tenant_by_id(db, manager, tenant, Permission::DiscoverServiceAccounts)?;
+            let (tenant, revision) = Self::tenant_by_id(db, manager, tenant, kind.discover())?;
             let mut stmt = db.prepare(
                 "SELECT public_id, name, disabled_at IS NOT NULL FROM principals
-                 WHERE tenant_id=?1 AND kind='service_account' AND public_id > ?2
+                 WHERE tenant_id=?1 AND kind=?4 AND public_id > ?2
                  ORDER BY public_id LIMIT ?3",
             )?;
-            let rows = stmt.query_map(params![tenant, after, PAGE as i64 + 1], |r| {
-                Ok(PrincipalEntry {
-                    id: r.get(0)?,
-                    name: r.get(1)?,
-                    state: if r.get(2)? { "disabled" } else { "active" },
-                })
-            })?;
+            let rows =
+                stmt.query_map(params![tenant, after, PAGE as i64 + 1, kind.name()], |r| {
+                    Ok(PrincipalEntry {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        state: if r.get(2)? { "disabled" } else { "active" },
+                    })
+                })?;
             let page = Page::new(rows.collect::<rusqlite::Result<_>>()?, |p| &p.id);
             Ok((revision, page))
         })
@@ -1861,7 +2009,7 @@ impl Authority {
         match self.authorize_status(key) {
             Ok(grant) => Ok(StatusAccess {
                 tenant_id: grant.tenant_id,
-                task: None,
+                basis: StatusBasis::Credential(key.clone()),
             }),
             Err(Error::Unauthenticated) => self.use_task(key),
             Err(e) => Err(e),
@@ -1904,18 +2052,20 @@ impl Authority {
             }
             Ok(Some(StatusAccess {
                 tenant_id: tenant as u64,
-                task: Some(task),
+                basis: StatusBasis::Task(task),
             }))
         })?;
         access.ok_or(Error::Unauthenticated)
     }
 
-    /// Decide again before a result is released: a task may have ended or expired
-    /// while it was read. An expiry seen here ends the task as at a use, so that no
+    /// Decide again before a result is released: meanwhile the service account may have
+    /// been disabled, its credential revoked or its grant withdrawn, or a task may have
+    /// ended or expired. An expiry seen here ends the task as at a use, so that no
     /// clock set back afterwards revives it.
     pub(crate) fn recheck_status(&self, access: &StatusAccess) -> Result<()> {
-        let Some(task) = access.task else {
-            return Ok(());
+        let task = match &access.basis {
+            StatusBasis::Credential(key) => return self.authorize_status(key).map(drop),
+            StatusBasis::Task(task) => *task,
         };
         // Only an expiry takes the write lock.
         let (active, expired) = self.read(|db| {
@@ -2139,6 +2289,130 @@ impl Authority {
             [target.tenant],
             |r| r.get(0),
         )?)
+    }
+
+    /// Decide whether `key` may disable the principal of this kind with public id `id` in
+    /// the tenant with public id `tenant`. A tenant without the grant, a principal of
+    /// another tenant and one of another kind look exactly like missing ones.
+    ///
+    /// A stale revision is a conflict, unless the principal is disabled already: then
+    /// nothing is left to decide on an old view, and whoever lost the first reply must be
+    /// able to repeat the request as it was.
+    fn disable_target(
+        db: &Connection,
+        key: &Key,
+        tenant: &str,
+        kind: MemberKind,
+        id: &str,
+        expected_revision: i64,
+    ) -> Result<DisableTarget> {
+        let manager = Self::manager(db, key)?;
+        let (tenant, revision) = Self::tenant_by_id(db, manager, tenant, kind.disable())?;
+        let (principal, disabled) = db
+            .query_row(
+                "SELECT id, disabled_at IS NOT NULL FROM principals
+                 WHERE public_id=?1 AND tenant_id=?2 AND kind=?3",
+                params![id, tenant, kind.name()],
+                |r| Ok((r.get(0)?, r.get::<_, bool>(1)?)),
+            )
+            .optional()?
+            .ok_or(Error::Missing)?;
+        if !disabled && revision != expected_revision {
+            return Err(Error::Conflict);
+        }
+        Ok(DisableTarget {
+            manager,
+            tenant,
+            principal,
+            disabled,
+            revision,
+        })
+    }
+
+    /// The result for a principal that is disabled.
+    fn disabled(db: &Connection, target: &DisableTarget, revision: i64) -> Result<Disabled> {
+        let mut stmt = db.prepare("SELECT id FROM credentials WHERE principal_id=?1")?;
+        let rows = stmt.query_map([target.principal], |r| r.get::<_, i64>(0))?;
+        let credentials = rows
+            .map(|id| Ok((target.tenant as u64, id? as u64)))
+            .collect::<Result<_>>()?;
+        Ok(Disabled {
+            policy_revision: revision,
+            credentials,
+        })
+    }
+
+    /// Refuse a disable that is bound to fail, before anything waits for it, and answer
+    /// one that was already made. `None` if it is still to be made.
+    pub(crate) fn check_disable(
+        &self,
+        key: &Key,
+        tenant: &str,
+        kind: MemberKind,
+        id: &str,
+        expected_revision: i64,
+    ) -> Result<Option<Disabled>> {
+        self.read(|db| {
+            let target = Self::disable_target(db, key, tenant, kind, id, expected_revision)?;
+            if !target.disabled {
+                return Ok(None);
+            }
+            Self::disabled(db, &target, target.revision).map(Some)
+        })
+    }
+
+    /// Disable a principal for good in the caller's write transaction, after deciding it
+    /// there, and record that. Repeating it changes and records nothing.
+    ///
+    /// Triggers advance the revision and end the tasks of an agent. A service account may
+    /// only be disabled through [`crate::ingest::App::disable_service_account`], which
+    /// orders that against commits.
+    pub(crate) fn disable(
+        db: &Connection,
+        key: &Key,
+        tenant: &str,
+        kind: MemberKind,
+        id: &str,
+        expected_revision: i64,
+    ) -> Result<Disabled> {
+        let target = Self::disable_target(db, key, tenant, kind, id, expected_revision)?;
+        if target.disabled {
+            return Self::disabled(db, &target, target.revision);
+        }
+        let at = clock()?;
+        let changed = db.execute(
+            "UPDATE principals SET disabled_at=?2 WHERE id=?1 AND disabled_at IS NULL",
+            params![target.principal, at],
+        )?;
+        let recorded = db.execute(
+            "INSERT INTO principal_audit(at_ns,event,actor_id,tenant_id,principal_id,
+                 policy_revision)
+             SELECT ?1,'disable',?2,id,?4,policy_version FROM tenants WHERE id=?3",
+            params![at, target.manager, target.tenant, target.principal],
+        )?;
+        if (changed, recorded) != (1, 1) {
+            return Err(Error::Internal);
+        }
+        let revision = db.query_row(
+            "SELECT policy_version FROM tenants WHERE id=?1",
+            [target.tenant],
+            |r| r.get(0),
+        )?;
+        Self::disabled(db, &target, revision)
+    }
+
+    /// Disable an agent for good, which ends its tasks in the same transaction, and
+    /// return the tenant's policy revision.
+    pub(crate) fn disable_agent(
+        &self,
+        key: &Key,
+        tenant: &str,
+        agent: &str,
+        expected_revision: i64,
+    ) -> Result<i64> {
+        let kind = MemberKind::Agent;
+        self.write(|db| Self::disable(db, key, tenant, kind, agent, expected_revision))
+            .map(|done| done.policy_revision)
     }
 
     /// Run `f` in one write transaction, committed only if it succeeds. Failures
@@ -3184,5 +3458,75 @@ mod tests {
             "redeem 2 -",
         ];
         assert_eq!(p.audit(), expected);
+    }
+
+    /// A status read by a service account is decided again before it is released, on
+    /// whatever its credential rests on.
+    #[test]
+    fn a_status_read_by_a_service_account_is_checked_again() {
+        let disable = |f: &Fixture| {
+            assert!(f
+                .authority
+                .allow_service_account_disable(&f.dir, &f.tenant)
+                .unwrap());
+            let account = f
+                .authority
+                .members(&f.owner, &f.tenant, MemberKind::ServiceAccount, "");
+            let (revision, page) = account.unwrap();
+            let id = &page.items[0].id;
+            let kind = MemberKind::ServiceAccount;
+            f.authority
+                .write(|db| Authority::disable(db, &f.owner, &f.tenant, kind, id, revision))
+                .unwrap();
+        };
+        let sql = |f: &Fixture, sql: &str| f.authority.db().unwrap().execute_batch(sql).unwrap();
+        for (what, expected) in [
+            ("nothing", Ok(())),
+            ("disable", Err(Error::Unauthenticated)),
+            ("revoke", Err(Error::Unauthenticated)),
+            ("withdraw", Err(Error::Denied)),
+        ] {
+            let f = fixture();
+            let spec = CredentialConfig {
+                service: "svc".into(),
+                permissions: vec![Action::IngestLogs],
+            };
+            let issued = f.authority.issue(&f.owner, "alpha", spec).unwrap();
+            let key = Key::from_token(&issued.token).unwrap();
+            let access = f.authority.status_access(&key).unwrap();
+            match what {
+                "disable" => disable(&f),
+                "revoke" => drop(f.authority.revoke(&f.owner, "alpha", &issued.id).unwrap()),
+                "withdraw" => sql(
+                    &f,
+                    "DELETE FROM grants WHERE action='read' AND principal_id=
+                         (SELECT id FROM principals WHERE kind='service_account')",
+                ),
+                _ => (),
+            }
+            assert_eq!(f.authority.recheck_status(&access), expected, "{what}");
+        }
+    }
+
+    /// So is one by an agent, whose task ended with it.
+    #[test]
+    fn a_status_read_by_a_disabled_agent_is_withheld() {
+        let f = fixture();
+        f.at(0, 0);
+        let task = f.try_issue(60).unwrap();
+        let access = f
+            .authority
+            .status_access(&Key::from_token(&task.token).unwrap());
+        let access = access.unwrap();
+        assert!(f.authority.allow_agent_disable(&f.dir, &f.tenant).unwrap());
+        let now = f.value("SELECT policy_version FROM tenants");
+        f.authority
+            .disable_agent(&f.owner, &f.tenant, &f.agent, now)
+            .unwrap();
+        let refused = Err(Error::Unauthenticated);
+        assert_eq!(f.authority.recheck_status(&access), refused);
+        let ended = "SELECT count(*) FROM agent_tasks WHERE ended_reason='disabled'";
+        assert_eq!(f.value(ended), 1);
+        assert_eq!(f.try_issue(60).err(), Some(Error::Conflict));
     }
 }

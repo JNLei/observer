@@ -289,6 +289,129 @@ fn an_installation_works_through_commands_and_api_alone() {
     assert_eq!(api.status(&task), api.status(&replacement));
 }
 
+/// Disabling an agent and a service account, each in one tenant and for good, from the
+/// opt-ins to a restart and a recovery.
+#[test]
+fn principals_are_disabled_through_commands_and_api_alone() {
+    let root = TempDir::new();
+    let dir = root.0.join("state");
+    run_init(&dir);
+    let (port, mut child) = serve_any_port(&dir);
+    let api = Api(port);
+    let owner = field(&api.bootstrap(&ticket(&dir)), "token");
+    let [alpha, bravo] = ["alpha", "bravo"]
+        .map(|name| field(&api.post(TENANTS, json!({"tenant": name}), &owner), "id"));
+    let issue = |tenant: &str, service: &str| {
+        let wanted = json!({"service": service, "permissions": ["ingest_logs", "ingest_spans"]});
+        api.post(&format!("{TENANTS}/{tenant}/credentials"), wanted, &owner)
+    };
+    let issued = issue("alpha", "api");
+    let (account, token) = (field(&issued, "principal"), field(&issued, "token"));
+    let watcher = field(&issue("alpha", "watcher"), "token");
+    let other = field(&issue("bravo", "api"), "token");
+    let base = |tenant: &str| format!("/api/v1/tenant-ids/{tenant}");
+    let rotate = format!(
+        "{}/credentials/{}/rotate",
+        base(&alpha),
+        field(&issued, "id")
+    );
+    let rotated = field(&post_json(port, &rotate, "", &owner), "token");
+    let [agent, other_agent] = [&alpha, &bravo].map(|tenant| {
+        assert!(allow_agent_tasks(&dir, tenant).0);
+        let now = api.revision(&owner, tenant);
+        field(&create_agent_at(api, &owner, tenant, now), "id")
+    });
+    let (_, task) = api.task(&owner, &alpha, &agent);
+    let (_, other_task) = api.task(&owner, &bravo, &other_agent);
+    for workload in [&token, &rotated, &other] {
+        assert_eq!(api.uses(workload), [200, 200, 200]);
+    }
+
+    // Each step takes the operator first. Until then it answers as for no tenant at all.
+    let disable = |api: Api, owner: &str, tenant: &str, kind: &str, id: &str, now: i64| {
+        let path = format!("{}/{kind}/{id}/disable", base(tenant));
+        seen(api.post(&path, json!({"expected_revision": now}), owner))
+    };
+    let agents = |tenant: &str| format!("{}/agents", base(tenant));
+    let now = api.revision(&owner, &alpha);
+    let missing = disable(api, &owner, NOTHING, "agents", NOTHING, now);
+    assert_eq!(missing.0, 404);
+    assert_eq!(seen(api.get(&agents(&alpha), &owner)), missing);
+    let targets = [("agents", &agent), ("service-accounts", &account)];
+    for (kind, id) in targets {
+        assert_eq!(disable(api, &owner, &alpha, kind, id, now), missing);
+    }
+    for what in [
+        "agent-discovery",
+        "agent-disable",
+        "service-account-disable",
+    ] {
+        assert_eq!(allow(&dir, what, &alpha), (true, "ALLOWED".into()));
+    }
+    let listed = json_value(&api.get(&agents(&alpha), &owner));
+    let entry = |state: &str| json!([{"id": agent, "name": "triage", "state": state}]);
+    assert_eq!(listed["agents"], entry("active"));
+    let stale = now;
+    let now = listed["policy_revision"].as_i64().unwrap();
+    assert_eq!(seen(api.get(&agents(&bravo), &owner)), missing);
+    for (kind, id) in targets {
+        assert_eq!(disable(api, &owner, &bravo, kind, id, now), missing);
+        assert_eq!(disable(api, &owner, &alpha, kind, id, stale).0, 409);
+    }
+    assert_eq!(
+        disable(api, &owner, &alpha, "agents", &other_agent, now),
+        missing
+    );
+    assert_eq!(api.revision(&owner, &alpha), now);
+
+    // The agent's task ends, and the account's credentials with everything they stored.
+    let first = disable(api, &owner, &alpha, "agents", &agent, now);
+    assert_eq!(first.0, 200);
+    let after = api.revision(&owner, &alpha);
+    let second = disable(api, &owner, &alpha, "service-accounts", &account, after);
+    assert_eq!(second.0, 200);
+    let end = api.revision(&owner, &alpha);
+    let check = |api: Api, owner: &str, tasks: bool| {
+        for ended in [&token, &rotated, &task] {
+            assert_eq!(api.uses(ended), [401, 401, 401]);
+        }
+        let v = json_value(&api.get("/v1/status", &watcher));
+        for signal in ["logs", "spans"] {
+            assert_eq!(v["signals"][signal]["held"]["count"], 2);
+        }
+        assert_eq!(api.uses(&other), [200, 200, 200]);
+        let status = if tasks { 200 } else { 401 };
+        assert_eq!(api.uses(&other_task), [401, 401, status]);
+        let listed = json_value(&api.get(&agents(&alpha), owner));
+        assert_eq!(listed["agents"], entry("disabled"));
+        let accounts = format!("{}/service-accounts", base(&alpha));
+        let v = json_value(&api.get(&accounts, owner));
+        let mut states = v["service_accounts"].as_array().unwrap().iter();
+        let found = states.find(|a| a["id"] == *account).unwrap();
+        assert_eq!(found["state"], "disabled");
+        // Repeating both, as first sent, changes nothing.
+        for (kind, id, revision) in [
+            ("agents", &agent, now),
+            ("service-accounts", &account, after),
+        ] {
+            assert_eq!(disable(api, owner, &alpha, kind, id, revision).0, 200);
+        }
+        assert_eq!(api.revision(owner, &alpha), end);
+    };
+    check(api, &owner, true);
+    assert_eq!(issue("alpha", "api").status, 409);
+    assert_eq!(post_json(port, &rotate, "", &owner).status, 409);
+
+    child.kill();
+    child.wait();
+    let (port, _child) = serve_any_port(&dir);
+    let api = Api(port);
+    check(api, &owner, false);
+    recover(&dir);
+    let owner = field(&api.bootstrap(&ticket(&dir)), "token");
+    check(api, &owner, false);
+}
+
 /// Create the agent `triage` at `revision`.
 fn create_agent_at(api: Api, token: &str, tenant: &str, revision: i64) -> Response {
     let path = format!("/api/v1/tenant-ids/{tenant}/agents");

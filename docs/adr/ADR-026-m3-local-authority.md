@@ -95,6 +95,17 @@ Consequences of 1 and 3:
   process, so it is not stored, and starting a server ends every task instead. An
   expiry seen at a use, or by the check before its result is released, ends the task.
 - Issuing, using and ending a task are audited as part of the same transaction.
+- Listing agents, disabling agents and disabling service accounts are three rights (owner
+  decision, 2026-12-29). Only the local operator can give them to the owner, one right and
+  tenant at a time; new tenants do not bring them.
+- Disabling is one-way, names the policy revision it is based on and is audited in the same
+  transaction. Repeating it changes nothing, whatever revision it names, so that a lost
+  reply can be answered by sending the request again.
+- Disabling a service account is ordered against commits on both signals, and then holds
+  its batches as revoking its credentials would. The hold is a separate step because it
+  needs the writers that the change keeps out. Until it is done, the consumer's check of
+  the credential keeps the batches from being sent; repeating the request or a restart
+  completes it.
 - Older binaries cannot enforce this, so the upgraded format deliberately stops
   them. There is no rollback in place.
 
@@ -124,7 +135,8 @@ engine would add a component without removing one.
 
 - Who else may delegate or hold `revoke:tasks`, any scope but status, onward
   delegation, and agents that run without a human's task.
-- Listing and disabling agents, listing tasks, and withdrawing the operator's opt-in.
+- Listing tasks, enabling or deleting principals, disabling the owner, and withdrawing an
+  operator's opt-in.
 - Changes to the owner's own grants.
 - Whether issuing should refuse an account that lacks `read:status`. It cannot be
   requested, so for now issuing succeeds and the credential cannot read status.
@@ -143,6 +155,6 @@ Storage engines stay with G2 ([ADR-025](ADR-025-g2-engine-decision.md)).
 
 `backend/observe/tests/bootstrap.rs`, `principals.rs`, `authorization.rs`,
 `discovery.rs`, `service_accounts.rs`, `rotation.rs`, `commit_order.rs`,
-`grant_changes.rs`, `policy_api.rs`, `agents.rs`, `agent_tasks.rs` and
-`acceptance.rs`, toward TEST-053, TEST-005 and TEST-006. None of the three is complete;
+`grant_changes.rs`, `policy_api.rs`, `agents.rs`, `agent_tasks.rs`, `lifecycle.rs` and
+`acceptance.rs`. The owner has accepted TEST-053. TEST-005 and TEST-006 are not complete;
 see [what the acceptance flow shows](../implementation/otlp-intake.md#m3-acceptance-flow).

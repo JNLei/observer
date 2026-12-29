@@ -190,8 +190,10 @@ and spending) is an entry condition for P7. See the
   [read and change a service account's grants](otlp-intake.md#changing-a-service-accounts-grants-m3-slice-7)
   under an audit record and is merged (PR #59). Slice 8 adds
   [agents and their tasks](otlp-intake.md#agents-and-their-tasks-m3-slice-8): short-lived,
-  audited delegation of status reads, and is merged (PR #60). They work toward
-  TEST-005, TEST-006 and TEST-053; none is complete. An
+  audited delegation of status reads, and is merged (PR #60). Slice 9 adds
+  [listing agents and disabling principals](otlp-intake.md#listing-agents-and-disabling-principals-m3-slice-9),
+  each allowed by the operator per tenant. The owner has accepted TEST-053. The slices
+  work toward TEST-005 and TEST-006; neither is complete. An
   [acceptance flow](otlp-intake.md#m3-acceptance-flow) through commands and API alone
   records what is shown and what is open. Any other delegation, environments, the rest
   of the management API and all other M3 tests remain open.

@@ -232,7 +232,20 @@ pub fn gzip(data: &[u8]) -> Vec<u8> {
 // Provisioning
 // ---------------------------------------------------------------------------
 
-/// Turns a current authority back into format 7: tickets without a time, and no record
+/// Turns a current authority back into format 8: no right to list or disable agents or
+/// to disable service accounts, nor room for one, and no record of disabling.
+pub const TO_FORMAT_8: &str = "
+    DROP TABLE principal_audit;
+    DELETE FROM sqlite_sequence WHERE name='principal_audit';
+    DELETE FROM grants WHERE action='disable' OR (action='discover' AND resource='agents');
+    PRAGMA writable_schema=ON;
+    UPDATE sqlite_master SET sql=replace(sql,',
+        ''discover:agents'',''disable:agents'',''disable:service_accounts''','')
+        WHERE name='grants';
+    PRAGMA writable_schema=RESET;
+    PRAGMA user_version=8;";
+
+/// Turns a format 8 authority back into format 7: tickets without a time, and no record
 /// of them.
 pub const TO_FORMAT_7: &str = "
     DROP TRIGGER ticket_new;
@@ -358,8 +371,13 @@ pub fn to_format_6() -> String {
 
 /// The operator opt-in that agents need: `observe allow-agent-tasks`.
 pub fn allow_agent_tasks(dir: &Path, tenant: &str) -> (bool, String) {
+    allow(dir, "agent-tasks", tenant)
+}
+
+/// The operator opt-in `observe allow-{what}`: whether it succeeded, and its answer.
+pub fn allow(dir: &Path, what: &str, tenant: &str) -> (bool, String) {
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_observer-observe"))
-        .arg("allow-agent-tasks")
+        .arg(format!("allow-{what}"))
         .arg(dir)
         .arg(tenant)
         .output()

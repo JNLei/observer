@@ -1,6 +1,6 @@
 //! Authority management API (bootstrap, tenants, credentials, revocation, listing
-//! of tenants and service accounts, service-account grants, and agents with their
-//! tasks).
+//! of tenants, service accounts and agents, service-account grants, agents' tasks, and
+//! disabling).
 //!
 //! Port of the v0.3 management endpoints only; the Evidence/query/delivery API
 //! is out of scope for I3a. All writes go through `spawn_blocking` because they
@@ -8,8 +8,8 @@
 
 use crate::{
     authority::{
-        public_id_ok, AgentConfig, Authority, CredentialConfig, GrantChange, ServiceAccountConfig,
-        TaskConfig, TenantConfig,
+        public_id_ok, AgentConfig, Authority, CredentialConfig, DisableConfig, GrantChange,
+        MemberKind, ServiceAccountConfig, TaskConfig, TenantConfig,
     },
     ingest::{self, json_reply, reply, App, JSON},
     Error, Result,
@@ -69,6 +69,13 @@ fn page_reply(body: Value, next: Option<String>) -> Result<Reply> {
     Ok(reply)
 }
 
+fn disabled_reply(revision: i64) -> Reply {
+    json_reply(
+        200,
+        json!({"policy_revision": revision, "state": "disabled"}),
+    )
+}
+
 pub(crate) async fn api(app: Arc<App>, req: Request<Incoming>, _started: Instant) -> Result<Reply> {
     let path = req.uri().path().to_owned();
     let parts: Vec<_> = path.trim_start_matches('/').split('/').collect();
@@ -91,7 +98,7 @@ pub(crate) async fn api(app: Arc<App>, req: Request<Incoming>, _started: Instant
             let after = position(req.headers())?;
             let tenant = (*tenant).to_string();
             let (revision, page) = read(&app, move |authority| {
-                authority.service_accounts(&key, &tenant, &after)
+                authority.members(&key, &tenant, MemberKind::ServiceAccount, &after)
             })
             .await?;
             page_reply(
@@ -135,6 +142,44 @@ pub(crate) async fn api(app: Arc<App>, req: Request<Incoming>, _started: Instant
             .await
             .map_err(|_| Error::Internal)??;
             Ok(json_reply(200, json!({"policy_revision": revision})))
+        }
+        (
+            &Method::POST,
+            ["api", "v1", "tenant-ids", tenant, "service-accounts", account, "disable"],
+        ) => {
+            let spec: DisableConfig = ingest::json_body(req).await?;
+            let (tenant, account) = ((*tenant).to_string(), (*account).to_string());
+            let app2 = app.clone();
+            // Runs to its end even if the caller leaves.
+            let revision = tokio::task::spawn_blocking(move || {
+                app2.disable_service_account(&key, &tenant, &account, spec.expected_revision)
+            })
+            .await
+            .map_err(|_| Error::Internal)??;
+            Ok(disabled_reply(revision))
+        }
+        (&Method::GET, ["api", "v1", "tenant-ids", tenant, "agents"]) => {
+            let after = position(req.headers())?;
+            let tenant = (*tenant).to_string();
+            let (revision, page) = read(&app, move |authority| {
+                authority.members(&key, &tenant, MemberKind::Agent, &after)
+            })
+            .await?;
+            page_reply(
+                json!({"policy_revision": revision, "agents": page.items}),
+                page.next,
+            )
+        }
+        (&Method::POST, ["api", "v1", "tenant-ids", tenant, "agents", agent, "disable"]) => {
+            let spec: DisableConfig = ingest::json_body(req).await?;
+            let (tenant, agent) = ((*tenant).to_string(), (*agent).to_string());
+            let authority = app.authority().clone();
+            let revision = tokio::task::spawn_blocking(move || {
+                authority.disable_agent(&key, &tenant, &agent, spec.expected_revision)
+            })
+            .await
+            .map_err(|_| Error::Internal)??;
+            Ok(disabled_reply(revision))
         }
         (&Method::POST, ["api", "v1", "tenant-ids", tenant, "agents"]) => {
             let spec: AgentConfig = ingest::json_body(req).await?;
