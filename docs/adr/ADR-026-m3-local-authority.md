@@ -173,5 +173,7 @@ Storage engines stay with G2 ([ADR-025](ADR-025-g2-engine-decision.md)).
 `backend/observe/tests/bootstrap.rs`, `principals.rs`, `authorization.rs`,
 `discovery.rs`, `service_accounts.rs`, `rotation.rs`, `commit_order.rs`,
 `grant_changes.rs`, `policy_api.rs`, `agents.rs`, `agent_tasks.rs`, `lifecycle.rs`,
-`members.rs` and `acceptance.rs`. The owner has accepted TEST-053. TEST-005 and TEST-006 are not complete;
+`members.rs` and `acceptance.rs`. The owner has accepted TEST-053, and TEST-005 for the local M3
+scope: a human, a service account and an agent reading their tenant's status. TEST-006 is
+not complete: it needs authorized telemetry queries and reference fetches;
 see [what the acceptance flow shows](../implementation/otlp-intake.md#m3-acceptance-flow).

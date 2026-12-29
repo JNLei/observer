@@ -319,7 +319,8 @@ and one kind of resource. Without it the request is refused.
   read status [as one of them](#members-m3-slice-10).
 - **No existence leaks.** A caller that is not the owner gets the same `403`
   whether or not the tenant or credential exists. An owner without the grant gets
-  the same `404` as for a missing tenant.
+  the same `404` as for a missing tenant. "The same" means status, body and all headers
+  but `Date`. Response times are not covered: they were not compared and may differ.
 - **Current state.** Each request reads the credential, principal and grants
   together. The whole decision is repeated just before a batch commits, so
   access withdrawn in between stores nothing and returns `401`. So does a capture
@@ -1267,15 +1268,17 @@ additionally account for I2's separate maintenance syncs. Records for TEST-056,
 
 `acceptance.rs` never opens the database, and takes ids and policy revisions from
 replies, so it shows that this much can be managed without a UI or a manual edit. It
-is three sequential flows, the second for disabling principals and the third for members,
-each with one server at a time: another starts after the first was killed. The owner has accepted TEST-053. **It does
-not complete TEST-005 or TEST-006.**
+has three sequential flows, the second for disabling principals and the third for members,
+each with one server at a time: another starts after the first was killed. Two more tests
+compare refusals and check that status keeps to one tenant. The owner has accepted
+TEST-053, and TEST-005 for the local M3 scope, which is reading a tenant's status.
+**TEST-006 is not complete.**
 
 | Test | Shown by the flow | Still open |
 | --- | --- | --- |
 | TEST-053, first authority from clean storage | `init` on nothing; a wrong ticket is refused; one owner per ticket, also after a restart; recovery beside a running server ends the old token and every task, and keeps tenants, accounts and rights | Expiry, the audit, races, crashes and repeated `init` are in `bootstrap.rs` and unit tests, which also use the database. A reboot was not tested, and the audit can only be read with `sqlite3` |
-| TEST-005, same authorization for each kind of principal | The owner, a service account and an agent each do only what they were granted: the owner cannot ingest or read status, a service account lacks what it was not given, and an agent reads status through a task and nothing else | Status is the only action that kinds of principal share: a member, a service account and an agent are each refused and allowed it alike. There are no environments. A revoked member and a disabled agent or service account can do nothing more, also after a restart and recovery. The owner can use a member's token, so the flow does not tell humans apart. Rights withdrawn from the owner or an agent, and a disabled owner, are tested only by editing the database |
-| TEST-006, tenant isolation | Status shows each caller only its own tenant. For the owner, a tenant without the opt-in, and another tenant's account, credential, agent, task or member, get the same `404` as one that does not exist | The identical `404` is shown for the owner only: a service account, member or task gets `403` on every management route, before anything is looked up. No principal but the owner can address another tenant. There is no telemetry query and no reference to fetch yet. Only status and body are compared, not timing |
+| TEST-005, same authorization for each kind of principal | **Accepted for the local M3 scope.** A human (a member), a service account and an agent with a task are each refused and allowed alike to read their tenant's status. Each does only what it was granted, and the owner can neither ingest nor read status. A revoked member and a disabled agent or service account can do nothing more, also after a restart and recovery | Outside that scope: status is the only action they share, and there are no environments. The owner can use a member's token, so the flow does not tell humans apart. Rights withdrawn from the owner or an agent, and a disabled owner, are tested only by editing the database |
+| TEST-006, tenant isolation | Status shows a member, a service account and a task only their own tenant: another tenant's logs and spans, sent under the same service name, change nothing in it. Naming a tenant in a query string or `X-Scope-OrgID` gets `400` on status and intake and stores nothing. For the owner, a tenant without the opt-in, and another tenant's account, credential, agent, task or member, get the same `404` as one that does not exist. For reading and changing grants, so does an id of another kind. A member, service account or task gets the same `403` there for its own, foreign and missing ids | **Not complete.** There is no authorized telemetry query and no reference to fetch yet, so neither they nor hiding what exists from them can be tested. No principal but the owner can address another tenant. Replies are compared by status, body and all headers but `Date`, not by timing |
 
 **No public way yet** to enable or delete a principal, disable the owner, list credentials or tasks, withdraw an operator opt-in, let anyone but its issuer end a
 task, let a member replace its own token, or read the audit other than with `sqlite3`. Credentials are still issued and

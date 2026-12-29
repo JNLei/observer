@@ -195,8 +195,9 @@ and spending) is an entry condition for P7. See the
   each allowed by the operator per tenant, and is merged (PR #66). Slice 10 adds
   [members](otlp-intake.md#members-m3-slice-10): humans of one tenant who can be granted
   status reads, managed by the owner where the operator allows it. The owner has accepted
-  TEST-053. The slices
-  work toward TEST-005 and TEST-006; neither is complete. An
+  TEST-053, and TEST-005 for the local M3 scope, which is reading a tenant's status.
+  TEST-006 is not complete: it needs authorized telemetry queries, which must also hide
+  what exists, and reference fetches. An
   [acceptance flow](otlp-intake.md#m3-acceptance-flow) through commands and API alone
   records what is shown and what is open. Any other delegation, environments, the rest
   of the management API and all other M3 tests remain open.
