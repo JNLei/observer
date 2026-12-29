@@ -19,6 +19,8 @@ The evidence, its limits and the options are in the
 - **Spans:** ClickHouse and VictoriaTraces; VictoriaTraces only with a
   trial-only flush barrier that is not viable for real ingestion.
 - **Metrics:** no evidence.
+- A later process-crash trial and the open durability and license choices are in
+  the [decision brief](../implementation/p2-durability-license.md) (unanswered).
 - TEST-064 compares layouts within ClickHouse, under unmatched memory caps at
   32M rows. The OpenObserve run is unscored. No license review has been done.
 
