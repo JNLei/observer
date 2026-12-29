@@ -13,8 +13,14 @@ use std::path::Path;
 const TENANTS: &str = "/api/v1/tenants";
 const NOTHING: &str = "00000000000000000000000000000000";
 
+/// All that a caller can tell a reply by, except its time: status, then headers but
+/// `Date`, then body. Timing is not compared.
 fn seen(r: Response) -> (u16, Vec<u8>) {
-    (r.status, r.body)
+    let date = |line: &&str| line.to_ascii_lowercase().starts_with("date:");
+    let head = r.head.split_inclusive("\r\n").filter(|line| !date(line));
+    let mut all = head.collect::<String>().into_bytes();
+    all.extend(r.body);
+    (r.status, all)
 }
 
 fn field(r: &Response, key: &str) -> String {
@@ -510,6 +516,243 @@ fn humans_services_and_agents_are_authorized_alike_through_commands_and_api_alon
     recover(&dir);
     let owner = field(&api.bootstrap(&ticket(&dir)), "token");
     check(api, &owner);
+}
+
+/// Whoever asks for the grants of a member or service account, or to change them, cannot
+/// tell from the reply whether an id that is not theirs to manage exists elsewhere, is of
+/// another kind, or is nothing.
+#[test]
+fn refusals_do_not_tell_what_exists() {
+    let root = TempDir::new();
+    let dir = root.0.join("state");
+    run_init(&dir);
+    let (port, _child) = serve_any_port(&dir);
+    let api = Api(port);
+    let owner = field(&api.bootstrap(&ticket(&dir)), "token");
+    let base = |tenant: &str| format!("/api/v1/tenant-ids/{tenant}");
+    let grants =
+        |tenant: &str, kind: &str, id: &str| format!("{}/{kind}/{id}/grants", base(tenant));
+
+    // The same in both tenants, rights included, so that only the ids can matter.
+    struct Tenant {
+        id: String,
+        account: String,
+        member: String,
+        agent: String,
+        tokens: [String; 3],
+    }
+    let [alpha, bravo] = ["alpha", "bravo"].map(|name| {
+        let id = field(&api.post(TENANTS, json!({"tenant": name}), &owner), "id");
+        assert!(allow_agent_tasks(&dir, &id).0);
+        assert!(allow(&dir, "member-management", &id).0);
+        let wanted = json!({"service": "api", "permissions": ["ingest_logs"]});
+        let service = api.post(&format!("{TENANTS}/{name}/credentials"), wanted, &owner);
+        let ann = json!({"name": "ann", "expected_revision": api.revision(&owner, &id)});
+        let member = api.post(&format!("{}/members", base(&id)), ann, &owner);
+        let now = api.revision(&owner, &id);
+        let change = json!({"expected_revision": now, "add": ["read_status"]});
+        let of_ann = grants(&id, "members", &field(&member, "id"));
+        assert_eq!(api.post(&of_ann, change, &owner).status, 200);
+        let agent = field(&create_agent_at(api, &owner, &id, now + 1), "id");
+        let (_, task) = api.task(&owner, &id, &agent);
+        Tenant {
+            account: field(&service, "principal"),
+            member: field(&member, "id"),
+            tokens: [field(&member, "token"), field(&service, "token"), task],
+            agent,
+            id,
+        }
+    });
+    let own = [
+        ("members", &alpha.member),
+        ("service-accounts", &alpha.account),
+    ];
+    let revisions = || [&alpha, &bravo].map(|t| api.revision(&owner, &t.id));
+    let held = || {
+        [&alpha, &bravo].map(|t| {
+            [("members", &t.member), ("service-accounts", &t.account)]
+                .map(|(kind, id)| seen(api.get(&grants(&t.id, kind, id), &owner)))
+        })
+    };
+    let before = (revisions(), held());
+    let now = before.0[0];
+    // A read, a change that would be possible, and one on a stale revision.
+    let ask = |token: &str, tenant: &str, kind: &str, id: &str| {
+        let path = grants(tenant, kind, id);
+        let change = |revision: i64| {
+            let body = json!({"expected_revision": revision, "remove": ["read_status"]});
+            seen(api.post(&path, body, token))
+        };
+        [seen(api.get(&path, token)), change(now), change(now - 1)]
+    };
+
+    let missing = ask(&owner, NOTHING, "members", NOTHING);
+    let denied = ask(&alpha.tokens[0], NOTHING, "members", NOTHING);
+    for (replies, status) in [(&missing, 404), (&denied, 403)] {
+        for reply in replies {
+            assert_eq!(reply, &replies[0]);
+        }
+        // Nothing is in it but what every reply has: no id, position or revision.
+        let text = String::from_utf8(replies[0].1.clone()).unwrap();
+        let (head, body) = text.split_once("\r\n\r\n").unwrap();
+        let mut headers: Vec<_> = head.lines().skip(1).collect();
+        headers.sort();
+        let length = format!("content-length: {}", body.len());
+        let expected = [
+            "cache-control: no-store",
+            "connection: close",
+            &length,
+            "content-type: application/json",
+        ];
+        assert_eq!((replies[0].0, headers), (status, expected.to_vec()));
+        let body: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(body.as_object().unwrap().len(), 1, "{body}");
+    }
+
+    for (kind, mine) in own {
+        let [foreign, other_kind] = match kind {
+            "members" => [&bravo.member, &alpha.account],
+            _ => [&bravo.account, &alpha.member],
+        };
+        for id in [foreign, other_kind, &alpha.agent, NOTHING] {
+            assert_eq!(ask(&owner, &alpha.id, kind, id), missing, "{kind} {id}");
+        }
+        assert_eq!(ask(&owner, &bravo.id, kind, mine), missing);
+        // A member, service account or agent's task is refused the same everywhere, its
+        // own tenant and itself included.
+        for token in &alpha.tokens {
+            for id in [mine, foreign, other_kind, NOTHING] {
+                assert_eq!(ask(token, &alpha.id, kind, id), denied, "{kind} {id}");
+            }
+            assert_eq!(ask(token, &bravo.id, kind, foreign), denied);
+        }
+    }
+    assert_eq!((revisions(), held()), before);
+
+    // The same requests do work on what is there.
+    for ((kind, id), now) in own.into_iter().zip(now..) {
+        let path = grants(&alpha.id, kind, id);
+        let listed = json_value(&api.get(&path, &owner));
+        assert_eq!(listed["policy_revision"], now);
+        let held = listed["grants"].as_array().unwrap();
+        assert!(held.contains(&json!("read_status")));
+        for (revision, status) in [(now - 1, 409), (now, 200)] {
+            let body = json!({"expected_revision": revision, "remove": ["read_status"]});
+            assert_eq!(api.post(&path, body, &owner).status, status);
+        }
+    }
+    assert_eq!(revisions(), [now + 2, before.0[1]]);
+}
+
+/// Traffic of one tenant never shows in the status of another, whoever of it reads: a
+/// human, a service account or an agent. No request can choose its tenant.
+#[test]
+fn status_counts_only_the_callers_tenant() {
+    let root = TempDir::new();
+    let dir = root.0.join("state");
+    run_init(&dir);
+    let (port, _child) = serve_any_port(&dir);
+    let api = Api(port);
+    let owner = field(&api.bootstrap(&ticket(&dir)), "token");
+    // Both tenants have a service of the same name.
+    let [(alpha, service), (_, other)] = ["alpha", "bravo"].map(|name| {
+        let id = field(&api.post(TENANTS, json!({"tenant": name}), &owner), "id");
+        let wanted = json!({"service": "api", "permissions": ["ingest_logs", "ingest_spans"]});
+        let issued = api.post(&format!("{TENANTS}/{name}/credentials"), wanted, &owner);
+        (id, field(&issued, "token"))
+    });
+    let base = format!("/api/v1/tenant-ids/{alpha}");
+    assert!(allow_agent_tasks(&dir, &alpha).0);
+    assert!(allow(&dir, "member-management", &alpha).0);
+    let now = api.revision(&owner, &alpha);
+    let ann = json!({"name": "ann", "expected_revision": now});
+    let ann = api.post(&format!("{base}/members"), ann, &owner);
+    let (ann, human) = (field(&ann, "id"), field(&ann, "token"));
+    let change = json!({"expected_revision": now + 1, "add": ["read_status"]});
+    let path = format!("{base}/members/{ann}/grants");
+    assert_eq!(api.post(&path, change, &owner).status, 200);
+    let agent = field(&create_agent_at(api, &owner, &alpha, now + 2), "id");
+    let (_, task) = api.task(&owner, &alpha, &agent);
+
+    let label = || vec![kv("service.name", any_string("api"))];
+    let logs = || logs_request(vec![make_log(1)], label());
+    let spans = || traces_request(vec![make_span(1)], label());
+    let send = |token: &str, (n_logs, n_spans): (usize, usize)| {
+        for _ in 0..n_logs {
+            assert_eq!(post_logs(port, token, logs()).status, 200);
+        }
+        for _ in 0..n_spans {
+            assert_eq!(post_spans(port, token, spans()).status, 200);
+        }
+    };
+    // The whole status but for the ages, which grow by themselves.
+    let status = |token: &str| {
+        let r = api.get("/v1/status", token);
+        assert_eq!(r.status, 200);
+        let mut v = json_value(&r);
+        for signal in ["logs", "spans"] {
+            let signal = v["signals"][signal].as_object_mut().unwrap();
+            assert!(signal.remove("oldest_unindexed_age_s").is_some());
+        }
+        v
+    };
+    let committed = |v: &Value| {
+        ["logs", "spans"].map(|signal| v["signals"][signal]["committed"].as_u64().unwrap())
+    };
+    let readers = [&human, &service, &task];
+
+    send(&service, (2, 1));
+    let mine = status(&service);
+    assert_eq!(committed(&mine), [2, 1]);
+    assert_eq!(committed(&status(&other)), [0, 0]);
+    for (traffic, total) in [((3, 0), [3, 0]), ((0, 5), [3, 5])] {
+        send(&other, traffic);
+        assert_eq!(committed(&status(&other)), total);
+        for token in readers {
+            assert_eq!(status(token), mine);
+        }
+    }
+
+    // Naming a tenant is refused, whichever it is, and stores nothing.
+    let theirs = status(&other);
+    let number = theirs["tenant"].to_string();
+    let with = |token: &str, method: &str, path: &str, body: &[u8], header: Option<&str>| {
+        let mut headers = vec![("authorization", bearer(token))];
+        if method == "POST" {
+            headers.push(("content-type", "application/x-protobuf".into()));
+        }
+        headers.extend(header.map(|tenant| ("x-scope-orgid", tenant.to_string())));
+        seen(request(port, method, path, body, &headers))
+    };
+    let mine_too = mine["tenant"].to_string();
+    for (method, path, body) in [
+        ("GET", "/v1/status", vec![]),
+        ("POST", "/v1/logs", logs()),
+        ("POST", "/v1/traces", spans()),
+    ] {
+        let refused = with(&service, method, path, &body, Some("nothing"));
+        assert_eq!(refused.0, 400);
+        for token in readers {
+            for tenant in ["bravo", &number, &mine_too] {
+                let query = format!("{path}?tenant={tenant}");
+                assert_eq!(with(token, method, &query, &body, None), refused);
+                assert_eq!(with(token, method, path, &body, Some(tenant)), refused);
+            }
+        }
+    }
+    assert_eq!(status(&other), theirs);
+    for token in readers {
+        assert_eq!(status(token), mine);
+    }
+
+    // Their own traffic does show, to all three alike and only to them.
+    send(&service, (1, 1));
+    let grown = status(&service);
+    assert_eq!(committed(&grown), [3, 2]);
+    for token in readers {
+        assert_eq!(status(token), grown);
+    }
+    assert_eq!(status(&other), theirs);
 }
 
 /// Create the agent `triage` at `revision`.
