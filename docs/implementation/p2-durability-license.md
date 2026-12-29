@@ -12,6 +12,10 @@ follow-ups F4 and F7 of the
 
 ## What the process-crash trial showed
 
+This section covers the 12-round trial alone, which exercised no concurrent
+writers, no kill during a write and no Observer recovery. Other merged evidence
+for bounded cases [follows it](#other-merged-crash-evidence).
+
 Sources: [Item 13 report](p2-process-crash.md),
 [report.json](p2-process-crash/report.json),
 [harness](../../benchmarks/storage/src/process_crash.rs) and
@@ -37,6 +41,12 @@ range reads and 540 trace reads (80 per logs round, 10 per spans round). Every
 trial is `killed` and `recovered` with no failure. No cross-tenant row was
 observed. That rests on the harness's checks: the report holds counts, not rows.
 
+**The VictoriaTraces 200 is not an acknowledgement on its own.** A plain insert
+answered 200 without the barrier did not survive a kill: **74,457 of 74,457
+acknowledged spans were missing** over 30 kills with 12 writers
+([evidence pack](p2-g2-evidence.md#spans)). Every VictoriaTraces success in this
+brief includes the barrier.
+
 **ClickHouse syncs.** The harness checked the four table settings and the
 writer's `async_insert`, and one separate probe insert per signal, made after
 the recovery reads, recorded 11 file and 3 directory sync events. This shows
@@ -45,15 +55,47 @@ covered, that they finished before the reply, or that data reached stable media.
 The adapter itself declares that macOS `fsync` may leave data in the drive cache.
 Loki and VictoriaTraces sync events were not observed.
 
-**These are store observations, not an Observer guarantee.** The trial did not
-go through Observer's intake, ingest log, consumer, checkpoint or authorization.
-Under the PROPOSED design, Observer's reply to a source depends on its ingest log
-(spec §27.4), while a store's success lets the consumer checkpoint advance. A
-store that loses rows after that point is a gap this trial does not close.
+## Other merged crash evidence
+
+These are earlier recorded runs, not rerun here. Each is bounded, and none
+traced sync order or cut power.
+
+- **ClickHouse adapter, kills with inserts in flight:** the
+  [`crash_retry` proofs](../../benchmarks/storage/src/clickhouse_proofs.rs) run 12
+  writers, SIGKILL the server, retry every unacknowledged batch and require every
+  acknowledged and retried batch to be whole. The
+  [recorded run](test-064-clickhouse-layouts.md#7-added-to-scriptsbench-storagesh)
+  passed 9 of 9 proofs; for the two-day variant it reports 60 kills, 670
+  unacknowledged inserts written again and no batch other than whole.
+- **ClickHouse layout tables, not the adapter's table:**
+  [kills with 4 writers](test-064-clickhouse-layouts.md#6-kills-while-batches-crossed-midnight)
+  left every acknowledged batch whole. Under daily partitions some
+  *unacknowledged* batches were half-stored until retried.
+- **VictoriaTraces adapter with the barrier:** the
+  [kill-during-insert proof](../../benchmarks/storage/src/victoriatraces_proofs.rs)
+  uses 4 writers, requires at least 30 kills and no acknowledged or retried
+  write lost. The
+  [recorded run](p2-real-store-recovery.md#shared-suites) passed 7 of 7 proofs.
+- **Loki:** no kill-during-write evidence was found.
+- **Observer intake, ingest log and consumer, all four cases:** the
+  [recovery runs](p2-real-store-recovery.md) sent OTLP through them to the trial
+  adapters by way of a benchmark shim. Indexed positions held during a store
+  outage, and rows matched after a store restart and explicit same-ID replay.
+  VictoriaTraces showed none of the two rows of the interrupted barrier until
+  replay. Batches held two records, on one node, with no Observer or shim restart
+  ([bounds](p2-g2-evidence.md#recovery-evidence-is-bounded)).
+
+**Still not an Observer guarantee.** The 12-round trial bypassed Observer, and
+the recovery runs are bounded trials without production integration or M3
+authorization. Under the PROPOSED design, Observer's reply to a source depends on
+its ingest log (spec §27.4). The current log
+[deletes a batch once it is settled as accepted](../../backend/ingest-log/src/lib.rs),
+unless it is under an authority hold. A store that loses rows after that cannot
+have them replayed from the log in the ordinary case.
 
 **Open for every candidate:** host, kernel, power and disk failure; sync before
-reply; a kill during a write, merge, flush or compaction; concurrency, volume and
-backlog; replication and node loss (G1b); Linux; end-to-end recovery.
+reply; kills aimed at merge, flush or compaction; sustained volume and backlog;
+replication and node loss (G1b); Linux.
 
 ## Upstream statements
 
@@ -83,6 +125,14 @@ Proposed bar for a logs or spans store, on a declared single-node target:
 
 **No candidate has been shown to meet this.** Meeting it would not select one.
 
+Both options below share items 1 to 3 and differ only in failure scope. Both
+are forms of option (a) of
+[F4](p2-g2-evidence.md#follow-ups) (demonstrated sync-before-ack and a declared
+failure scope): item 1 and the declared scope in item 3 match it, while item 2
+and the usable write path are added by this brief. F4 option (b), accepting
+"configured, unverified" with the scope written down, would drop item 1; the
+owner can still choose it, and it is not recommended here.
+
 **Question: must the MVP also survive host or power loss?**
 
 | Option | Consequence | Evidence needed beyond items 1 to 3 |
@@ -91,9 +141,9 @@ Proposed bar for a logs or spans store, on a declared single-node target:
 | **B. Required** | A selection waits for target-hardware evidence | Declared OS, filesystem, disk and write-cache policy; ordered file and directory syncs before each reply; repeated abrupt host or power cuts under load, including merge and flush; the same loss and tenant checks, with a control that shows loss is detected |
 
 A is recommended to keep the MVP claim to what can be tested without destructive
-hardware work. It accepts that a power cut may lose acknowledged data unless the
-ingest log still holds it, which no design or test currently promises. Neither
-option covers node or disk loss. No test is authorized or run by this brief.
+hardware work. It accepts that a power cut may lose acknowledged data: the
+ingest log ordinarily no longer holds a batch the store accepted. Neither option
+covers node or disk loss. No test is authorized or run by this brief.
 
 ## License findings
 
@@ -114,8 +164,9 @@ OpenObserve (peer only) is not covered here.
 **Running is not distributing.** The summary below is of the license texts; how
 they apply to a real Observer deployment or package has not been analysed.
 
-- **Operator-managed services:** the operator obtains and runs unmodified,
-  independent stores, and Observer ships none of their binaries. Apache section 4
+- **Operator-managed services:** the operator obtains unmodified, independent
+  stores from their own suppliers and runs them, and Observer supplies none of
+  their artifacts. Apache section 4
   conditions attach to reproducing and distributing, not to running. AGPL
   permits running the unmodified program (section 2).
 - **Distribution, including separate binaries in an Observer bundle** (archive,
@@ -141,8 +192,12 @@ they apply to a real Observer deployment or package has not been analysed.
 
 | Option | Consequence |
 | --- | --- |
-| **A. External, operator-managed services (recommended)** | Observer documents supported versions and settings and ships no store binary. Operators carry installation and upkeep |
-| **B. Bundle store binaries** | Simpler installation; Observer becomes a distributor of each bundled artifact |
+| **A. External, operator-managed services (recommended)** | Operators obtain store artifacts from their own suppliers. Observer documents supported versions and settings and supplies no store binary or image. Operators carry installation and upkeep |
+| **B. Observer supplies store artifacts** | Simpler installation; Observer becomes a distributor of each artifact it supplies, such as one bundled in an archive, image or installer |
+
+The test is who actually supplies the artifact, not the packaging format. An
+installer or chart that downloads or references store artifacts is not settled by
+this choice: refer the concrete arrangement to artifact and distribution review.
 
 Under either option, before **anything** is distributed that includes, or is
 derived from, third-party code, audit the exact artifacts: artifact and
