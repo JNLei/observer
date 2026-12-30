@@ -30,7 +30,7 @@ and no lost field. Full ingest throughput parity is required; no weakening via
 tolerances.
 
 Peers: OpenObserve for logs and spans, Langfuse for LLM runs, a metrics engine
-chosen at G2; plus N0 (Collector direct to the same store).
+chosen at G2-M (P4 entry); plus N0 (Collector direct to the same store).
 
 For OpenObserve, use the reported run totals (about 95k/s) only as context; do
 not combine the storage run and the speed run for a rate. The about 883 B/document

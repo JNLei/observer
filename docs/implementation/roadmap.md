@@ -43,9 +43,9 @@ M3 authorization remains a prerequisite throughout.
 | v0.6 phase | Extends milestone(s) | Exit |
 | --- | --- | --- |
 | P1 ingest log and typed schema (logs/spans) | M2, M4, M5 | TEST-056–061, 066; TEST-062 (logs, spans); limits in [ADR-024](../adr/ADR-024-p1-exit-criteria.md) |
-| P2 storage candidates and layouts | M2, M4 | TEST-064, G2; logs/spans peer run; TEST-038 (from P1); real-store checks |
+| P2 storage candidates and layouts | M2, M4 | TEST-064, G2 (logs, spans); logs/spans peer run; TEST-038 (from P1); real-store checks |
 | P3 investigation API | M6 | TEST-065, small agent pilot |
-| P4 metrics path and exemplars | M4 | TEST-045, TEST-062 (metrics), scored peer run |
+| P4 metrics path and exemplars | M4 | Entry: G2-M ([ADR-025](../adr/ADR-025-g2-engine-decision.md)), and G4 before the scored peer run. Exit: TEST-045, TEST-062 (metrics), scored peer run |
 | P5 LLM run projection and evaluation writes | M7, M8 | TEST-016, 031, 046, TEST-062 (LLM runs), scored peer run |
 | P6 integrated mixed load and recovery | M9 | TEST-067 |
 | P7 held-out agent comparison | M9 | TEST-068 |
