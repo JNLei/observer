@@ -18,6 +18,8 @@ pub mod peer;
 pub mod process_crash;
 pub mod promote;
 pub mod recovery;
+#[cfg(test)]
+mod retrieval;
 pub mod suite;
 pub mod victoriatraces;
 pub mod victoriatraces_proofs;
