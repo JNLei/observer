@@ -768,7 +768,7 @@ Implementation sessions MUST NOT:
 
 1. Establish repository structure, decision register, public API design process and testing strategy.
 
-1. Define the workload/acceptance charter and build the production-shaped Rust-versus-Go prototype in Section 24 before broad backend implementation.
+1. Define the workload/acceptance charter and build the production-shaped Rust-versus-Go prototype in Section 24 before broad backend implementation. (Schedule update, owner approval e1814: full TEST-038 is now a P6 exit, Section 31.2; this step no longer precedes earlier phases.)
 
 1. Build a minimal independently running local management/auth layer and backend API with headless smoke tests.
 
@@ -1783,16 +1783,18 @@ Component tests (TEST-056–066) run after each part is implemented; integrated 
 | --- | --- | --- |
 | P0 | This docs revision | G0 |
 | P1 | Ingest log and typed schema for logs and spans, existing adapters as consumers | TEST-056–061, 066; TEST-062 (logs, spans). TEST-057 recorded with no pass line; TEST-058, 060 (test destination), 061 (partial) and 066 (test evidence) as limited by [ADR-024](docs/adr/ADR-024-p1-exit-criteria.md) |
-| P2 | Storage candidates and layouts | TEST-064, G2 (logs, spans); logs/spans peer run; TEST-038 (from P1); a real store for outage, position and visibility checks |
+| P2 | Storage candidates and layouts | TEST-064, G2 (logs, spans); logs/spans peer run; a real store for outage, position and visibility checks |
 | P3 | `describe_scope`, `aggregate`, `search`, cursors, then `compare`, samples, changes | TEST-065, small agent pilot |
 | P4 | Metrics path and exemplars | Entry: G2-M, and G4 before the scored peer run. Exit: TEST-045, TEST-062 (metrics), scored peer run |
 | P5 | LLM run projection and evaluation writes | TEST-016, 031, 046, TEST-062 (LLM runs), scored peer run |
-| P6 | Integrated mixed load and recovery | TEST-067 |
+| P6 | Integrated mixed load and recovery | TEST-067; TEST-038 (from P2) |
 | P7 | Held-out agent comparison | TEST-068 |
 
-**P1 exit changes (owner approved 2026-12-25, [ADR-024](docs/adr/ADR-024-p1-exit-criteria.md)).** TEST-063 moved out of P1 and is still required before large agent payloads. TEST-038 and the logs/spans peer comparison moved to P2. TEST-057 has no pass or fail line until a product to compare against is chosen. TEST-061 is accepted as partial, with no `possible_retry` flag until P3. TEST-066 is accepted on test evidence; the default setup does not recover stuck slots. TEST-058, 060 and query visibility are accepted against a test destination without every crash combination. The D1 speed test stays a gate, decided case by case. Short throughput bursts are accepted for TEST-057 in place of a sustained rate, which is not claimed. P1 closes without crash-image capture, exhaustive failure combinations and cross-process faults, which stay deferred.
+**P1 exit changes (owner approved 2026-12-25, [ADR-024](docs/adr/ADR-024-p1-exit-criteria.md)).** TEST-063 moved out of P1 and is still required before large agent payloads. TEST-038 and the logs/spans peer comparison moved to P2 (the TEST-038 destination is superseded: it is now a P6 exit, owner approval e1814). TEST-057 has no pass or fail line until a product to compare against is chosen. TEST-061 is accepted as partial, with no `possible_retry` flag until P3. TEST-066 is accepted on test evidence; the default setup does not recover stuck slots. TEST-058, 060 and query visibility are accepted against a test destination without every crash combination. The D1 speed test stays a gate, decided case by case. Short throughput bursts are accepted for TEST-057 in place of a sustained rate, which is not claimed. P1 closes without crash-image capture, exhaustive failure combinations and cross-process faults, which stay deferred.
 
-P2 pins a provisional peer version and baseline before its exploratory (unscored) peer comparison, which tests commit and storage cost early. G4 (peer latency objectives, pinned versions, machine) supersedes the provisional pin and is an entry condition for the first scored peer run (P4 onward) and must be decided before it. G5 (held-out set and spending) is an entry condition for P7, before opening the set. TEST-038 (Rust/Go language gate) runs in P2 on the owned-backend slice before broad language commitment, as in M2. In the roadmap, P1 and P2 extend M2, M4 and M5; P3 extends M6; P4 extends M4; P5 extends M7 and M8; P6 and P7 feed M9. Milestones are not renumbered; M3 authorization remains a prerequisite.
+P2 pins a provisional peer version and baseline before its exploratory (unscored) peer comparison, which tests commit and storage cost early. G4 (peer latency objectives, pinned versions, machine) supersedes the provisional pin and is an entry condition for the first scored peer run (P4 onward) and must be decided before it. G5 (held-out set and spending) is an entry condition for P7, before opening the set. TEST-038 (Rust/Go language gate) is a P6 exit (moved from P2, owner approval e1814). Its test contract and M2 linkage are unchanged: it runs on the owned-backend slice before broad language commitment, and it is open (NOT RUN). In the roadmap, P1 and P2 extend M2, M4 and M5; P3 extends M6; P4 extends M4; P5 extends M7 and M8; P6 and P7 feed M9. Milestones are not renumbered; M3 authorization remains a prerequisite.
+
+**Metrics evidence before G2-M ([ADR-025](docs/adr/ADR-025-g2-engine-decision.md)).** Unscored, exploratory metrics candidate and license evidence may be collected before G2-M. That work is outside the P2 and P4 exits and does not require G4. Production metrics implementation follows engine selection at G2-M. Scored peer work still requires G4.
 
 ### 31.3 Decision gates
 

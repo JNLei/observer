@@ -227,7 +227,7 @@ a metrics peer to be chosen at G2-M; this pack gives no basis for that choice.
 | ADR-020 | PROPOSED |
 | TEST-064 | run and published, with the limits above |
 | TEST-011 | qualified; not marked met |
-| TEST-038 (Rust/Go gate) | **NOT RUN; a separate, unresolved P2 exit** that no G2 choice closes |
+| TEST-038 (Rust/Go gate) | **NOT RUN; open.** Now a P6 exit, not a P2 exit (e1814, [ADR-024](../adr/ADR-024-p1-exit-criteria.md#amendment-test-038-moves-to-p6)) |
 | TEST-067 | NOT RUN; G4 precedes the first scored peer run |
 | M3 authorization | **required before production integration**; all adapters are trial code |
 | Owned ingest log | kept provisionally by the project manager, not the owner ([ADR-024](../adr/ADR-024-p1-exit-criteria.md) Part 2), to be revisited when a real store exists in P2; not revisited here. ADR-017 stays PROPOSED; G1a and G1b stay open |
@@ -258,6 +258,10 @@ remain trial candidates under any "select none".
   scope P2 does not complete.
 - **Metrics no longer holds P2.** G2-M is decided at P4 entry (spec §31.3);
   metrics evidence (TEST-045, TEST-062 metrics) is still planned in P4.
+  Unscored exploratory metrics candidate and license evidence may be collected
+  before G2-M; it is outside the P2 and P4 exits and does not require G4.
+  Production metrics implementation follows engine selection, and scored peer
+  work still requires G4.
 
 ### Follow-ups
 

@@ -38,8 +38,13 @@ Owner approved (Item 19, approval event e1806):
   [ADR-022](ADR-022-peer-matching-gate.md)) is chosen there.
 - **G4** is still required before any scored peer work, including P4's.
 
+Before G2-M, unscored exploratory metrics candidate and license evidence may be
+collected. That work is outside the P2 and P4 exits and does not require G4.
+Production metrics implementation follows engine selection at G2-M. Scored peer
+work still requires G4.
+
 This answers follow-up F1 (split by signal) and moves the timing in F2 with the
-metrics decision. It selects no engine, and changes no P2 test gate, M3
+metrics decision. The split selects no engine, and changes no P2 test gate, M3
 sequencing, durability or deployment choice, or the audit required before
 anything is bundled or distributed
 ([decision brief](../implementation/p2-durability-license.md#choice-2-how-stores-reach-a-deployment)).
@@ -83,7 +88,9 @@ All engine answers are unanswered.
 - P2 no longer waits for a metrics decision; its other exits are unchanged.
 - No production store dependency is adopted and `backend/observe` is unchanged.
 - M3 authorization remains a prerequisite for production integration.
-- TEST-038 stays a separate, unresolved P2 exit; this ADR does not address it.
+- TEST-038 is open. It is no longer a P2 exit: it is a P6 exit (owner approval
+  e1814, [ADR-024](ADR-024-p1-exit-criteria.md#amendment-test-038-moves-to-p6));
+  this ADR does not address it.
 - P2 is not complete.
 
 ## Validation

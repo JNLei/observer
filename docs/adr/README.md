@@ -12,7 +12,8 @@ ADR-022 and ADR-023, and record the v0.6 ingest log, delivery positions,
 typed signals, storage candidates, investigation API, peer-matching gate and
 agent-effectiveness gate.
 
-ADR-024 records the owner-approved changes to the P1 exit criteria (ACCEPTED)
+ADR-024 records the owner-approved changes to the P1 exit criteria (ACCEPTED,
+with a later amendment moving TEST-038 to P6)
 and, separately, the project manager's provisional decision to keep the owned
 ingest log (not an owner approval).
 
