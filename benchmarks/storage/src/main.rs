@@ -176,7 +176,17 @@ async fn main() -> Result<()> {
             &config,
         )
         .await
-        .with_context(|| format!("the store's data and log are in {}", directory.display()))?;
+        .map_err(|error| {
+            // A run refused before its store started left nothing to look at.
+            if directory.exists() {
+                error.context(format!(
+                    "the store's data and log are in {}",
+                    directory.display()
+                ))
+            } else {
+                error
+            }
+        })?;
         std::fs::write(&arguments.out, format!("{document:#}\n"))?;
         std::fs::remove_dir_all(&directory)?;
         println!("retrieval passed; report in {}", arguments.out.display());

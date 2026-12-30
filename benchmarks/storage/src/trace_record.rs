@@ -7,7 +7,7 @@
 use crate::clickhouse::encode_data;
 use crate::clickhouse_server::ClickHouseServer;
 use crate::contract::{
-    Adapter, BatchId, Call, Page, RecordId, Row, Signal, StoredRow, TenantId, TraceId, Window,
+    Adapter, BatchId, Call, Data, Page, RecordId, Row, Signal, StoredRow, TenantId, TraceId, Window,
 };
 use crate::harness::LokiHarness;
 use crate::loki::Loki;
@@ -93,6 +93,44 @@ fn traced(rows: &[Row], trace: TraceId) -> Result<Vec<Row>> {
         }
     }
     Ok(found)
+}
+
+/// Refuse a time base that the fixture's times, or the end of its window, would
+/// overflow. Touches no store.
+fn check_time_base(config: &Config) -> Result<()> {
+    let unbased = Config {
+        time_base_ns: 0,
+        ..config.clone()
+    };
+    let mut last = 0;
+    for (owner, count) in OWNERS {
+        for row in log_rows(&unbased, Corpus::default(), owner, count)? {
+            if let Data::Log(log) = row.data {
+                let record = log.record;
+                last = last
+                    .max(record.time_unix_nano)
+                    .max(record.observed_time_unix_nano);
+            }
+        }
+        for row in span_rows(&unbased, Corpus::default(), owner, count)? {
+            if let Data::Span(span) = row.data {
+                let span = span.span;
+                last = span
+                    .events
+                    .iter()
+                    .map(|event| event.time_unix_nano)
+                    .fold(last.max(span.end_time_unix_nano), u64::max);
+            }
+        }
+    }
+    // The window ends one past the latest time.
+    let largest = u64::MAX - last - 1;
+    ensure!(
+        config.time_base_ns <= largest,
+        "time base {} ns is too large: the fixture's times fit only up to {largest} ns",
+        config.time_base_ns
+    );
+    Ok(())
 }
 
 async fn chain<A: Adapter>(adapter: &A, config: &Config, signal: Signal) -> Result<Chain> {
@@ -232,6 +270,7 @@ async fn chain<A: Adapter>(adapter: &A, config: &Config, signal: Signal) -> Resu
 pub async fn chains<A: Adapter>(adapter: &A, config: &Config) -> Result<Vec<Chain>> {
     let signals = adapter.declarations().signals;
     ensure!(!signals.is_empty(), "no signals declared");
+    check_time_base(config)?;
     let mut found = Vec::new();
     for &signal in signals {
         let one = timeout(CASE_LIMIT, chain(adapter, config, signal))
@@ -263,6 +302,7 @@ pub async fn run(
     directory: &Path,
     config: &Config,
 ) -> Result<Json> {
+    check_time_base(config)?;
     match store {
         "loki" => {
             let loki_config = loki_config.context("Loki config required")?;
@@ -335,6 +375,43 @@ mod tests {
             assert_ne!(a.input_sha256, b.input_sha256);
             assert_ne!(a.record, b.record);
         }
+    }
+
+    #[tokio::test]
+    async fn a_time_base_is_refused_only_when_the_fixture_cannot_fit() {
+        // The latest fixture time is the end of span 24 of seed 42.
+        let last = 42 * 1_000_000 + 24 * 10_000 + 500 + 24;
+        let edge = |time_base_ns| Config {
+            time_base_ns,
+            ..config("edge", 42)
+        };
+        let largest = u64::MAX - last - 1;
+
+        let found = chains(&Memory::default(), &edge(largest)).await.unwrap();
+        assert_eq!(found.len(), 2);
+
+        let memory = Memory::default();
+        let error = chains(&memory, &edge(largest + 1)).await.unwrap_err();
+        assert!(error.to_string().contains("too large"), "{error:#}");
+        let tenant = TenantId::new("edge-logs-a").unwrap();
+        let everything = Window {
+            start_ns: 0,
+            end_ns: u64::MAX,
+        };
+        let page = memory
+            .time_range(Call::new(&tenant), Signal::Logs, everything, LIMIT)
+            .await
+            .unwrap();
+        assert!(page.rows.is_empty(), "wrote before refusing");
+
+        // Refused before any store is started or its directory made.
+        let directory = std::env::temp_dir().join(format!("obs-tr-{}", std::process::id()));
+        let missing = Path::new("no-such-binary");
+        let error = run("clickhouse", missing, None, &directory, &edge(u64::MAX))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("too large"), "{error:#}");
+        assert!(!directory.exists());
     }
 
     #[tokio::test]

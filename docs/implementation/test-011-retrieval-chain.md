@@ -16,7 +16,13 @@ corpus rows for two tenants whose record and trace IDs collide, then:
 3. looks up one record seen in that trace.
 
 The seed picks the trace and the record. Each reply is compared, typed, with what
-was written, and must not be truncated. The report lists IDs, times and a digest
+was written, and must not be truncated. A time base too large for the fixture's
+times is refused before any store starts.
+
+A log's trace holds one row, because the corpus gives each log its own trace ID,
+so the log trace-to-record step narrows nothing; a span's trace holds eight. The
+window here holds every row written. Exclusion of rows outside a window is shown
+by the original suite's `time_range` check, not by this fixture. The report lists IDs, times and a digest
 of each whole record, with a digest of the input, so reports from runs with the
 same seed and time base can be compared. Time limits, response caps and native
 queries stay inside each adapter.
@@ -59,7 +65,11 @@ No script compares the reports; compare `chains` by signal by hand.
 - **Sync: UNVERIFIED.** Both required sync assertions remain unverified. The
   pinned ClickHouse tracing source could not establish that a sync is attributed
   to a request, without loss, before its HTTP success. No sync tracing harness is
-  implemented, and no durability requirement is waived.
+  implemented, and no durability requirement is waived. The limit rests on the
+  pinned
+  [ClickHouse source](https://github.com/ClickHouse/ClickHouse/blob/v26.12.7.8-stable/src/Storages/MergeTree/MergeTreeSink.cpp#L133-L140)
+  and, since that pin is macOS only, on the scope of Apple's
+  [file system calls guidance](https://developer.apple.com/library/archive/documentation/Performance/Conceptual/FileSystem/Articles/FileSystemCalls.html).
 - No restart, replay, retry, late data, concurrency, load or performance.
 - No metrics adapter.
 - Rows are few and fit every limit; the suite covers truncation.
