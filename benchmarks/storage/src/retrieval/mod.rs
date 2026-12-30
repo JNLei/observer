@@ -26,8 +26,9 @@ const MAX_PAGE: usize = 5;
 const SCAN: usize = 16;
 const TIME_LIMIT: Duration = Duration::from_secs(1);
 
-/// A record's versions can be at any time, and one that is overlooked would make
-/// an ambiguous record look sound.
+/// A record's versions can be at any time, and one that is overlooked makes an
+/// ambiguous record look sound. A window leaves out its end, so a version at
+/// `u64::MAX` itself is overlooked.
 const EVER: Window = Window {
     start_ns: 0,
     end_ns: u64::MAX,
@@ -62,8 +63,9 @@ struct Metadata {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 struct LogPage {
     logs: Vec<Metadata>,
-    /// The caller's own rows left out here because their record has several
-    /// versions or changed during the query.
+    /// How many pairs of time and record ID were left out here, all the caller's
+    /// own, because the record has several versions or changed during the query.
+    /// Versions at one time count once, and at two times twice.
     withheld: usize,
     next: Option<String>,
 }
@@ -282,6 +284,8 @@ impl<'a, A: Adapter> Retrieval<'a, A> {
         rows.dedup_by_key(|row| position(row));
         if rows.is_empty() && page.truncated {
             // More rows at one time than a page may read: no way to go on.
+            // That says something about the rows, so it too needs a live right.
+            self.recheck(&session)?;
             return Err(Refusal::TooBroad);
         }
         let more = page.truncated || rows.len() > limit;

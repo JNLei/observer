@@ -37,7 +37,8 @@ grant in a tenant that nobody holds by default.
   of the whole record. It works only for the subject it was issued to, and only with
   a live grant. Page cursors are made and bound the same way.
 - **Versions.** A record is shown and resolved only while it has exactly one version.
-  A query counts the caller's own rows it left out; a fetch says not found.
+  A query counts the pairs of time and record ID it left out, all the caller's own, so
+  a record with versions at two times can count twice; a fetch says not found.
 
 ## What the tests show
 
@@ -50,12 +51,12 @@ grant in a tenant that nobody holds by default.
 | `foreign_forged_and_missing_references_look_the_same` | One identical reply, byte for byte, for references of another tenant, of another subject, made up, and to the caller's deleted record |
 | `a_reference_is_bound_to_its_signal` | A log's reference is unknown for spans, and a span with the log's ID changes nothing |
 | `ambiguous_stale_and_deleted_records_are_withheld` | Two versions at one time or hours apart, a replaced version and a deleted record, each without effect on the other tenant's |
-| `a_lost_right_stops_every_page_fetch_and_release` | Grant withdrawn, scope narrowed, credential revoked or expired, authority down: before the request and during each of its store reads, for a first page, a next page and a fetch |
+| `a_lost_right_stops_every_page_fetch_and_release` | Grant withdrawn, scope narrowed, credential revoked or expired, authority down: before the request and during each of its store reads, for a first page, a next page, a page that would be refused as too broad, and a fetch |
 | `a_request_ends_as_the_caller_it_began_as` | A credential that changes tenant during a request ends it |
 | `an_unavailable_authority_or_store_says_nothing_about_the_target` | The same reply for own, foreign and made up references, and no store message |
 | `another_tenants_activity_changes_nothing` | See the next table |
 | `a_page_reads_a_bounded_number_of_rows` | Listing a page reads at most 16 rows, plus up to two for each record in it, and running out is an error, not an end |
-| `a_store_that_drops_the_tenant_filter_is_caught` | The comparisons fail on the suite's `DropsTenantFilter` control |
+| `a_store_that_drops_the_tenant_filter_is_caught` | A separate check, not a rerun of the tests above: on the suite's `DropsTenantFilter` control, a page shows the other tenant's record and withholds some of the caller's |
 
 ### What another tenant's activity was compared on
 
@@ -65,7 +66,7 @@ caller's pages too, then deletes, reads and loses its rights.
 | Observation | Compared? |
 | --- | --- |
 | Results, references and cursors | Yes, whole replies |
-| Page boundaries, and the rows left out | Yes |
+| Page boundaries, and the number of time and ID pairs left out | Yes |
 | Counts | Only the adapter's own aggregate for the tenant; the fixture offers callers no count |
 | Budgets | The number, arguments and size of store reads, and the limit of 16 rows to list a page. There is no byte, cost or concurrency budget to compare |
 | Watermarks, freshness | **No.** Neither the adapter contract nor the fixture has any |
@@ -84,7 +85,9 @@ caller's pages too, then deletes, reads and loses its rights.
   record is concerned, but timing must be measured on the real path.
 - Nothing remembers a deletion. If the very same version is written again, as a late
   replay could, the old reference resolves again; the test records this.
-- To find other versions, a lookup covers all of time. Real stores may refuse or
+- A lookup covers every time but the last, `u64::MAX`, because a window leaves out its
+  end. A conflicting version at that time is missed, and the record looks sound.
+- To find other versions, a lookup spans nearly all of time. Real stores may refuse or
   charge for that, and one lookup per row is not a design for production.
 - Pages are not a snapshot: the caller's own writes between pages can show.
 - The key of the digests is a constant and issued references stay in memory without

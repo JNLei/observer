@@ -606,14 +606,31 @@ async fn a_lost_right_stops_every_page_fetch_and_release() {
         ("credential expired", |a| a.set_time(LATER), Refusal::Denied),
         ("authority down", |a| a.set_down(true), Refusal::Unavailable),
     ];
-    // Reads: the page and each of its records, or the one record.
-    for (step, reads) in [("first page", 5), ("next page", 3), ("fetch", 1)] {
+    // Reads: the page and each of its records, or the one record. The ninth page
+    // of a crowded moment only finds that it cannot go on.
+    const CROWDED: &str = "ninth page";
+    for (step, reads) in [
+        ("first page", 5),
+        ("next page", 3),
+        (CROWDED, 1),
+        ("fetch", 1),
+    ] {
         for (what, change, refusal) in changes {
             for nth in 0..=reads + 1 {
-                let (memory, authority) = world().await;
+                let (mut memory, authority) = world().await;
+                if step == CROWDED {
+                    memory = Memory::default();
+                    write(&memory, "alpha", &crowd(SCAN + 1)).await;
+                }
                 let store = Watched::new(&memory, &authority);
                 let logs = Retrieval::new(&store, &authority);
-                let page = first(&logs, ALPHA, "2").await.unwrap();
+                let mut page = first(&logs, ALPHA, "2").await.unwrap();
+                if step == CROWDED {
+                    for _ in 2..=8 {
+                        let cursor = page.next.unwrap();
+                        page = next(&logs, ALPHA, &cursor).await.unwrap();
+                    }
+                }
                 let issued = logs.issued.lock().unwrap().clone();
                 store.take();
                 *store.during.lock().unwrap() = Some((nth, change));
@@ -622,13 +639,19 @@ async fn a_lost_right_stops_every_page_fetch_and_release() {
                 }
                 let reply = match step {
                     "first page" => bytes(&first(&logs, ALPHA, "4").await),
-                    "next page" => bytes(&next(&logs, ALPHA, page.next.as_ref().unwrap()).await),
+                    "next page" | CROWDED => {
+                        bytes(&next(&logs, ALPHA, page.next.as_ref().unwrap()).await)
+                    }
                     _ => bytes(&fetch(&logs, ALPHA, &page.logs[0].reference).await),
                 };
                 let made = store.take().len();
                 if nth > reads {
                     // Nothing changed in time, so the request is answered.
-                    assert!(reply.starts_with(br#"{"Ok""#), "{step}");
+                    if step == CROWDED {
+                        assert_eq!(reply, bytes::<()>(&Err(Refusal::TooBroad)));
+                    } else {
+                        assert!(reply.starts_with(br#"{"Ok""#), "{step}");
+                    }
                     assert_eq!(made, reads, "{step}");
                     continue;
                 }
@@ -793,15 +816,20 @@ async fn another_tenants_activity_changes_nothing() {
     assert_ne!(after.counted, before.counted);
 }
 
+/// Records that share one time.
+fn crowd(count: usize) -> Vec<Row> {
+    let row = |n| log(&format!("log-{n:02}"), 0, ALPHA_SEVERITY);
+    (0..count).map(row).collect()
+}
+
 /// A tenant's own rows do count against what a page may read, and running out is
 /// said, not passed off as the end.
 #[tokio::test]
 async fn a_page_reads_a_bounded_number_of_rows() {
     let authority = authority();
-    let row = |n: usize| log(&format!("log-{n:02}"), 0, 9);
     for (stored, refused) in [(SCAN, false), (SCAN + 1, true)] {
         let memory = Memory::default();
-        write(&memory, "alpha", &(0..stored).map(row).collect::<Vec<_>>()).await;
+        write(&memory, "alpha", &crowd(stored)).await;
         let store = Watched::new(&memory, &authority);
         let logs = Retrieval::new(&store, &authority);
         let mut page = first(&logs, ALPHA, "2").await;
@@ -822,8 +850,9 @@ async fn a_page_reads_a_bounded_number_of_rows() {
     }
 }
 
-/// The comparisons above must be able to fail: over a store that forgets the
-/// tenant filter, alpha sees bravo's record and its own are disturbed.
+/// A check of its own, which runs none of the tests above: over a store that
+/// forgets the tenant filter, alpha's page shows bravo's record and withholds
+/// some of alpha's.
 #[tokio::test]
 async fn a_store_that_drops_the_tenant_filter_is_caught() {
     let (memory, authority) = (Memory::default(), authority());
