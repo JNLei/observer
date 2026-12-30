@@ -4,13 +4,16 @@
 # for ClickHouse and VictoriaTraces the proofs the suite cannot make. The last
 # two are pinned for macOS arm64 only and are skipped elsewhere. Not part of CI;
 # the offline tests of storage-bench run there. With --recovery, run only the
-# Observer-to-store recovery cases with the same pins.
+# Observer-to-store recovery cases with the same pins. With --retrieval, run only
+# the time, trace, record chain (TEST-011 surrogate) on the pins already present:
+# it downloads nothing, and a store without its pin is NOT RUN and fails the run.
 set -eu
 
 case "${1:-}" in
     '') mode=storage ;;
     --recovery) mode=storage-recovery ;;
-    *) printf 'usage: %s [--recovery]\n' "$0" >&2; exit 2 ;;
+    --retrieval) mode=storage-retrieval ;;
+    *) printf 'usage: %s [--recovery|--retrieval]\n' "$0" >&2; exit 2 ;;
 esac
 [ "$#" -le 1 ] || exit 2
 
@@ -19,52 +22,77 @@ cd "$ROOT"
 export CARGO_TARGET_DIR="$ROOT/target"
 mkdir -p benchmarks/ingest/bin benchmarks/ingest/results
 
+fetch() {
+    if [ "$mode" != storage-retrieval ]; then
+        python3 benchmarks/ingest/otlp/fetch_tools.py --only "$1"
+    fi
+}
+
 # Pinned, checksum-verified binaries only.
-if [ ! -x benchmarks/ingest/bin/loki ]; then
-    python3 benchmarks/ingest/otlp/fetch_tools.py --only loki
-fi
 LOKI="$ROOT/benchmarks/ingest/bin/loki"
-version=$("$LOKI" --version 2>&1)
-case "$version" in
-    *"version 3.7.10 "*) ;;
-    *) printf 'Loki version mismatch: %s\n' "$version" >&2; exit 1 ;;
-esac
+if [ ! -x "$LOKI" ]; then
+    fetch loki
+fi
+if [ "$mode" = storage-retrieval ] && [ ! -x "$LOKI" ]; then
+    LOKI=
+else
+    version=$("$LOKI" --version 2>&1)
+    case "$version" in
+        *"version 3.7.10 "*) ;;
+        *) printf 'Loki version mismatch: %s\n' "$version" >&2; exit 1 ;;
+    esac
+fi
 
 CLICKHOUSE=
 VICTORIATRACES=
 if [ "$(uname -s)-$(uname -m)" = Darwin-arm64 ]; then
     CLICKHOUSE="$ROOT/benchmarks/ingest/bin/clickhouse"
     if [ ! -x "$CLICKHOUSE" ]; then
-        python3 benchmarks/ingest/otlp/fetch_tools.py --only clickhouse
+        fetch clickhouse
     fi
-    # Compare before running it: the file must be the one the fetch installed.
-    pinned=$(sed -n 's/^CLICKHOUSE_EXEC_SHA256 = "\([0-9a-f]*\)"$/\1/p' benchmarks/ingest/otlp/fetch_tools.py)
-    actual=$(shasum -a 256 "$CLICKHOUSE" | cut -d ' ' -f 1)
-    if [ -z "$pinned" ] || [ "$actual" != "$pinned" ]; then
-        printf 'ClickHouse digest mismatch: %s\n' "$actual" >&2
-        exit 1
+    if [ "$mode" = storage-retrieval ] && [ ! -x "$CLICKHOUSE" ]; then
+        CLICKHOUSE=
     fi
-    version=$("$CLICKHOUSE" local --version 2>&1)
-    case "$version" in
-        *"version 26.12.7.8 "*) ;;
-        *) printf 'ClickHouse version mismatch: %s\n' "$version" >&2; exit 1 ;;
-    esac
+    if [ -n "$CLICKHOUSE" ]; then
+        # Compare before running it: the file must be the one the fetch installed.
+        pinned=$(sed -n 's/^CLICKHOUSE_EXEC_SHA256 = "\([0-9a-f]*\)"$/\1/p' benchmarks/ingest/otlp/fetch_tools.py)
+        actual=$(shasum -a 256 "$CLICKHOUSE" | cut -d ' ' -f 1)
+        if [ -z "$pinned" ] || [ "$actual" != "$pinned" ]; then
+            printf 'ClickHouse digest mismatch: %s\n' "$actual" >&2
+            exit 1
+        fi
+        version=$("$CLICKHOUSE" local --version 2>&1)
+        case "$version" in
+            *"version 26.12.7.8 "*) ;;
+            *) printf 'ClickHouse version mismatch: %s\n' "$version" >&2; exit 1 ;;
+        esac
+    fi
 
     VICTORIATRACES="$ROOT/benchmarks/ingest/bin/victoria-traces"
     if [ ! -x "$VICTORIATRACES" ]; then
-        python3 benchmarks/ingest/otlp/fetch_tools.py --only victoria-traces
+        fetch victoria-traces
     fi
-    pinned=$(sed -n 's/^VICTORIATRACES_EXEC_SHA256 = "\([0-9a-f]*\)"$/\1/p' benchmarks/ingest/otlp/fetch_tools.py)
-    actual=$(shasum -a 256 "$VICTORIATRACES" | cut -d ' ' -f 1)
-    if [ -z "$pinned" ] || [ "$actual" != "$pinned" ]; then
-        printf 'VictoriaTraces digest mismatch: %s\n' "$actual" >&2
-        exit 1
+    if [ "$mode" = storage-retrieval ] && [ ! -x "$VICTORIATRACES" ]; then
+        VICTORIATRACES=
     fi
-    version=$("$VICTORIATRACES" -version 2>&1)
-    case "$version" in
-        *-tags-v0.13.0-*) ;;
-        *) printf 'VictoriaTraces version mismatch: %s\n' "$version" >&2; exit 1 ;;
-    esac
+    if [ -n "$VICTORIATRACES" ]; then
+        pinned=$(sed -n 's/^VICTORIATRACES_EXEC_SHA256 = "\([0-9a-f]*\)"$/\1/p' benchmarks/ingest/otlp/fetch_tools.py)
+        actual=$(shasum -a 256 "$VICTORIATRACES" | cut -d ' ' -f 1)
+        if [ -z "$pinned" ] || [ "$actual" != "$pinned" ]; then
+            printf 'VictoriaTraces digest mismatch: %s\n' "$actual" >&2
+            exit 1
+        fi
+        version=$("$VICTORIATRACES" -version 2>&1)
+        case "$version" in
+            *-tags-v0.13.0-*) ;;
+            *) printf 'VictoriaTraces version mismatch: %s\n' "$version" >&2; exit 1 ;;
+        esac
+    fi
+fi
+
+if [ "$mode" = storage-retrieval ] && [ -z "$LOKI$CLICKHOUSE$VICTORIATRACES" ]; then
+    printf '%s NOT RUN: pinned binary absent or platform unsupported\n' Loki ClickHouse VictoriaTraces
+    exit 1
 fi
 
 cargo build --release --locked -p storage-bench
@@ -72,21 +100,35 @@ RUNNER="$ROOT/target/release/storage-bench"
 
 result_dir=$(mktemp -d "$ROOT/benchmarks/ingest/results/$mode.XXXXXX")
 printf 'commit %s\n' "$(git rev-parse HEAD)"
-shasum -a 256 "$LOKI" ${CLICKHOUSE:+"$CLICKHOUSE"} ${VICTORIATRACES:+"$VICTORIATRACES"} "$RUNNER" | tee "$result_dir/binaries.sha256"
+shasum -a 256 ${LOKI:+"$LOKI"} ${CLICKHOUSE:+"$CLICKHOUSE"} ${VICTORIATRACES:+"$VICTORIATRACES"} "$RUNNER" | tee "$result_dir/binaries.sha256"
 
 # Run every store even if an earlier one fails, and fail if any did.
 status=0
-"$RUNNER" "$@" --store loki --bin "$LOKI" --config "$ROOT/benchmarks/storage/loki.yaml" \
-    --out "$result_dir/loki.json" || status=1
+if [ "$mode" = storage-retrieval ]; then
+    # One time base, so the stores get identical rows and reports compare.
+    set -- "$@" --time-base-ns "$(($(date +%s) - 3600))000000000"
+fi
+not_run() {
+    printf '%s NOT RUN: %s\n' "$1" "$2"
+    if [ "$mode" = storage-retrieval ]; then
+        status=1
+    fi
+}
+if [ -n "$LOKI" ]; then
+    "$RUNNER" "$@" --store loki --bin "$LOKI" --config "$ROOT/benchmarks/storage/loki.yaml" \
+        --out "$result_dir/loki.json" || status=1
+else
+    not_run Loki 'pinned binary absent'
+fi
 if [ -n "$CLICKHOUSE" ]; then
     "$RUNNER" "$@" --store clickhouse --bin "$CLICKHOUSE" --out "$result_dir/clickhouse.json" || status=1
 else
-    printf 'ClickHouse NOT RUN: pinned for macOS arm64 only\n'
+    not_run ClickHouse 'pinned binary absent, or not macOS arm64'
 fi
 if [ -n "$VICTORIATRACES" ]; then
     "$RUNNER" "$@" --store victoriatraces --bin "$VICTORIATRACES" \
         --out "$result_dir/victoriatraces.json" || status=1
 else
-    printf 'VictoriaTraces NOT RUN: pinned for macOS arm64 only\n'
+    not_run VictoriaTraces 'pinned binary absent, or not macOS arm64'
 fi
 exit $status

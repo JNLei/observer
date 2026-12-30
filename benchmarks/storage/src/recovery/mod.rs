@@ -64,7 +64,7 @@ pub(super) fn path(signal: Signal) -> &'static str {
     }
 }
 
-fn status_name(signal: Signal) -> &'static str {
+pub(crate) fn status_name(signal: Signal) -> &'static str {
     match signal {
         Signal::Logs => "logs",
         Signal::Spans => "spans",
