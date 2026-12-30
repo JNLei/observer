@@ -139,6 +139,12 @@ pub(crate) enum Permission {
     DisableServiceAccounts,
     /// List and create members, change their grants, replace their tokens and revoke them.
     ManageMembers,
+    /// Read the event time and severity number of the tenant's own logs, and nothing else
+    /// about them. Only for service accounts, through [`Authority::issue_log_reader`].
+    ReadLogMetadata,
+    /// Give service accounts [`Permission::ReadLogMetadata`] and issue credentials for it.
+    /// Holding this does not include reading.
+    GrantLogMetadata,
 }
 
 impl Permission {
@@ -161,6 +167,8 @@ impl Permission {
             Self::DisableAgents => ("disable", "agents"),
             Self::DisableServiceAccounts => ("disable", "service_accounts"),
             Self::ManageMembers => ("manage", "members"),
+            Self::ReadLogMetadata => ("read", "log_metadata"),
+            Self::GrantLogMetadata => ("grant", "log_metadata"),
         }
     }
 
@@ -175,12 +183,19 @@ impl Permission {
 
     /// SQL: whether [`ACTIVE_CREDENTIAL`] row `c` may use this permission, i.e.
     /// its principal holds the grant and the credential's own scope includes it.
-    /// P1 let every credential read its tenant's status, and none manage.
+    /// P1 let every credential read its tenant's status, and none manage. One for log
+    /// metadata does that alone, and only under the very grant it was issued for: the
+    /// same right given back later is another grant.
     fn allowed_sql(self) -> String {
         let scope = match self {
             Self::IngestLogs => "c.ingest_logs",
             Self::IngestSpans => "c.ingest_spans",
-            Self::ReadStatus => "1",
+            Self::ReadStatus => "c.log_metadata_grant IS NULL",
+            Self::ReadLogMetadata => {
+                "EXISTS(SELECT 1 FROM grants s WHERE s.id=c.log_metadata_grant
+                    AND s.principal_id=p.id AND s.tenant_id=t.id
+                    AND s.action='read' AND s.resource='log_metadata')"
+            }
             Self::CreateTenant
             | Self::IssueCredential
             | Self::RevokeCredential
@@ -193,7 +208,8 @@ impl Permission {
             | Self::DiscoverAgents
             | Self::DisableAgents
             | Self::DisableServiceAccounts
-            | Self::ManageMembers => "0",
+            | Self::ManageMembers
+            | Self::GrantLogMetadata => "0",
         };
         format!("({scope} AND {})", self.held_sql())
     }
@@ -242,17 +258,24 @@ impl PrincipalKind {
 }
 
 /// What a [`GrantChange`] can add or remove: only what a service account's
-/// credentials can use, never a management permission.
+/// credentials can use, never a management permission. Adding
+/// [`AccountPermission::ReadLogMetadata`] takes [`Permission::GrantLogMetadata`] too.
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq, Debug)]
 #[serde(rename_all = "snake_case")]
 pub enum AccountPermission {
     IngestLogs,
     IngestSpans,
     ReadStatus,
+    ReadLogMetadata,
 }
 
 impl AccountPermission {
-    const ALL: [Self; 3] = [Self::IngestLogs, Self::IngestSpans, Self::ReadStatus];
+    const ALL: [Self; 4] = [
+        Self::IngestLogs,
+        Self::IngestSpans,
+        Self::ReadStatus,
+        Self::ReadLogMetadata,
+    ];
 }
 
 impl From<AccountPermission> for Permission {
@@ -261,6 +284,7 @@ impl From<AccountPermission> for Permission {
             AccountPermission::IngestLogs => Self::IngestLogs,
             AccountPermission::IngestSpans => Self::IngestSpans,
             AccountPermission::ReadStatus => Self::ReadStatus,
+            AccountPermission::ReadLogMetadata => Self::ReadLogMetadata,
         }
     }
 }
@@ -395,6 +419,44 @@ pub struct Credential {
     pub token: String,
     /// Opaque public id of the principal the token acts for.
     pub principal: String,
+}
+
+/// A new credential for reading log metadata, from [`Authority::issue_log_reader`].
+pub struct IssuedLogReader {
+    pub credential: Credential,
+    pub policy_revision: i64,
+}
+
+/// One read of log metadata that was allowed when it began: only its tenant's logs, and
+/// of each only the event time and severity number. Only
+/// [`Authority::log_metadata_access`] makes one.
+///
+/// It is not a permission to go on. Call [`Authority::recheck_log_metadata`] before each
+/// query, page and fetch, and let the result out only through
+/// [`Authority::release_log_metadata`].
+pub struct LogMetadataAccess {
+    key: Key,
+    reader: LogReader,
+}
+
+impl LogMetadataAccess {
+    /// The only tenant whose logs may be read (ingest-log key).
+    pub fn tenant_id(&self) -> u64 {
+        self.reader.tenant as u64
+    }
+
+    /// Public id of the service account that reads.
+    pub fn principal(&self) -> &str {
+        &self.reader.principal
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct LogReader {
+    credential: i64,
+    grant: i64,
+    tenant: i64,
+    principal: String,
 }
 
 /// SQL: whether principal ?2 holds a grant of action ?3 on resource ?4 for tenant
@@ -593,7 +655,7 @@ CREATE TABLE IF NOT EXISTS credentials (
 "#;
 
 /// Authority format, in `PRAGMA user_version`. A newer one is refused.
-const FORMAT: i64 = 10;
+const FORMAT: i64 = 11;
 
 /// Format 0 to 1: identities. A P1 binary could still write to format 1, so its
 /// rows may lack them until [`BACKFILL`].
@@ -1002,7 +1064,9 @@ PRAGMA user_version=8;
 "#;
 
 /// The rules on `grants`: what [`RULES_7`] says, a new policy revision with each change,
-/// and no change in place. A later upgrade that replaces the table must run this again.
+/// no change in place, and log metadata for service accounts of the tenant only. A later
+/// upgrade that replaces the table must run this again, and must drop and recreate
+/// `reader_new` of [`UPGRADE_11`] around it, which reads the table.
 const GRANT_RULES: &str = r#"
 CREATE TRIGGER policy_grant_new AFTER INSERT ON grants WHEN NEW.tenant_id IS NOT NULL
     BEGIN UPDATE tenants SET policy_version=policy_version+1 WHERE id=NEW.tenant_id; END;
@@ -1016,6 +1080,11 @@ CREATE TRIGGER policy_grant_gone AFTER DELETE ON grants WHEN OLD.tenant_id IS NO
     END;
 CREATE TRIGGER grants_immutable BEFORE UPDATE ON grants
     BEGIN SELECT RAISE(ABORT,'grants are added or removed, not changed'); END;
+CREATE TRIGGER grant_log_metadata BEFORE INSERT ON grants
+    WHEN NEW.action='read' AND NEW.resource='log_metadata' AND NOT EXISTS(
+        SELECT 1 FROM principals WHERE id=NEW.principal_id AND tenant_id=NEW.tenant_id
+            AND kind='service_account')
+    BEGIN SELECT RAISE(ABORT,'only a service account of the tenant reads log metadata'); END;
 "#;
 
 /// Format 8 to 9: `grants` can also store the rights to list and disable agents and to
@@ -1069,7 +1138,7 @@ PRAGMA user_version=9;
 /// Format 9 to 10: members, i.e. humans other than the first owner, each in one tenant.
 /// `grants` can also store the right to manage them, by the same kind of rebuild. No row
 /// changes and nobody gains a right: that takes [`Authority::allow_member_management`].
-/// [`GRANT_RULES`] must follow.
+/// [`UPGRADE_11`] must follow.
 ///
 /// A member is a principal of kind `human`, with everything else here: its key allows one
 /// membership, tenant and name never change, and only the digest of its token is stored.
@@ -1140,6 +1209,70 @@ CREATE TRIGGER member_audit_unchanged BEFORE UPDATE ON member_audit
 PRAGMA user_version=10;
 "#;
 
+/// Format 10 to 11: credentials that read log metadata. `grants` can also store that right
+/// and the one to give it, by the same kind of rebuild. No row changes and nobody gains a
+/// right: that takes [`Authority::allow_log_metadata_reads`] and then the owner.
+/// [`GRANT_RULES`] must follow.
+///
+/// Such a credential names the one grant it was issued for. The key of a grant is never
+/// given twice, so once that grant is withdrawn the credential is over, whatever is
+/// granted later. It can send nothing, and its scope never changes.
+///
+/// Older binaries would let it read status, and are stopped.
+const UPGRADE_11: &str = r#"
+CREATE TABLE upgrade_sequence AS SELECT name,seq FROM sqlite_sequence WHERE name='grants';
+CREATE TABLE grants_new (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    principal_id INTEGER NOT NULL REFERENCES principals(id),
+    tenant_id INTEGER REFERENCES tenants(id),
+    action TEXT NOT NULL,
+    resource TEXT NOT NULL,
+    CHECK(action||':'||resource IN ('ingest:logs','ingest:spans','read:status',
+        'create:tenants','issue:credentials','revoke:credentials',
+        'discover:tenant','discover:service_accounts','change:grants',
+        'create:agents','delegate:status','revoke:tasks',
+        'discover:agents','disable:agents','disable:service_accounts',
+        'manage:members',
+        'read:log_metadata','grant:log_metadata')),
+    CHECK((tenant_id IS NULL) = (resource='tenants'))
+);
+INSERT INTO grants_new SELECT id,principal_id,tenant_id,action,resource FROM grants;
+DROP TABLE grants;
+ALTER TABLE grants_new RENAME TO grants;
+CREATE UNIQUE INDEX grants_binding
+    ON grants(principal_id, COALESCE(tenant_id,0), action, resource);
+DELETE FROM sqlite_sequence WHERE name='grants';
+INSERT INTO sqlite_sequence(name,seq) SELECT name,seq FROM upgrade_sequence;
+DROP TABLE upgrade_sequence;
+
+ALTER TABLE credentials ADD COLUMN log_metadata_grant INTEGER
+    CHECK(log_metadata_grant IS NULL OR (ingest_logs=0 AND ingest_spans=0));
+CREATE TRIGGER reader_new BEFORE INSERT ON credentials
+    WHEN NEW.log_metadata_grant IS NOT NULL AND NOT EXISTS(
+        SELECT 1 FROM grants WHERE id=NEW.log_metadata_grant
+            AND principal_id=NEW.principal_id AND tenant_id=NEW.tenant_id
+            AND action='read' AND resource='log_metadata')
+    BEGIN SELECT RAISE(ABORT,'a reader needs the grant it is issued for'); END;
+CREATE TRIGGER reader_unchanged BEFORE UPDATE ON credentials
+    WHEN NEW.log_metadata_grant IS NOT OLD.log_metadata_grant
+    BEGIN SELECT RAISE(ABORT,'the scope of a credential does not change'); END;
+CREATE TABLE reader_audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at_ns INTEGER NOT NULL,
+    event TEXT NOT NULL CHECK(event IN ('issue','rotate','revoke')),
+    actor_id INTEGER NOT NULL REFERENCES principals(id),
+    credential_id INTEGER NOT NULL REFERENCES credentials(id),
+    original_id INTEGER REFERENCES credentials(id),
+    policy_revision INTEGER NOT NULL,
+    CHECK((original_id IS NOT NULL) = (event='rotate'))
+);
+CREATE TRIGGER reader_audit_kept BEFORE DELETE ON reader_audit
+    BEGIN SELECT RAISE(ABORT,'audit records are only added'); END;
+CREATE TRIGGER reader_audit_unchanged BEFORE UPDATE ON reader_audit
+    BEGIN SELECT RAISE(ABORT,'audit records are only added'); END;
+PRAGMA user_version=11;
+"#;
+
 /// End every task, for `reason`. Every upgrade from format 7 on starts with this, so
 /// that no later step has to carry a live task, or what it rests on, across a change of
 /// tables. No server is running then, and a task lasts minutes.
@@ -1192,6 +1325,9 @@ fn upgrade(tx: &Transaction<'_>) -> Result<()> {
     }
     if from < 10 {
         tx.execute_batch(UPGRADE_10)?;
+    }
+    if from < 11 {
+        tx.execute_batch(UPGRADE_11)?;
         tx.execute_batch(GRANT_RULES)?;
     }
     Ok(())
@@ -1671,6 +1807,14 @@ impl Authority {
     /// as any of them, within what it grants them.
     pub fn allow_member_management(&self, dir: &Path, tenant: &str) -> Result<bool> {
         self.allow(dir, tenant, &[Permission::ManageMembers])
+    }
+
+    /// Local operator opt-in, like [`Self::allow_grant_changes`]: let the owner give this
+    /// tenant's service accounts the right to read log metadata and issue credentials for
+    /// it. The owner receives their tokens, so it can read as any of them. It still needs
+    /// its rights to change grants and to issue credentials.
+    pub fn allow_log_metadata_reads(&self, dir: &Path, tenant: &str) -> Result<bool> {
+        self.allow(dir, tenant, &[Permission::GrantLogMetadata])
     }
 
     /// Give the active owner `permissions` in one tenant, as the local operator. True
@@ -2295,21 +2439,25 @@ impl Authority {
     /// working until [`Self::revoke`], which would hold its undelivered batches.
     ///
     /// Needs the right to issue and to revoke, as finishing a rotation takes both.
-    /// A revoked credential or one of a disabled account is refused.
+    /// A revoked credential or one of a disabled account is refused. So is one for log
+    /// metadata whose grant is gone, as its replacement could never read either.
     pub(crate) fn rotate(&self, key: &Key, tenant: &str, credential: &str) -> Result<Credential> {
         self.write(|db| {
             let manager = Self::manager(db, key)?;
             let (tenant_id, _) =
                 Self::tenant_by_id(db, manager, tenant, Permission::IssueCredential)?;
             Self::tenant_by_id(db, manager, tenant, Permission::RevokeCredential)?;
-            let (original, active): (i64, bool) = db
+            let (original, reader, active): (i64, bool, bool) = db
                 .query_row(
                     &format!(
-                        "SELECT o.id, EXISTS(SELECT 1 FROM {ACTIVE_CREDENTIAL} WHERE c.id=o.id)
-                         FROM credentials o WHERE o.public_id=?1 AND o.tenant_id=?2"
+                        "SELECT o.id, o.log_metadata_grant IS NOT NULL,
+                             EXISTS(SELECT 1 FROM {ACTIVE_CREDENTIAL} WHERE c.id=o.id
+                                 AND (c.log_metadata_grant IS NULL OR {}))
+                         FROM credentials o WHERE o.public_id=?1 AND o.tenant_id=?2",
+                        Permission::ReadLogMetadata.allowed_sql()
                     ),
                     params![credential, tenant_id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?
                 .ok_or(Error::Missing)?;
@@ -2319,11 +2467,15 @@ impl Authority {
             let id = random_hex::<16>()?;
             let token = random_hex::<32>()?;
             db.execute(
-                "INSERT INTO credentials(public_id,digest,tenant_id,service,ingest_logs,ingest_spans,policy_version,principal_id)
-                 SELECT ?1,?2,c.tenant_id,c.service,c.ingest_logs,c.ingest_spans,t.policy_version,c.principal_id
+                "INSERT INTO credentials(public_id,digest,tenant_id,service,ingest_logs,ingest_spans,policy_version,principal_id,log_metadata_grant)
+                 SELECT ?1,?2,c.tenant_id,c.service,c.ingest_logs,c.ingest_spans,t.policy_version,c.principal_id,c.log_metadata_grant
                  FROM credentials c JOIN tenants t ON t.id=c.tenant_id WHERE c.id=?3",
                 params![id, Key::from_secret(token.as_bytes()).0.as_slice(), original],
             )?;
+            if reader {
+                let new = db.last_insert_rowid();
+                Self::record_reader(db, "rotate", manager, new, Some(original))?;
+            }
             let principal = db.query_row(
                 "SELECT p.public_id FROM credentials c JOIN principals p ON p.id=c.principal_id
                  WHERE c.id=?1",
@@ -2336,6 +2488,167 @@ impl Authority {
                 principal,
             })
         })
+    }
+
+    /// Issue a credential that reads log metadata and does nothing else, for the service
+    /// account with public id `account`. The account must hold the right already; this
+    /// grants nothing. The credential is bound to that one grant.
+    ///
+    /// Needs the rights to change grants, to issue credentials and to give this right. Any
+    /// that is missing, a tenant or account that is missing, and one of another tenant or
+    /// kind look alike. A stale revision, a disabled account and one without the right are
+    /// conflicts.
+    ///
+    /// No route or command reaches this yet.
+    pub fn issue_log_reader(
+        &self,
+        key: &Key,
+        tenant: &str,
+        account: &str,
+        expected_revision: i64,
+    ) -> Result<IssuedLogReader> {
+        self.write(|db| {
+            let target = Self::policy_target(db, key, tenant, account)?;
+            for permission in [Permission::IssueCredential, Permission::GrantLogMetadata] {
+                Self::tenant_by_id(db, target.manager, tenant, permission)?;
+            }
+            target.check(expected_revision)?;
+            let id = random_hex::<16>()?;
+            let token = random_hex::<32>()?;
+            let issued = db.execute(
+                "INSERT INTO credentials(public_id,digest,tenant_id,service,ingest_logs,
+                     ingest_spans,policy_version,principal_id,log_metadata_grant)
+                 SELECT ?1,?2,t.id,p.name,0,0,t.policy_version,p.id,g.id
+                 FROM grants g JOIN principals p ON p.id=g.principal_id
+                     JOIN tenants t ON t.id=g.tenant_id
+                 WHERE p.id=?3 AND t.id=?4 AND g.action='read' AND g.resource='log_metadata'",
+                params![
+                    id,
+                    Key::from_secret(token.as_bytes()).0.as_slice(),
+                    target.principal,
+                    target.tenant
+                ],
+            )?;
+            if issued != 1 {
+                return Err(Error::Conflict);
+            }
+            let new = db.last_insert_rowid();
+            Self::record_reader(db, "issue", target.manager, new, None)?;
+            Ok(IssuedLogReader {
+                credential: Credential {
+                    id,
+                    token,
+                    principal: account.to_owned(),
+                },
+                policy_revision: Self::revision(db, target.tenant)?,
+            })
+        })
+    }
+
+    /// Record what `actor` did to a credential for log metadata: internal keys and the
+    /// tenant's revision, no secrets. The caller's transaction covers both.
+    fn record_reader(
+        db: &Connection,
+        event: &str,
+        actor: i64,
+        credential: i64,
+        original: Option<i64>,
+    ) -> Result<()> {
+        let recorded = db.execute(
+            "INSERT INTO reader_audit(at_ns,event,actor_id,credential_id,original_id,
+                 policy_revision)
+             SELECT ?1,?2,?3,c.id,?5,t.policy_version
+             FROM credentials c JOIN tenants t ON t.id=c.tenant_id
+             WHERE c.id=?4 AND c.log_metadata_grant IS NOT NULL",
+            params![clock()?, event, actor, credential, original],
+        )?;
+        if recorded == 1 {
+            Ok(())
+        } else {
+            Err(Error::Internal)
+        }
+    }
+
+    /// Decide whether `key` may read log metadata now, and whose. Only a credential from
+    /// [`Self::issue_log_reader`] or its rotation may, while it and its service account
+    /// are active and the grant it was issued for is still there. Anything that is not an
+    /// active credential, such as an owner, member or task token, is unauthenticated, any
+    /// other credential denied, and an authority that cannot be read refuses.
+    pub fn log_metadata_access(&self, key: &Key) -> Result<LogMetadataAccess> {
+        let reader = self.read(|db| Self::log_reader(db, key))?;
+        Ok(LogMetadataAccess {
+            key: key.clone(),
+            reader,
+        })
+    }
+
+    fn log_reader(db: &Connection, key: &Key) -> Result<LogReader> {
+        let (reader, allowed) = db
+            .query_row(
+                &format!(
+                    "SELECT c.id, COALESCE(c.log_metadata_grant,0), t.id, p.public_id, {}
+                     FROM {ACTIVE_CREDENTIAL} WHERE c.digest=?1",
+                    Permission::ReadLogMetadata.allowed_sql()
+                ),
+                [key.0.as_slice()],
+                |r| {
+                    let reader = LogReader {
+                        credential: r.get(0)?,
+                        grant: r.get(1)?,
+                        tenant: r.get(2)?,
+                        principal: r.get(3)?,
+                    };
+                    Ok((reader, r.get::<_, bool>(4)?))
+                },
+            )
+            .optional()?
+            .ok_or(Error::Unauthenticated)?;
+        if !allowed {
+            return Err(Error::Denied);
+        }
+        Ok(reader)
+    }
+
+    /// The whole decision again, and for the same reader as at the start.
+    fn still_reads(db: &Connection, access: &LogMetadataAccess) -> Result<()> {
+        if Self::log_reader(db, &access.key)? == access.reader {
+            Ok(())
+        } else {
+            Err(Error::Unauthenticated)
+        }
+    }
+
+    /// Decide again, before each query, page and fetch. Nothing is held afterwards, so
+    /// the store is read with the authority free, and a change made meanwhile is seen by
+    /// the next decision, at the latest [`Self::release_log_metadata`].
+    pub fn recheck_log_metadata(&self, access: &LogMetadataAccess) -> Result<()> {
+        self.read(|db| Self::still_reads(db, access))
+    }
+
+    /// Decide a last time and hand `result` over to `to` in one step that no change of the
+    /// authority can come between, from this process or another. Whatever ends the access
+    /// is either committed before, and `result` is dropped, or after the handover.
+    ///
+    /// The step only moves `result` into the channel: prepare it completely before, and
+    /// send it to the client after. What was handed over cannot be called back. If nobody
+    /// waits for it any more it is dropped.
+    pub fn release_log_metadata<T>(
+        &self,
+        access: &LogMetadataAccess,
+        result: T,
+        to: tokio::sync::oneshot::Sender<T>,
+    ) -> Result<()> {
+        // Outside the closure, so that a large result is dropped with the authority free.
+        let mut parcel = Some((to, result));
+        let unclaimed = self.read(|db| {
+            Self::still_reads(db, access)?;
+            // The decision has read the database, so this transaction keeps any other
+            // process from committing until it ends, and the mutex this one.
+            let (to, result) = parcel.take().ok_or(Error::Internal)?;
+            Ok(to.send(result).err())
+        })?;
+        drop(unclaimed);
+        Ok(())
     }
 
     /// The service account with public id `account` in the tenant with public id
@@ -2396,7 +2709,8 @@ impl Authority {
     }
 
     /// Decide whether `key` may make `change`, and to what. A stale revision or a
-    /// disabled account is a conflict.
+    /// disabled account is a conflict. Giving the right to read log metadata takes the
+    /// right to do so, without which the tenant looks missing; taking it away does not.
     fn grant_change_target(
         db: &Connection,
         key: &Key,
@@ -2408,6 +2722,9 @@ impl Authority {
             return Err(Error::Invalid);
         }
         let target = Self::policy_target(db, key, tenant, account)?;
+        if change.add.contains(&AccountPermission::ReadLogMetadata) {
+            Self::tenant_by_id(db, target.manager, tenant, Permission::GrantLogMetadata)?;
+        }
         target.check(change.expected_revision)?;
         Ok(target)
     }
@@ -2611,10 +2928,8 @@ impl Authority {
         member: &str,
         change: &GrantChange,
     ) -> Result<i64> {
-        if !change.well_formed()
-            || change.names(AccountPermission::IngestLogs)
-            || change.names(AccountPermission::IngestSpans)
-        {
+        let mut named = change.add.iter().chain(&change.remove);
+        if !change.well_formed() || named.any(|p| *p != AccountPermission::ReadStatus) {
             return Err(Error::Invalid);
         }
         self.write(|db| {
@@ -3016,21 +3331,25 @@ impl Authority {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let manager = Self::manager(&tx, key)?;
         let tenant_id = Self::managed_tenant(&tx, manager, tenant, Permission::RevokeCredential)?;
-        let credential: i64 = tx
+        let (credential, reader): (i64, bool) = tx
             .query_row(
-                "SELECT id FROM credentials WHERE public_id=?1 AND tenant_id=?2",
+                "SELECT id, log_metadata_grant IS NOT NULL
+                 FROM credentials WHERE public_id=?1 AND tenant_id=?2",
                 params![id, tenant_id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?
             .ok_or(Error::Missing)?;
         // Idempotent: only set `revoked_ns` once, so a retried revoke (e.g. a
         // crash between revoke and hold) never overwrites the original
         // revocation time.
-        tx.execute(
+        let changed = tx.execute(
             "UPDATE credentials SET revoked_ns=?2 WHERE id=?1 AND revoked_ns IS NULL",
             params![credential, now_ns()],
         )?;
+        if reader && changed == 1 {
+            Self::record_reader(&tx, "revoke", manager, credential, None)?;
+        }
         tx.commit()?;
         Ok((tenant_id as u64, credential as u64))
     }
@@ -3952,6 +4271,79 @@ mod tests {
             }
             assert_eq!(a.recheck_status(&access), expected, "{what}");
         }
+    }
+
+    /// The result is handed over while no change of the authority is possible, neither in
+    /// this process nor in another.
+    #[test]
+    fn log_metadata_is_released_with_the_authority_locked() {
+        use std::future::Future;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::task::{Context, Poll, Wake, Waker};
+
+        /// Looks at the authority at the moment the result arrives.
+        struct Look {
+            authority: Arc<Authority>,
+            file: PathBuf,
+            looked: AtomicU32,
+        }
+        impl Look {
+            fn changeable(&self) -> [bool; 2] {
+                let other = Connection::open(&self.file).unwrap();
+                other.busy_timeout(Duration::ZERO).unwrap();
+                let change = other.execute("UPDATE tenants SET capture=capture", []);
+                [self.authority.db.try_lock().is_ok(), change.is_ok()]
+            }
+        }
+        impl Wake for Look {
+            fn wake(self: Arc<Self>) {
+                assert_eq!(self.changeable(), [false, false]);
+                self.looked.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let mut f = fixture();
+        let account = {
+            let a = &f.authority;
+            let now = || f.value("SELECT policy_version FROM tenants");
+            assert!(a.allow_log_metadata_reads(&f.dir, &f.tenant).unwrap());
+            let spec = ServiceAccountConfig { name: "svc".into() };
+            let created = a.create_service_account(&f.owner, &f.tenant, spec);
+            let account = created.unwrap().account.id;
+            let change = GrantChange {
+                expected_revision: now(),
+                add: vec![AccountPermission::ReadLogMetadata],
+                remove: vec![],
+            };
+            a.write(|db| Authority::change_grants(db, &f.owner, &f.tenant, &account, &change))
+                .unwrap();
+            a.issue_log_reader(&f.owner, &f.tenant, &account, now())
+                .unwrap()
+        };
+        let key = Key::from_token(&account.credential.token).unwrap();
+        // The fixture removes its directory at the end, so only the authority moves.
+        let spare = Authority::open(&f.dir, false).unwrap();
+        let authority = Arc::new(std::mem::replace(&mut f.authority, spare));
+        let look = Arc::new(Look {
+            authority: authority.clone(),
+            file: f.dir.join("authority.sqlite"),
+            looked: AtomicU32::new(0),
+        });
+        let access = authority.log_metadata_access(&key).unwrap();
+        authority.recheck_log_metadata(&access).unwrap();
+        assert_eq!(look.changeable(), [true, true], "nothing is held between");
+
+        let (to, mut result) = tokio::sync::oneshot::channel();
+        let waker = Waker::from(look.clone());
+        let mut context = Context::from_waker(&waker);
+        assert!(std::pin::Pin::new(&mut result)
+            .poll(&mut context)
+            .is_pending());
+        authority.release_log_metadata(&access, 7, to).unwrap();
+        assert_eq!(look.looked.load(Ordering::SeqCst), 1);
+        let arrived = std::pin::Pin::new(&mut result).poll(&mut context);
+        assert_eq!(arrived, Poll::Ready(Ok(7)));
+        assert_eq!(look.changeable(), [true, true]);
     }
 
     /// So is one by an agent, whose task ended with it.

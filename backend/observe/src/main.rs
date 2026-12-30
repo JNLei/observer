@@ -27,7 +27,8 @@ fn main() {
         eprintln!(
             "observe: {e:?} (usage: observe init|serve|recover-owner ABSOLUTE_STATE_DIR, \
              or observe allow-grant-changes|allow-agent-tasks|allow-agent-discovery|\
-             allow-agent-disable|allow-service-account-disable|allow-member-management ABSOLUTE_STATE_DIR TENANT_ID)"
+             allow-agent-disable|allow-service-account-disable|allow-member-management|\
+             allow-log-metadata-reads ABSOLUTE_STATE_DIR TENANT_ID)"
         );
         std::process::exit(1);
     }
@@ -47,6 +48,8 @@ fn opt_in(op: &str) -> Option<OptIn> {
         "allow-service-account-disable" => Authority::allow_service_account_disable,
         // Also lets the owner act as any member: it receives their tokens.
         "allow-member-management" => Authority::allow_member_management,
+        // Also lets the owner read as any such service account: it receives their tokens.
+        "allow-log-metadata-reads" => Authority::allow_log_metadata_reads,
         _ => return None,
     })
 }
