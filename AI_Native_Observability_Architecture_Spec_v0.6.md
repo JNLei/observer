@@ -768,7 +768,7 @@ Implementation sessions MUST NOT:
 
 1. Establish repository structure, decision register, public API design process and testing strategy.
 
-1. Define the workload/acceptance charter and build the production-shaped Rust-versus-Go prototype in Section 24 before broad backend implementation. (Schedule update, owner approval e1814: full TEST-038 is now a P6 exit, Section 31.2; this step no longer precedes earlier phases.)
+1. Define the workload/acceptance charter and build the production-shaped Rust-versus-Go prototype in Section 24 before broad backend implementation. (Schedule update, owner approval e1814: full TEST-038 is now a P6 exit, Section 31.2, so only the full TEST-038 comparison no longer precedes earlier phases. The charter is still defined before any scored or pass/fail run.)
 
 1. Build a minimal independently running local management/auth layer and backend API with headless smoke tests.
 
@@ -1273,8 +1273,8 @@ There is no demonstrated fundamental contradiction among the approved requiremen
 
 1. Maintain this specification as the single architectural lineage. Reuse the existing document workspace; do not fork another architecture or start a parallel design conversation. Word is generated from the same Markdown.
 2. Define the benchmark workload/acceptance charter and production prototype slice, including the owner's outage reference and exact completion milestones.
-3. Implement Rust and Go variants with one metrics candidate and one log/trace candidate as needed to exercise the same contracts; retain backend-only operation and shared authorization.
-4. Run correctness, isolation and failure/recovery gates, then performance comparisons. Use results to decide language commitment and storage ownership/candidates.
+3. Implement Rust and Go variants with one metrics candidate and one log/trace candidate as needed to exercise the same contracts; retain backend-only operation and shared authorization. Full TEST-038 is now a P6 exit (owner approval e1814, Section 31.2).
+4. Run correctness, isolation and failure/recovery gates, then performance comparisons. Use results to decide language commitment and storage ownership/candidates. The P2 G2 and P4 G2-M engine decisions follow Section 31.3 and need no TEST-038 results; language commitment and broad owned-backend commitment still wait for TEST-038 (Section 24.2).
 5. Validate public evidence/execution/evaluation schemas and concrete policies before stable release. Resolve remaining hard choices only at their relevant gate.
 
 The v0.6 revision's phases (P0–P7) and decision gates (G0–G6) are recorded in Section 31; they extend, rather than replace, this sequence.

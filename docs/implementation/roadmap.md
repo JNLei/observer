@@ -214,8 +214,12 @@ follows engine selection, and scored peer work still requires G4. See the
   signal slice plus authorized raw retrieval and explicit success, partial,
   rejected, durable and queryable meanings. Grow independent metrics/logs/traces
   paths rather than a single mandatory physical bottleneck.
-- **Components / dependencies:** M2 evidence and M3 local authority; candidate
-  signal adapter(s), bounded decode/queues, privacy and retention enforcement.
+- **Components / dependencies:** M3 local authority and earlier M2 evidence:
+  the protocol, replay and visibility evidence of the M1 log trial, and
+  correctness, security and recovery evidence for each signal adapter before it
+  is integrated. Full TEST-038 (a P6 exit) does not block M4; language and broad
+  owned-backend commitment still wait for it. Also candidate signal adapter(s),
+  bounded decode/queues, privacy and retention enforcement.
 - **Traceability:** REQ-005, 008, 013, 016–019, 025–030; ADR-005–007,
   ADR-A1, ADR-A7–A8, ADR-I1–I5; TEST-004–008, 015, 024, 026, 029–030,
   043, 050–051.
