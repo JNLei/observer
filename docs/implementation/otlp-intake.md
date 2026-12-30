@@ -1188,8 +1188,20 @@ cannot be read, nothing is released.
 `reader_audit` records each issue, rotation and first revoke of such a credential in the
 transaction that makes it, with time, actor, credential, the rotated original and the
 resulting revision, by internal key and without secrets. If it cannot be recorded, nothing
-changes. So a revoke can fail with `500` if the authority cannot be written; removing the
-grant or disabling the account then most likely fails as well. Reads are not recorded.
+changes. Reads are not recorded.
+
+**If a revoke fails with `500`,** assume that the credential still works. A revoke whose
+record in `reader_audit` fails is rolled back with it. There are two cases:
+
+- **The authority can still be written.** End the access another way, with the owner token:
+  [remove `read_log_metadata`](#changing-a-service-accounts-grants-m3-slice-7) from the
+  account, which ends all its credentials for log metadata, or
+  [disable the account](#listing-agents-and-disabling-principals-m3-slice-9), which ends
+  everything it does, for good, and needs its own operator command. Neither writes to
+  `reader_audit`; each has an audit record of its own and is made only with it.
+- **The authority's storage cannot commit changes.** Then these fail too. Make the storage
+  writable again first, then retry. If that takes a backup, credentials and grants return
+  to their state at that time, as described above.
 
 ## Revocation
 
