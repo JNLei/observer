@@ -21,6 +21,7 @@ pub mod recovery;
 #[cfg(test)]
 mod retrieval;
 pub mod suite;
+pub mod trace_record;
 pub mod victoriatraces;
 pub mod victoriatraces_proofs;
 pub mod victoriatraces_server;

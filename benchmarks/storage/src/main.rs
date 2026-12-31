@@ -20,7 +20,8 @@ use storage_bench::victoriatraces_proofs;
 use storage_bench::victoriatraces_server::VictoriaTracesServer;
 
 const USAGE: &str = "usage: storage-bench --store loki|clickhouse|victoriatraces --bin <server> \
-                     [--config <loki.yaml>] [--recovery] --out <report.json>";
+                     [--config <loki.yaml>] \
+                     [--recovery | --retrieval [--time-base-ns <ns>]] --out <report.json>";
 
 struct Arguments {
     store: String,
@@ -28,15 +29,21 @@ struct Arguments {
     config: Option<PathBuf>,
     out: PathBuf,
     recovery: bool,
+    retrieval: bool,
+    time_base_ns: Option<u64>,
 }
 
 fn arguments() -> Result<Arguments> {
     let (mut store, mut binary, mut config, mut out) = (None, None, None, None);
-    let mut recovery = false;
+    let (mut recovery, mut retrieval, mut time_base_ns) = (false, false, None);
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
         if flag == "--recovery" {
             recovery = true;
+            continue;
+        }
+        if flag == "--retrieval" {
+            retrieval = true;
             continue;
         }
         let value = args.next().context(USAGE)?;
@@ -45,18 +52,25 @@ fn arguments() -> Result<Arguments> {
             "--bin" => binary = Some(PathBuf::from(value)),
             "--config" => config = Some(PathBuf::from(value)),
             "--out" => out = Some(PathBuf::from(value)),
+            "--time-base-ns" => time_base_ns = Some(value.parse().context(USAGE)?),
             _ => bail!("unknown argument {flag}; {USAGE}"),
         }
     }
     let (Some(store), Some(binary), Some(out)) = (store, binary, out) else {
         bail!(USAGE);
     };
+    ensure!(
+        !(recovery && retrieval) && (retrieval || time_base_ns.is_none()),
+        USAGE
+    );
     Ok(Arguments {
         store,
         binary,
         config,
         out,
         recovery,
+        retrieval,
+        time_base_ns,
     })
 }
 
@@ -148,6 +162,36 @@ async fn main() -> Result<()> {
         time_base_ns: u64::try_from(now.as_nanos())? - 3_600_000_000_000,
         settle_wait: Duration::from_secs(30),
     };
+
+    if arguments.retrieval {
+        let config = Config {
+            time_base_ns: arguments.time_base_ns.unwrap_or(config.time_base_ns),
+            ..config
+        };
+        let document = storage_bench::trace_record::run(
+            &arguments.store,
+            &arguments.binary,
+            arguments.config.as_deref(),
+            &directory,
+            &config,
+        )
+        .await
+        .map_err(|error| {
+            // A run refused before its store started left nothing to look at.
+            if directory.exists() {
+                error.context(format!(
+                    "the store's data and log are in {}",
+                    directory.display()
+                ))
+            } else {
+                error
+            }
+        })?;
+        std::fs::write(&arguments.out, format!("{document:#}\n"))?;
+        std::fs::remove_dir_all(&directory)?;
+        println!("retrieval passed; report in {}", arguments.out.display());
+        return Ok(());
+    }
 
     let (mut ok, report, controls, proofs) = match arguments.store.as_str() {
         "loki" => {
