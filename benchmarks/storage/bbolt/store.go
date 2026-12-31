@@ -226,6 +226,7 @@ func (s *store) write(tenant, signal, batch string, rows []row) (replayed bool, 
 	// Set when the function succeeded, so that a later error is the commit's.
 	committing := false
 	err = s.db.Update(func(tx *bolt.Tx) error {
+		traceCommit(tx)
 		err := func() error {
 			root, err := tx.CreateBucketIfNotExists([]byte(tenant))
 			if err != nil {
