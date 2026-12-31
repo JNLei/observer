@@ -12,12 +12,14 @@ ADR-022 and ADR-023, and record the v0.6 ingest log, delivery positions,
 typed signals, storage candidates, investigation API, peer-matching gate and
 agent-effectiveness gate.
 
-ADR-024 records the owner-approved changes to the P1 exit criteria (ACCEPTED)
+ADR-024 records the owner-approved changes to the P1 exit criteria (ACCEPTED,
+with a later amendment moving TEST-038 to P6)
 and, separately, the project manager's provisional decision to keep the owned
 ingest log (not an owner approval).
 
-ADR-025 is a PROPOSED draft for gate G2 (log, span and metric engines). It
-selects no engine and records the owner choices still unanswered; see the
+ADR-025 records the owner-approved split (ACCEPTED) of gate G2 (log and span
+engines, P2) from G2-M (metrics engine, P4 entry). Its engine choices are
+PROPOSED: it selects no engine and records the owner choices still unanswered; see the
 [G2 evidence pack](../implementation/p2-g2-evidence.md).
 
 ADR-026 records the five owner-approved choices for the M3 local authority

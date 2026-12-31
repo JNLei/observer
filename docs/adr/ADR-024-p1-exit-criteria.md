@@ -16,7 +16,7 @@ log is kept after the TEST-059 comparison.
 | | Change | IDs | Where the requirement goes |
 | --- | --- | --- | --- |
 | a | Separate storage for large payloads moves out of P1 | TEST-063 | Still required before large agent payloads |
-| b | The Rust versus Go trial moves to P2 | TEST-038 | P2 |
+| b | The Rust versus Go trial moves to P2 (destination superseded, see [amendment](#amendment-test-038-moves-to-p6)) | TEST-038 | P2, superseded by P6 |
 | c | The comparison with other log and trace products moves to P2; provisional peer measurements drop from P1 | logs/spans peer run | P2, with its provisional peer version and baseline pin |
 | d | Throughput is recorded with no pass or fail line until a product to compare against is chosen | TEST-057 | Pass line returns with the chosen product |
 | e | Duplicate handling is accepted as partial: no `possible_retry` marker | TEST-061 | Marker in P3 |
@@ -46,6 +46,16 @@ These decisions themselves change no test, threshold, script or product code.
 The same change set also adds test and benchmark code for the TEST-057 and
 TEST-062 records. Accepting a test as partial does not mean its full spec wording
 passed.
+
+## Amendment: TEST-038 moves to P6
+
+**Status:** ACCEPTED (owner approval e1814).
+
+Full TEST-038 moves from P2 to P6 and is a P6 exit. This supersedes the P2
+destination in row b; row b remains as the record of the P1-to-P2 transfer. The
+complete TEST-038 contract (spec Sections 13 and 24.2) and its M2 linkage are
+unchanged, including that it precedes broad language commitment. TEST-038 is
+open (NOT RUN). No threshold is set and no comparison is started here.
 
 ## Part 2 — Keep the owned log, provisionally (project manager)
 

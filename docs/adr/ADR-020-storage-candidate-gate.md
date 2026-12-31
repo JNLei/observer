@@ -55,4 +55,6 @@ TEST-064 (storage layout), TEST-011 (vendor independence). All NOT RUN.
 
 ## Owner decision needed
 
-G2 (log/span/metric engines, with license review) after TEST-064.
+G2 (log/span engines, with license review) after TEST-064, and separately G2-M
+(metrics engine, with license review) at P4 entry
+([ADR-025](ADR-025-g2-engine-decision.md)).

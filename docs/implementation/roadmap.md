@@ -43,11 +43,11 @@ M3 authorization remains a prerequisite throughout.
 | v0.6 phase | Extends milestone(s) | Exit |
 | --- | --- | --- |
 | P1 ingest log and typed schema (logs/spans) | M2, M4, M5 | TEST-056–061, 066; TEST-062 (logs, spans); limits in [ADR-024](../adr/ADR-024-p1-exit-criteria.md) |
-| P2 storage candidates and layouts | M2, M4 | TEST-064, G2; logs/spans peer run; TEST-038 (from P1); real-store checks |
+| P2 storage candidates and layouts | M2, M4 | TEST-064, G2 (logs, spans); logs/spans peer run; real-store checks |
 | P3 investigation API | M6 | TEST-065, small agent pilot |
-| P4 metrics path and exemplars | M4 | TEST-045, TEST-062 (metrics), scored peer run |
+| P4 metrics path and exemplars | M4 | Entry: G2-M ([ADR-025](../adr/ADR-025-g2-engine-decision.md)), and G4 before the scored peer run. Exit: TEST-045, TEST-062 (metrics), scored peer run |
 | P5 LLM run projection and evaluation writes | M7, M8 | TEST-016, 031, 046, TEST-062 (LLM runs), scored peer run |
-| P6 integrated mixed load and recovery | M9 | TEST-067 |
+| P6 integrated mixed load and recovery | M9 (TEST-038 keeps its M2 linkage) | TEST-067; TEST-038 (from P2) |
 | P7 held-out agent comparison | M9 | TEST-068 |
 
 **P1 status (2026-12-25): not complete.** [validation-p1.md](validation-p1.md)
@@ -69,7 +69,10 @@ crash-state capture, exhaustive failure combinations and cross-process faults
 Moved out of P1, still required:
 
 * TEST-063 (separate storage for large payloads): before large agent payloads.
-* TEST-038 (Rust/Go language gate): P2, before broad language commitment.
+* TEST-038 (Rust/Go language gate): first moved to P2; that destination is
+  superseded. It is now a P6 exit (owner approval e1814,
+  [ADR-024](../adr/ADR-024-p1-exit-criteria.md#amendment-test-038-moves-to-p6)),
+  still before broad language commitment, with its M2 linkage; open (NOT RUN).
 * Logs/spans peer comparison: P2.
 * `possible_retry` marker (rest of TEST-061): P3.
 * Real-store outage, position and visibility checks: P2.
@@ -78,7 +81,10 @@ P2 pins a provisional peer version and baseline before its exploratory
 (unscored) peer comparison, which tests commit and storage cost early. G4 (peer
 latency objectives, pinned versions, machine) supersedes the provisional pin and
 is an entry condition for the first scored peer run (P4 onward); G5 (held-out set
-and spending) is an entry condition for P7. See the
+and spending) is an entry condition for P7. Unscored exploratory metrics
+candidate and license evidence may be collected before G2-M; it is outside the
+P2 and P4 exits and does not require G4. Production metrics implementation
+follows engine selection, and scored peer work still requires G4. See the
 [evaluation plan](evaluation-plan.md) for the peer and agent gate procedures.
 
 ## M0 — Repository foundation
@@ -208,8 +214,12 @@ and spending) is an entry condition for P7. See the
   signal slice plus authorized raw retrieval and explicit success, partial,
   rejected, durable and queryable meanings. Grow independent metrics/logs/traces
   paths rather than a single mandatory physical bottleneck.
-- **Components / dependencies:** M2 evidence and M3 local authority; candidate
-  signal adapter(s), bounded decode/queues, privacy and retention enforcement.
+- **Components / dependencies:** M3 local authority and earlier M2 evidence:
+  the protocol, replay and visibility evidence of the M1 log trial, and
+  correctness, security and recovery evidence for each signal adapter before it
+  is integrated. Full TEST-038 (a P6 exit) does not block M4; language and broad
+  owned-backend commitment still wait for it. Also candidate signal adapter(s),
+  bounded decode/queues, privacy and retention enforcement.
 - **Traceability:** REQ-005, 008, 013, 016–019, 025–030; ADR-005–007,
   ADR-A1, ADR-A7–A8, ADR-I1–I5; TEST-004–008, 015, 024, 026, 029–030,
   043, 050–051.
