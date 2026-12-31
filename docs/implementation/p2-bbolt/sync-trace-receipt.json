@@ -4,7 +4,8 @@
  "revisions": {
   "binary_and_driver": "4ca58cf6c867625e1cf2f36a10ccd00b2d5ab40b",
   "checker_first_verdict": "4ca58cf6c867625e1cf2f36a10ccd00b2d5ab40b",
-  "checker_reanalysis_verdict": "2430412adfdad052392cc67442976e18970e2484"
+  "checker_reanalysis_verdict": "2430412adfdad052392cc67442976e18970e2484",
+  "checker_page_coverage_verdict": "9ad4d191104748160d7fdbb125bb05868d62fa67"
  },
  "sha256": {
   "binary": "eec13d57bed5babed4c99bd0d371e22e8a2ac51bc12ee740c4eaf5d109c0616d",
@@ -18,7 +19,12 @@
   "store_stderr": "878e907c76572b0b1fc3b53200b5be038872c821bcb28c6858c698121859f7e4",
   "database": "25c8b5ef8894372abfd8738c899062b58108cf3f10c79e9fb886e1558c576824",
   "first_check_report": "c39b8acd69a1fa12e5419a0c6574d36dccbefdcfb571684692dcbe42af7eab3a",
-  "reanalysis_check_report": "d0027591f3c75982b68e2ddb7ceb499eff6eb19b10f97ad0a6e241f8811a781d"
+  "reanalysis_check_report": "d0027591f3c75982b68e2ddb7ceb499eff6eb19b10f97ad0a6e241f8811a781d",
+  "checker_page_coverage": "6324b1ee4bfb5328de3cd6b346cee7c55b79582eef6847085031cfe2fd6021c4",
+  "checker_tests_page_coverage": "6d62d21bd06986ca951b2c061dc91db9c7ead4f6d1e30e376fec6fcbb17380e0",
+  "page_coverage_check_report": "3656b2039e36beb920b1f4b5ed81c0f4f86ee104038aa101fde28dbec8c00cd4",
+  "page_coverage_unit_tests": "56464d3bf798542c6335fddd7df63806d443fee2c16f1f0d17c77db089dee077",
+  "previous_checker_comparison": "88f0c77302d772fb415e81b2cd63457109aeb77bb2b2330698eea099baa5bed1"
  },
  "environment": {
   "host_build": "go1.27.4 darwin/arm64, GOOS=linux GOARCH=arm64 CGO_ENABLED=0 -trimpath -tags acktrace, GOPROXY=off, go mod verify ok",
@@ -223,6 +229,86 @@
    "truncated-mid-line": "rejected: trace is cut inside its last line",
    "data-sync-wrong-fd": "rejected: expected two syncs, saw 1",
    "early-ack": "rejected: response is not after after-commit"
+  },
+  "superseded": "independent review: this checker also passes the trace with data page writes deleted"
+ },
+ "checker_tests": {
+  "before_the_trace": {
+   "revision": "4ca58cf6",
+   "count": 9,
+   "ran_on": [
+    "host",
+    "guest"
+   ]
+  },
+  "after_review": {
+   "revision": "9ad4d191",
+   "count": 13,
+   "ran_on": [
+    "host"
+   ]
   }
+ },
+ "page_coverage_verdict": {
+  "verdict": "PASS",
+  "previous_txid": 5,
+  "txid": 6,
+  "required_runs": [
+   {
+    "page": 44,
+    "pages": 1,
+    "role": "leaf",
+    "holds_batch": true,
+    "step": "data write 1"
+   },
+   {
+    "page": 45,
+    "pages": 1,
+    "role": "leaf",
+    "holds_batch": true,
+    "step": "data write 2"
+   },
+   {
+    "page": 48,
+    "pages": 1,
+    "role": "root",
+    "holds_batch": false,
+    "step": "data write 3"
+   },
+   {
+    "page": 49,
+    "pages": 1,
+    "role": "freelist",
+    "holds_batch": false,
+    "step": "data write 4"
+   }
+  ],
+  "damaged_copies": 16,
+  "mutants": {
+   "leaf-write-absent-page-44": "rejected: page 44 of the new tree or freelist was not written",
+   "leaf-write-absent-page-45": "rejected: page 45 of the new tree or freelist was not written",
+   "root-write-absent-page-48": "rejected: page 48 of the new tree or freelist was not written",
+   "freelist-write-absent-page-49": "rejected: page 49 of the new tree or freelist was not written",
+   "only-batch-page-44-written": "rejected: page 48 of the new tree or freelist was not written",
+   "only-batch-page-45-written": "rejected: page 48 of the new tree or freelist was not written",
+   "data-sync-absent": "rejected: expected two syncs, saw 1",
+   "meta-sync-absent": "rejected: expected two syncs, saw 1",
+   "data-sync-after-meta-write": "rejected: meta write is not after data sync",
+   "meta-sync-after-response": "rejected: on-commit is not after meta sync",
+   "data-sync-error": "rejected: the data sync failed",
+   "meta-sync-error": "rejected: the meta sync failed",
+   "truncated-after-response": "rejected: unpaired calls at the end of the trace",
+   "truncated-mid-line": "rejected: trace is cut inside its last line",
+   "data-sync-wrong-fd": "rejected: expected two syncs, saw 1",
+   "early-ack": "rejected: response is not after after-commit"
+  },
+  "accepted_by_checker_2430412a": [
+   "freelist-write-absent-page-49",
+   "leaf-write-absent-page-44",
+   "leaf-write-absent-page-45",
+   "only-batch-page-44-written",
+   "only-batch-page-45-written",
+   "root-write-absent-page-48"
+  ]
  }
 }
