@@ -1,8 +1,12 @@
 //! Storage trial for P2 (ADR-020): one adapter contract, one suite that every
 //! adapter must pass, a Loki logs adapter, a ClickHouse logs and spans adapter
-//! and a VictoriaTraces spans adapter, and the unscored OpenObserve peer run. It informs the
-//! owner's G2 storage engine decision and selects nothing. Not part of the product backend.
+//! and a VictoriaTraces spans adapter, an exploratory bbolt logs and spans arm,
+//! and the unscored OpenObserve peer run. It informs the owner's G2 storage engine
+//! decision and selects nothing. Not part of the product backend.
 
+pub mod bbolt;
+pub mod bbolt_proofs;
+pub mod bbolt_server;
 pub mod clickhouse;
 pub mod clickhouse_proofs;
 pub mod clickhouse_server;
