@@ -3,8 +3,10 @@
 //! The operator's Unix account is the installation trust root: `init` creates
 //! the authority and publishes a private bootstrap token that lasts 15 minutes,
 //! `serve` runs the intake loop, `recover-owner` re-publishes a fresh bootstrap token
-//! for local owner recovery, and each `allow-…` command gives the owner one more kind of
-//! right in one tenant (see [`opt_in`]). Bind is loopback-only.
+//! for local owner recovery, `invalidate-log-readers` ends the credentials for log
+//! metadata in a restored authority before it is served, and each `allow-…` command
+//! gives the owner one more kind of right in one tenant (see [`opt_in`]). Bind is
+//! loopback-only.
 
 use std::{
     env,
@@ -25,7 +27,8 @@ use tokio::sync::watch;
 fn main() {
     if let Err(e) = run() {
         eprintln!(
-            "observe: {e:?} (usage: observe init|serve|recover-owner ABSOLUTE_STATE_DIR, \
+            "observe: {e:?} (usage: observe init|serve|recover-owner|\
+             invalidate-log-readers ABSOLUTE_STATE_DIR, \
              or observe allow-grant-changes|allow-agent-tasks|allow-agent-discovery|\
              allow-agent-disable|allow-service-account-disable|allow-member-management|\
              allow-log-metadata-reads ABSOLUTE_STATE_DIR TENANT_ID)"
@@ -70,10 +73,19 @@ fn run() -> Result<()> {
         println!("{}", if added { "ALLOWED" } else { "ALREADY ALLOWED" });
         return Ok(());
     }
-    if args.next().is_some() || !matches!(op.as_str(), "init" | "recover-owner" | "serve") {
+    let known = matches!(
+        op.as_str(),
+        "init" | "recover-owner" | "serve" | "invalidate-log-readers"
+    );
+    if args.next().is_some() || !known {
         return Err(Error::Invalid);
     }
     let auth = Authority::open(&dir, op == "init")?;
+    if op == "invalidate-log-readers" {
+        let ended = auth.invalidate_restored_log_readers(&dir)?;
+        println!("INVALIDATED {ended}");
+        return Ok(());
+    }
     if op != "serve" {
         return auth.provision(&dir, op == "recover-owner");
     }

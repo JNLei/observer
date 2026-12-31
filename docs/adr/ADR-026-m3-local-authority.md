@@ -137,6 +137,13 @@ Consequences of 1 and 3:
   between. The final decision and the handover of the finished result are one step under
   the authority's lock, which does no I/O and cannot wait. A change that was answered
   before that step always prevents it. What was handed over cannot be recalled.
+- After restoring an older authority, the local operator ends every credential for log
+  metadata in it with one offline command, before it is served (owner-approved scope,
+  [#61](https://github.com/JNLei/observer/issues/61)). It replaces the grants they are
+  bound to with equal ones, audited as the operator's, so accounts keep the right and the
+  owner must issue again. If its transaction fails, nothing is ended and no server starts
+  until it succeeds. It has to be run: a restore is not detected. Other restored
+  credentials and grants stay as they were in the backup.
 - Older binaries cannot enforce this, so the upgraded format deliberately stops
   them. There is no rollback in place.
 

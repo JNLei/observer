@@ -127,6 +127,7 @@ impl App {
         logs_failpoint: Option<observer_ingest_log::failpoint::FailpointConfig>,
         spans_failpoint: Option<observer_ingest_log::failpoint::FailpointConfig>,
     ) -> Result<Self> {
+        crate::authority::check_readers_invalidated(dir)?;
         let authority = Arc::new(crate::authority::Authority::open(dir, false)?);
         // Before the logs: a newer authority is refused without touching them,
         // and the classifier below needs the current format.
