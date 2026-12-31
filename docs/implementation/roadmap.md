@@ -200,7 +200,9 @@ follows engine selection, and scored peer work still requires G4. See the
   [listing agents and disabling principals](otlp-intake.md#listing-agents-and-disabling-principals-m3-slice-9),
   each allowed by the operator per tenant, and is merged (PR #66). Slice 10 adds
   [members](otlp-intake.md#members-m3-slice-10): humans of one tenant who can be granted
-  status reads, managed by the owner where the operator allows it. The owner has accepted
+  status reads, managed by the owner where the operator allows it, and is merged (PR #68). Slice 11 adds
+  the [authority to read log metadata](otlp-intake.md#reading-log-metadata-authority-only-m3-slice-11)
+  for service accounts, without a query or a route to issue its credentials. The owner has accepted
   TEST-053, and TEST-005 for the local M3 scope, which is reading a tenant's status.
   TEST-006 is not complete: it needs authorized telemetry queries, which must also hide
   what exists, and reference fetches. An

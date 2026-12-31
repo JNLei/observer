@@ -232,7 +232,23 @@ pub fn gzip(data: &[u8]) -> Vec<u8> {
 // Provisioning
 // ---------------------------------------------------------------------------
 
-/// Turns a current authority without members back into format 9.
+/// Turns a current authority without credentials for log metadata back into format 10.
+pub const TO_FORMAT_10: &str = "
+    DROP TABLE reader_audit;
+    DELETE FROM sqlite_sequence WHERE name='reader_audit';
+    DROP TRIGGER reader_new;
+    DROP TRIGGER reader_unchanged;
+    DROP TRIGGER grant_log_metadata;
+    ALTER TABLE credentials DROP COLUMN log_metadata_grant;
+    DELETE FROM grants WHERE resource='log_metadata';
+    PRAGMA writable_schema=ON;
+    UPDATE sqlite_master SET sql=replace(sql,',
+        ''read:log_metadata'',''grant:log_metadata''','')
+        WHERE name='grants';
+    PRAGMA writable_schema=RESET;
+    PRAGMA user_version=10;";
+
+/// Turns a format 10 authority without members back into format 9.
 pub const TO_FORMAT_9: &str = "
     DROP TABLE member_audit;
     DROP TABLE members;

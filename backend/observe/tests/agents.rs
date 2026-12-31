@@ -36,6 +36,12 @@ fn rows(dir: &Path) -> Vec<String> {
         let mut columns = column(dir, &columns);
         // New in format 8, and empty once there is an owner.
         columns.retain(|c| !c.starts_with("ticket_"));
+        // New in format 11, and empty until a credential reads log metadata.
+        if table == "credentials" && columns.iter().any(|c| c == "log_metadata_grant") {
+            let used = "SELECT public_id FROM credentials WHERE log_metadata_grant IS NOT NULL";
+            assert_eq!(column(dir, used), Vec::<String>::new());
+            columns.retain(|c| c != "log_metadata_grant");
+        }
         let quoted: Vec<_> = columns.iter().map(|c| format!("quote({c})")).collect();
         let query = format!("SELECT {} FROM {table}", quoted.join("||' '||"));
         let mut stmt = conn.prepare(&query).unwrap();
@@ -364,7 +370,7 @@ fn upgrading_keeps_every_row_and_rule() {
     let current = schema(&dir);
     sql(
         &dir,
-        &format!("{TO_FORMAT_9}{TO_FORMAT_8}{TO_FORMAT_7}{TO_FORMAT_5}"),
+        &format!("{TO_FORMAT_10}{TO_FORMAT_9}{TO_FORMAT_8}{TO_FORMAT_7}{TO_FORMAT_5}"),
     );
     assert_eq!(version(&dir), "5");
     let highest = "SELECT name||' '||seq FROM sqlite_sequence
@@ -406,7 +412,7 @@ fn upgrading_keeps_every_row_and_rule() {
 
     for _ in 0..2 {
         assert!(observe("init", &dir));
-        assert_eq!(version(&dir), "10");
+        assert_eq!(version(&dir), "11");
         assert_eq!(rows(&dir), before);
         assert_eq!(column(&dir, highest), kept);
         assert_eq!(schema(&dir), current);
@@ -466,7 +472,7 @@ fn upgrading_many_principals_takes_no_quadratic_time() {
     let current = schema(&dir);
     sql(
         &dir,
-        &format!("{TO_FORMAT_9}{TO_FORMAT_8}{TO_FORMAT_7}{TO_FORMAT_5}"),
+        &format!("{TO_FORMAT_10}{TO_FORMAT_9}{TO_FORMAT_8}{TO_FORMAT_7}{TO_FORMAT_5}"),
     );
     sql(
         &dir,
@@ -491,7 +497,7 @@ fn upgrading_many_principals_takes_no_quadratic_time() {
     assert!(observe("init", &dir));
     let took = start.elapsed();
     eprintln!("upgraded 20000 principals in {took:?}");
-    assert_eq!(version(&dir), "10");
+    assert_eq!(version(&dir), "11");
     assert!(rows(&dir) == before, "a row changed");
     assert_eq!(schema(&dir), current, "nothing temporary is left");
     assert!(took < std::time::Duration::from_secs(5), "{took:?}");
@@ -511,7 +517,10 @@ fn an_unreleased_format_upgrades_too() {
     let current = schema(&dir);
     sql(
         &dir,
-        &format!("{TO_FORMAT_9}{TO_FORMAT_8}{TO_FORMAT_7}{}", to_format_6()),
+        &format!(
+            "{TO_FORMAT_10}{TO_FORMAT_9}{TO_FORMAT_8}{TO_FORMAT_7}{}",
+            to_format_6()
+        ),
     );
     assert_eq!(version(&dir), "6");
     let before = rows(&dir);
@@ -523,7 +532,7 @@ fn an_unreleased_format_upgrades_too() {
     assert_eq!(rows(&dir), before);
 
     let (port, _child) = serve_any_port(&dir);
-    assert_eq!(version(&dir), "10");
+    assert_eq!(version(&dir), "11");
     assert_eq!((rows(&dir), schema(&dir)), (before, current));
     assert_eq!(agent(&dir, &old), [format!("{alpha} svc 0")]);
     assert_eq!(uses(port, &cred), [200, 200, 200]);
