@@ -4,6 +4,7 @@
 //! and each step is compared with what was written. Adapter bounds (time
 //! limits, response caps, query shapes) stay inside the adapters.
 
+use crate::bbolt_server::BboltServer;
 use crate::clickhouse::encode_data;
 use crate::clickhouse_server::ClickHouseServer;
 use crate::contract::{
@@ -311,6 +312,10 @@ pub async fn run(
         }
         "clickhouse" => {
             let server = ClickHouseServer::start(binary, directory).await?;
+            report(&server.adapter(), config).await
+        }
+        "bbolt" => {
+            let server = BboltServer::start(binary, directory).await?;
             report(&server.adapter(), config).await
         }
         "victoriatraces" => {

@@ -71,6 +71,21 @@ fi
     "$GO" build -mod=readonly -buildvcs=false -o ../../bin/otlp-bench-go .
     "$GO" test -mod=readonly -count=1 -v ./...
 )
+# The storage trial's exploratory bbolt process, with and without its kill
+# points. Its crash evidence on macOS comes from scripts/bench-bbolt.sh.
+(
+    cd benchmarks/storage/bbolt
+    unformatted=$("$GOFMT" -l .)
+    if [ -n "$unformatted" ]; then
+        printf 'Go files require gofmt:\n%s\n' "$unformatted" >&2
+        exit 1
+    fi
+    "$GO" vet -mod=readonly ./...
+    "$GO" vet -mod=readonly -tags failpoints ./...
+    "$GO" test -mod=readonly -count=1 ./...
+    "$GO" test -mod=readonly -count=1 -tags failpoints ./...
+    "$GO" build -mod=readonly -buildvcs=false -o ../../ingest/bin/bbolt-trial .
+)
 
 python3 -m py_compile benchmarks/ingest/otlp/*.py
 python3 -m py_compile benchmarks/ingest/harness.py benchmarks/ingest/tests/test_conformance.py

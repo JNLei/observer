@@ -29,10 +29,10 @@ use tokio::time::{timeout, Instant};
 
 const SEED: u64 = 42;
 const ROUNDS: usize = 3;
-const BATCH: usize = 20;
+pub(crate) const BATCH: usize = 20;
 /// Per tenant: two batches of [`BATCH`].
 const RECORDS: usize = 2 * BATCH;
-const OWNERS: [&str; 2] = ["a", "b"];
+pub(crate) const OWNERS: [&str; 2] = ["a", "b"];
 /// For all rounds of all arms, server starts included.
 const BUDGET: Duration = Duration::from_secs(600);
 const HOUR_NS: u64 = 3_600_000_000_000;
@@ -73,7 +73,7 @@ impl Arm {
 
 /// A store's process.
 #[allow(async_fn_in_trait)] // One task drives it.
-trait Process {
+pub(crate) trait Process {
     /// SIGKILL, and wait for the process to be gone.
     fn kill(&mut self) -> Result<()>;
     /// Start again over the same data, and return when ready.
@@ -91,7 +91,7 @@ macro_rules! process {
 process!(LokiHarness, ClickHouseServer, VictoriaTracesServer);
 
 #[derive(Debug, Default, Serialize)]
-struct Trial {
+pub(crate) struct Trial {
     arm: &'static str,
     round: usize,
     /// Every acknowledged record was returned by every read after the kill.
@@ -117,7 +117,7 @@ fn ms(since: Instant) -> f64 {
     since.elapsed().as_secs_f64() * 1000.0
 }
 
-fn rows(config: &Config, signal: Signal, owner: &str) -> Result<Vec<Row>> {
+pub(crate) fn rows(config: &Config, signal: Signal, owner: &str) -> Result<Vec<Row>> {
     let count = RECORDS as u64;
     match signal {
         Signal::Logs => log_rows(config, Corpus::default(), owner, count),
@@ -133,7 +133,7 @@ fn whole(page: Page) -> Result<Vec<StoredRow>> {
 
 /// Write four batches alternating between the tenants, kill, restart, and read.
 /// Nothing is written after the kill, and no read is made before it.
-async fn trial<A: Adapter, P: Process>(
+pub(crate) async fn trial<A: Adapter, P: Process>(
     adapter: &A,
     process: &mut P,
     signal: Signal,

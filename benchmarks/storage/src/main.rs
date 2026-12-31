@@ -1,6 +1,6 @@
 //! Run the shared suite against a real store, then run it again against each
-//! negative control. ClickHouse and VictoriaTraces also get the proofs the
-//! suite cannot make.
+//! negative control. ClickHouse, VictoriaTraces and the exploratory bbolt arm
+//! also get the proofs the suite cannot make.
 //! Exits nonzero unless every check passes (durability may be unverified), every
 //! control that applies is caught by the check written for it, and every proof
 //! holds.
@@ -9,6 +9,8 @@ use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value as Json};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use storage_bench::bbolt_proofs;
+use storage_bench::bbolt_server::BboltServer;
 use storage_bench::clickhouse_proofs;
 use storage_bench::clickhouse_server::ClickHouseServer;
 use storage_bench::contract::Adapter;
@@ -19,7 +21,8 @@ use storage_bench::suite::{self, Config, Harness, Report, Verdict};
 use storage_bench::victoriatraces_proofs;
 use storage_bench::victoriatraces_server::VictoriaTracesServer;
 
-const USAGE: &str = "usage: storage-bench --store loki|clickhouse|victoriatraces --bin <server> \
+const USAGE: &str =
+    "usage: storage-bench --store loki|clickhouse|victoriatraces|bbolt --bin <server> \
                      [--config <loki.yaml>] \
                      [--recovery | --retrieval [--time-base-ns <ns>]] --out <report.json>";
 
@@ -155,6 +158,7 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     let mut spans_only = Json::Null;
+    let mut bbolt = Json::Null;
     let config = Config {
         namespace: format!("s{}", now.as_secs()),
         seed: 42,
@@ -222,6 +226,27 @@ async fn main() -> Result<()> {
             let proofs = clickhouse_proofs::run(&mut server).await;
             (ok, report, controls, proofs)
         }
+        "bbolt" => {
+            let mut server = BboltServer::start(&arguments.binary, &directory).await?;
+            let adapter = server.adapter();
+            // As for ClickHouse: the core checks and controls on logs, then on
+            // spans.
+            let spans_config = Config {
+                namespace: format!("{}-spans", config.namespace),
+                ..config
+            };
+            let (mut ok, report, controls) = trial(&adapter, &mut server, config).await;
+            println!("== bbolt seen as spans only");
+            let spans = SpansOnly(&adapter);
+            let (spans_ok, spans_report, spans_controls) =
+                trial(&spans, &mut server, spans_config).await;
+            ok &= spans_ok;
+            spans_only = json!({"adapter": spans_report, "controls": spans_controls});
+            println!("== bbolt proofs");
+            let (proofs, evidence) = bbolt_proofs::run(&arguments.binary, &directory).await;
+            bbolt = evidence;
+            (ok, report, controls, proofs)
+        }
         "victoriatraces" => {
             let mut server = VictoriaTracesServer::start(&arguments.binary, &directory).await?;
             let adapter = server.adapter();
@@ -252,6 +277,7 @@ async fn main() -> Result<()> {
         "controls": controls,
         "proofs": proofs,
         "spans_only": spans_only,
+        "bbolt": bbolt,
     });
     std::fs::write(&arguments.out, format!("{:#}\n", document))?;
     ensure!(
