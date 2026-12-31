@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use common::attempt_sink::{AttemptPhase, AttemptSink, SinkMode};
 use common::*;
 use observer_ingest_log::{
-    AttemptId, IngestLog, SqliteLog, FLAG_AMBIGUOUS_ATTEMPT, FLAG_POSSIBLY_IN_SINK,
+    AttemptId, IngestLog, SqliteLog, StoredAttempt, FLAG_AMBIGUOUS_ATTEMPT, FLAG_POSSIBLY_IN_SINK,
 };
 use observer_observe::{
     authority::{Action, Capture, CredentialConfig, Key, TenantConfig},
@@ -306,6 +306,106 @@ async fn wait_empty(app: &Arc<App>, start: Instant, bound: Duration) -> Duration
     }
 }
 
+/// How long to keep observing after a missed recovery bound. Diagnostic only:
+/// it never changes the verdict.
+const MISS_DIAGNOSTIC_GRACE: Duration = Duration::from_secs(5);
+
+/// [`wait_empty`] with failure-only diagnostics: the same check and bound, but
+/// a miss reports the outstanding attempts before and after a fixed grace
+/// period, then fails whether or not they drained.
+async fn wait_empty_diagnosed(
+    app: &Arc<App>,
+    sink: &AttemptSink,
+    t_ok: Instant,
+    final_delivery: Duration,
+    bound: Duration,
+) -> Duration {
+    loop {
+        let open = app.logs().attempts().unwrap();
+        if open.is_empty() {
+            return t_ok.elapsed();
+        }
+        let missed_at = t_ok.elapsed();
+        if missed_at >= bound {
+            let n = open.len();
+            eprintln!(
+                "TEST-066 recovery miss (times are since alpha OK): \
+                 final_delivery_observed={final_delivery:?} miss_observed={missed_at:?} \
+                 outstanding={n}"
+            );
+            report_attempts("at miss", app, sink, t_ok, &open).await;
+
+            let grace = Instant::now();
+            let (drained, last) = loop {
+                match app.logs().attempts() {
+                    Ok(a) if a.is_empty() => break (true, Ok(a)),
+                    last if grace.elapsed() >= MISS_DIAGNOSTIC_GRACE => break (false, last),
+                    _ => tokio::time::sleep(Duration::from_millis(10)).await,
+                }
+            };
+            eprintln!(
+                "TEST-066 recovery miss: drained_in_grace={drained} observed={:?} \
+                 grace={MISS_DIAGNOSTIC_GRACE:?}",
+                t_ok.elapsed()
+            );
+            // Re-read the originally outstanding attempts: their sink phase and
+            // durable row after the grace period, drained or not.
+            report_attempts("missed attempts after grace", app, sink, t_ok, &open).await;
+            match last {
+                Ok(a) if !a.is_empty() => {
+                    report_attempts("outstanding after grace", app, sink, t_ok, &a).await
+                }
+                Ok(_) => {}
+                Err(e) => eprintln!("TEST-066 recovery miss: attempts unreadable: {e:?}"),
+            }
+            panic!(
+                "capacity did not return within {bound:?} (still {n} attempts; \
+                 final delivery observed at {final_delivery:?}; \
+                 drained_in_grace={drained})"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Print each attempt's durable identity, sink phase and durable row state.
+/// The reads are not one atomic snapshot, and the consumer's in-memory
+/// lifecycle state is not visible here.
+async fn report_attempts(
+    label: &str,
+    app: &Arc<App>,
+    sink: &AttemptSink,
+    t_ok: Instant,
+    attempts: &[StoredAttempt],
+) {
+    let snap = sink.snapshot().await;
+    let rows = app.logs().read(0, usize::MAX);
+    let since_ok = |t: &Instant| match t.checked_duration_since(t_ok) {
+        Some(d) => format!("+{d:?}"),
+        None => format!("-{:?}", t_ok.duration_since(*t)),
+    };
+    for a in attempts {
+        let id = a.attempt;
+        let row = match &rows {
+            Ok(rows) => match rows.iter().find(|r| r.position == a.position) {
+                Some(r) => format!(
+                    "tenant_seq={} state={:?} auth_hold={} outcome={:?} flags={:#x}",
+                    r.tenant_seq, r.state, r.auth_hold, r.outcome, r.flags
+                ),
+                None => "not returned by log read".to_string(),
+            },
+            Err(e) => format!("unreadable: {e:?}"),
+        };
+        eprintln!(
+            "TEST-066 {label}: {a:?} sink_phase={:?} sink_registered={:?} \
+             sink_terminal={:?} row=[{row}]",
+            snap.phases.get(&id),
+            snap.starts.get(&id).map(since_ok),
+            snap.terminals.get(&id).map(since_ok),
+        );
+    }
+}
+
 // The 6-tenant case.
 //   alpha  — always hangs during chaos, then recovers (4 old + 4 live lanes).
 //   c1, c2 — commit_then_drop_reply (25 each = 50 committed lost replies).
@@ -412,7 +512,8 @@ async fn test_066_in_process_attempt_probe() {
         Duration::from_secs(10),
     )
     .await;
-    let recovery = wait_empty(&app, t_ok, RECOVERY_BOUND).await;
+    let final_delivery = t_ok.elapsed();
+    let recovery = wait_empty_diagnosed(&app, &sink, t_ok, final_delivery, RECOVERY_BOUND).await;
     // Diagnostic only: what the old oracle (shutdown at the first empty
     // attempt set) would have seen for the commit-drop tenants.
     let c1_at_empty = sink.deliveries_for("c1").await;
@@ -511,7 +612,10 @@ async fn test_066_in_process_attempt_probe() {
     assert_eq!(m.overlap_pairs, 0);
     assert_eq!(m.left_absent_terminal, 0);
     assert_eq!(m.left_late_terminal, 0);
-    assert!(recovery < RECOVERY_BOUND, "recovery {recovery:?}");
+    assert!(
+        recovery < RECOVERY_BOUND,
+        "recovery {recovery:?} (final delivery observed at {final_delivery:?})"
+    );
     eprintln!(
         "TEST-066 measurements: total_attempts={} hang_aborts={} committed_lost={} \
          distinct_delivered={} left={} left_clean={} left_late={} left_absent={} \
