@@ -5950,11 +5950,16 @@ mod failpoint_tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert_eq!(sink.requests.load(Ordering::SeqCst), 2);
+        // For the failure report only: the sink counts request two before it
+        // replies, so the hold can reach the writer on either side of settle.
+        let observed_two = std::time::Instant::now();
 
         // Revoke+hold while the accepted settle is still backing off.
         let owner = Key::from_token(&p.owner_token).unwrap();
-        app.revoke_and_hold(&owner, &p.tenant, &p.credential_id)
+        let held = app
+            .revoke_and_hold(&owner, &p.tenant, &p.credential_id)
             .unwrap();
+        let revoked_after = observed_two.elapsed();
 
         // The settle eventually records accepted+hold with the ambiguity flags
         // plus the revoked-after-dispatch flag: 1|2|4 == 7.
@@ -5971,10 +5976,25 @@ mod failpoint_tests {
                 );
                 break;
             }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "settle did not record accepted+hold"
-            );
+            if std::time::Instant::now() >= deadline {
+                // Format the rows before shutdown: the consumer may still move.
+                let rows: Vec<_> = batches
+                    .iter()
+                    .map(|b| (b.outcome, b.auth_hold, b.flags))
+                    .collect();
+                let requests = sink.requests.load(Ordering::SeqCst);
+                let _ = tx.send(true);
+                let stats = tokio::time::timeout(Duration::from_secs(2), handle).await;
+                panic!(
+                    "settle did not record accepted+hold\n\
+                     observed request two through revoke_and_hold: {revoked_after:?}; \
+                     held count: {held}\n\
+                     pre-shutdown: sink requests: {requests}; durable row count: {}; \
+                     rows (outcome, auth_hold, flags): {rows:?}\n\
+                     post-shutdown consumer stats (2s bound): {stats:?}",
+                    rows.len()
+                );
+            }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         let _ = tx.send(true);
