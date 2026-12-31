@@ -141,8 +141,9 @@ Consequences of 1 and 3:
   metadata in it with one offline command, before it is served (owner-approved scope,
   [#61](https://github.com/JNLei/observer/issues/61)). It replaces the grants they are
   bound to with equal ones, audited as the operator's, so accounts keep the right and the
-  owner must issue again. If its transaction fails, nothing is ended and no server starts
-  until it succeeds. It has to be run: a restore is not detected. Other restored
+  owner must issue again. It ends all of them or none. After any failure the operator must
+  not serve until it has succeeded; a file left behind stops a server in most such cases,
+  not all. It has to be run: a restore is not detected. Other restored
   credentials and grants stay as they were in the backup.
 - Older binaries cannot enforce this, so the upgraded format deliberately stops
   them. There is no rollback in place.

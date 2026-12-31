@@ -1832,7 +1832,8 @@ impl Authority {
 
     /// Local operator step after restoring an older authority, before serving it: end
     /// every credential for log metadata in it that is not revoked, and return how many
-    /// that were. Reading again takes a new one from [`Self::issue_log_reader`].
+    /// that were, including those of disabled accounts. Reading again takes a new one from
+    /// [`Self::issue_log_reader`].
     ///
     /// Each such credential is bound to one grant. That grant is replaced by an equal one,
     /// recorded as removed and added by the operator, so the service account keeps the
@@ -1840,8 +1841,10 @@ impl Authority {
     /// tenants concerned. Repeating it changes nothing until a reader is issued, which it
     /// would then end as well: a restored one cannot be told from a new one.
     ///
-    /// Refused while a server is running. It is all or nothing: once [`READERS_PENDING`] is
-    /// written, no server starts ([`check_readers_invalidated`]) until it has succeeded.
+    /// Refused while a server is running. The credentials are ended all or none, and while
+    /// [`READERS_PENDING`] exists no server starts ([`check_readers_invalidated`]). An error
+    /// does not say that it exists: it may not have been created, or be removed already with
+    /// only the last sync failed. So after any error, do not serve but repeat this.
     pub fn invalidate_restored_log_readers(&self, dir: &Path) -> Result<i64> {
         let _lock = lock_server(dir)?;
         let pending = dir.join(READERS_PENDING);
@@ -1877,6 +1880,10 @@ impl Authority {
         }
         tx.commit()?;
 
+        // SQLite commits by deleting its journal and does not sync that. Were the file
+        // below gone after a power loss but the journal back, a server would start on the
+        // old credentials.
+        File::open(dir)?.sync_all()?;
         fs::remove_file(&pending)?;
         File::open(dir)?.sync_all()?;
         Ok(ended)

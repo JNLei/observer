@@ -270,7 +270,8 @@ or unprovisioned one.
    replaced database beside it.
 3. Run `invalidate-log-readers`, with the server still stopped. It ends every
    [credential for log metadata](#after-restoring-a-backup) in the backup. If it fails,
-   do not go on: repeat it until it succeeds.
+   do not go on, even though `serve` may start: fix the cause and repeat it until it
+   succeeds.
 4. Run `recover-owner` **before** `serve`. The backup may hold a ticket that has since
    been used, for as long as it would have lasted, or an earlier
    owner token; both work again until recovery replaces them. It also ends every
@@ -530,9 +531,9 @@ reply.
 
 ## Authority upgrade and rollback
 
-`serve`, `init` and `recover-owner` upgrade an older authority in one
-transaction, so an interrupted upgrade leaves the old format and the next run
-repeats it. **Stop the server and back up `authority.sqlite` first.** The commands
+`serve`, `init`, `recover-owner`, `invalidate-log-readers` and the `allow-…` commands
+upgrade an older authority in one transaction, so an interrupted upgrade leaves the old
+format and the next run repeats it. **Stop the server and back up `authority.sqlite` first.** The commands
 refuse to upgrade while a server is running, and give up after 2 seconds if
 another process keeps reading the file; run them again. Take a new backup
 afterwards.
@@ -1222,7 +1223,8 @@ $ observer-observe invalidate-log-readers STATE_DIR
 INVALIDATED 2
 ```
 
-The number is how many it ended. The whole order is under
+The number counts the unrevoked credentials whose grant was still there, including those
+of disabled accounts, which could not be used anyway. The whole order is under
 [restoring a backup](#first-owner-bootstrap-and-recovery-m3-slice-1-spec-26-s12): stop,
 restore, `invalidate-log-readers`, `recover-owner`, `serve`, issue again.
 
@@ -1238,12 +1240,16 @@ restore, `invalidate-log-readers`, `recover-owner`, `serve`, issue again.
 - **Audit.** For each account, `grant_audit` gets a `remove` and an `add` of
   `read log_metadata` with source `operator`, in the same transaction. `reader_audit`
   gets nothing, as for any withdrawal.
-- **Failure.** All credentials are ended with their records, or none. The command is
-  refused, and changes nothing, while a server runs. After any later failure, or if it is
-  interrupted, `STATE_DIR/log-readers.pending` stays, and `serve` refuses to start until
-  the command has succeeded. Do not delete that file. No other command removes it, and
-  binaries from before this command ignore it. If the file itself cannot be written, the
-  command fails too, but `serve` is not stopped: do not start it.
+- **Failure.** Whatever the error, do not start the server, and stop it if it is running.
+  Fix the cause and repeat the command until it prints `INVALIDATED`. The credentials are
+  ended all together with their records, or not at all, but a failure does not tell which.
+- **`serve` may still start after a failure.** While `STATE_DIR/log-readers.pending`
+  exists, it refuses. The command writes that file before it changes anything and removes
+  it last, so an interruption in between leaves it. The file can be missing if the command
+  failed earlier, for example because a server was running or the directory could not be
+  written. It is also gone if only the very last step failed, which makes its removal
+  durable; the credentials are ended then. Do not delete the file yourself. No other
+  command removes it, and binaries from before this command ignore it.
 - **Repeating** it is safe and prints `INVALIDATED 0` if there is nothing left to end.
   Once new credentials are issued it ends those too, because it cannot tell them from
   restored ones. So do not run it as part of an ordinary restart.

@@ -80,12 +80,21 @@ fn run() -> Result<()> {
     if args.next().is_some() || !known {
         return Err(Error::Invalid);
     }
-    let auth = Authority::open(&dir, op == "init")?;
     if op == "invalidate-log-readers" {
-        let ended = auth.invalidate_restored_log_readers(&dir)?;
+        let ended = Authority::open(&dir, false)
+            .and_then(|auth| auth.invalidate_restored_log_readers(&dir))
+            .inspect_err(|_| {
+                eprintln!(
+                    "observe: WARNING: invalidate-log-readers failed. Restored credentials for \
+                     log metadata may still work, and serve may still start. Do not start the \
+                     server, and stop it if it is running. Fix the cause and repeat this \
+                     command until it succeeds."
+                );
+            })?;
         println!("INVALIDATED {ended}");
         return Ok(());
     }
+    let auth = Authority::open(&dir, op == "init")?;
     if op != "serve" {
         return auth.provision(&dir, op == "recover-owner");
     }

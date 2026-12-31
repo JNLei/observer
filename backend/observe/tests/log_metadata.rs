@@ -12,7 +12,10 @@ use common::*;
 use observer_observe::authority::{Authority, IssuedLogReader, Key, LogMetadataAccess};
 use observer_observe::{Error, Result};
 use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Read};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use tokio::sync::oneshot;
 
 const NOTHING: &str = "00000000000000000000000000000000";
@@ -689,14 +692,40 @@ fn changes_are_recorded_without_tokens_or_not_made() {
     }
 }
 
-/// Run [`INVALIDATE`]: how many credentials it says it ended, or that it failed.
+/// Run [`INVALIDATE`]: how many credentials it says it ended, or that it failed, which
+/// comes with a warning not to serve.
 fn invalidate(dir: &Path) -> Option<i64> {
     let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_observer-observe"));
     let out = command.arg(INVALIDATE).arg(dir).output().unwrap();
     let text = String::from_utf8(out.stdout).unwrap();
+    let errors = String::from_utf8(out.stderr).unwrap();
+    let warned = errors.contains("serve may still start. Do not start the server");
     assert_eq!(out.status.success(), !text.is_empty());
+    assert_eq!(out.status.success(), !warned, "{errors}");
     let ended = text.trim().strip_prefix("INVALIDATED ")?;
     Some(ended.parse().unwrap())
+}
+
+/// `serve` refuses to start because of [`PENDING`], and for no other reason.
+fn pending_stops_serve(dir: &Path) {
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_observer-observe"));
+    command
+        .arg("serve")
+        .arg(dir)
+        .env("OBSERVE_LISTEN", "127.0.0.1:0");
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = ChildGuard(command.spawn().unwrap());
+    // Ends when the process does, or with the line that says it listens.
+    let mut line = String::new();
+    let stdout = child.0.stdout.take().unwrap();
+    BufReader::new(stdout).read_line(&mut line).unwrap();
+    assert_eq!(line, "", "the server started");
+    let mut errors = String::new();
+    let mut stderr = child.0.stderr.take().unwrap();
+    stderr.read_to_string(&mut errors).unwrap();
+    assert_eq!(child.0.wait().unwrap().code(), Some(1));
+    let reason = "observe: invalidate-log-readers did not finish; run it again before serve";
+    assert_eq!(errors.lines().next(), Some(reason), "{errors}");
 }
 
 /// [`state`] without what [`INVALIDATE`] renews: the revisions, the keys of the grants to
@@ -878,13 +907,20 @@ fn no_server_starts_until_restored_readers_are_ended() {
     unchanged(&f, false);
     drop(lock);
 
+    // The file that stops a server cannot be written, so only the warning is left.
+    let mode = |mode| std::fs::set_permissions(&f.dir, PermissionsExt::from_mode(mode)).unwrap();
+    mode(0o500);
+    assert_eq!(invalidate(&f.dir), None, "an unwritable directory");
+    mode(0o700);
+    unchanged(&f, false);
+
     // Another process keeps the authority busy.
     let busy = rusqlite::Connection::open(f.dir.join("authority.sqlite")).unwrap();
     busy.execute_batch("BEGIN IMMEDIATE").unwrap();
     assert_eq!(invalidate(&f.dir), None);
     busy.execute_batch("ROLLBACK").unwrap();
     unchanged(&f, true);
-    assert!(!observe("serve", &f.dir));
+    pending_stops_serve(&f.dir);
 
     // The last record fails, after the first account was dealt with.
     sql(
@@ -897,27 +933,30 @@ fn no_server_starts_until_restored_readers_are_ended() {
     for _ in 0..2 {
         assert_eq!(invalidate(&f.dir), None);
         unchanged(&f, true);
-        assert!(!observe("serve", &f.dir));
+        pending_stops_serve(&f.dir);
     }
     // No other command makes up for it.
     assert!(observe("init", &f.dir));
     assert!(observe("recover-owner", &f.dir));
-    assert!(!observe("serve", &f.dir));
+    pending_stops_serve(&f.dir);
     unchanged(&f, true);
 
-    sql(&f.dir, "DROP TRIGGER broken");
+    // The credential of a disabled account counts too.
+    sql(
+        &f.dir,
+        "DROP TRIGGER broken; UPDATE principals SET disabled_at=1 WHERE name='second'",
+    );
     assert_eq!(invalidate(&f.dir), Some(2));
     assert!(!f.dir.join(PENDING).exists());
     // Stopped after its commit: repeating it is what lets a server start.
     std::fs::write(f.dir.join(PENDING), "").unwrap();
-    assert!(!observe("serve", &f.dir));
+    pending_stops_serve(&f.dir);
     assert_eq!(invalidate(&f.dir), Some(0));
     let (port, _child) = serve_any_port(&f.dir);
     f.port = port;
     assert_eq!(f.uses(&f.service), [200, 200, 200]);
-    for token in [token, &other.token] {
-        assert_eq!(f.access(token).err(), Some(Error::Denied));
-    }
+    assert_eq!(f.access(token).err(), Some(Error::Denied));
+    assert_eq!(f.access(&other.token).err(), Some(Error::Unauthenticated));
 }
 
 /// A backup from before there were readers is upgraded on the way. One that is no
@@ -942,7 +981,7 @@ fn restoring_another_format() {
 
     std::fs::write(f.dir.join("authority.sqlite"), "").unwrap();
     assert_eq!(invalidate(&f.dir), None);
-    assert!(!observe("serve", &f.dir));
+    pending_stops_serve(&f.dir);
 }
 
 /// The upgrade from format 10 keeps every id and state, gives nobody a right and ends
