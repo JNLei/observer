@@ -76,7 +76,7 @@ caller's pages too, then deletes, reads and loses its rights.
 
 - The in-memory adapter filters by tenant in a line of Rust. It says nothing about
   Loki, ClickHouse or VictoriaTraces, their caches or their errors.
-- The authority is a stand-in for the product's, which has no right to read telemetry.
+- The authority is a stand-in for the product's.
   Its lock makes every change visible at once.
 - The last check and the release are two steps. A right lost between them is not
   noticed, nor can a reply be taken back.
@@ -96,7 +96,9 @@ caller's pages too, then deletes, reads and loses its rights.
 ## Still required
 
 1. Before integration: verified authorization to read telemetry in the product's own
-   authority. The owner has approved no such permission yet.
+   authority. The owner approved it for log metadata on 2026-12-30, and it is
+   [implemented](otlp-intake.md#reading-log-metadata-authority-only-m3-slice-11) without a
+   query. This fixture does not use it.
 2. Before M3 closes: the full TEST-006 on the real, authorized query and fetch path.
    That includes these cases, and foreign, forged and missing targets compared by
    status, body, lengths and all headers but `Date`.

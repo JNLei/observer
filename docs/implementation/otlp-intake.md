@@ -310,10 +310,13 @@ and one kind of resource. Without it the request is refused.
 | create agents, delegate status, and read status to delegate it | Each tenant separately | The owner, only after an [operator command](#agents-and-their-tasks-m3-slice-8) |
 | discover agents, disable agents, disable service accounts | Each tenant separately | The owner, only after an [operator command](#listing-agents-and-disabling-principals-m3-slice-9) for each |
 | manage members | Each tenant separately | The owner, only after an [operator command](#members-m3-slice-10) |
+| read log metadata | Its own | A service account, only by an explicit change, and usable only with a [credential of its own](#reading-log-metadata-authority-only-m3-slice-11). Nobody else can hold it |
+| grant log metadata | Each tenant separately | The owner, only after an [operator command](#reading-log-metadata-authority-only-m3-slice-11). It does not include reading |
 | revoke tasks | Each tenant separately | Nobody yet; whoever delegated a task needs no grant to end it |
 
 - **Credential scope.** A credential can use only the permissions it was issued
-  with, even if its service account holds more through another credential.
+  with, even if its service account holds more through another credential. One that
+  reads log metadata does nothing else, not even read status.
 - **No owner bypass.** The owner token cannot ingest or read status, and manages
   a tenant only through that tenant's grants. An owner who may manage members can still
   read status [as one of them](#members-m3-slice-10).
@@ -575,6 +578,11 @@ every agent task. Binaries up to format 8 refuse it.
 right to manage them. It gives nobody a right and changes no id, state or revision. It
 ends every agent task. Binaries up to format 9 refuse it.
 
+**Format 11** makes room for [credentials that read log metadata](#reading-log-metadata-authority-only-m3-slice-11),
+the two rights around them and their audit. It gives nobody a right and changes no id,
+state or revision. It ends every agent task. Binaries up to format 10 refuse it: they
+would let such a credential read status.
+
 ## Admission order (spec §27.2)
 
 ```
@@ -732,15 +740,17 @@ changes and records nothing. It is refused while the owner is disabled or not ye
 created. Neither a restart, `init` nor `recover-owner` gives the right or takes it
 away, and no command withdraws it.
 
-**A change is exact.** Only `ingest_logs`, `ingest_spans` and `read_status` can be
-named, each once. Everything removed must be held and everything added must not be;
+**A change is exact.** Only `ingest_logs`, `ingest_spans`, `read_status` and
+`read_log_metadata` can be named, each once. Adding the last one needs
+[more](#reading-log-metadata-authority-only-m3-slice-11). Everything removed must be held and everything added must not be;
 otherwise nothing changes. `expected_revision` is the tenant's current
 `policy_revision`, so any other change in the tenant makes it stale. Use the
 returned value for the next change: it can grow by more than one.
 
 **Effect.** It applies to every credential of the account, each within the
 permissions it was issued with. So giving a right back also revives older
-credentials that were issued with it and never revoked. A change that names an
+credentials that were issued with it and never revoked, except those for
+`read_log_metadata`, which end with the grant. A change that names an
 ingest permission is [ordered against commits](#order-of-authority-changes-and-commits-m3-slice-6-internal)
 of that signal: once it returns, nothing the withdrawn right would have allowed is
 accepted. Batches accepted before stay deliverable; revoking a credential still
@@ -789,7 +799,7 @@ $ sqlite3 -readonly STATE_DIR/authority.sqlite "SELECT a.at_ns, a.source,
 | `400` | Malformed body, unknown field or permission, nothing named, or one named twice |
 | `401` | No bearer, or a malformed one |
 | `403` | The bearer is not the current owner token, or the owner is disabled |
-| `404` | No such tenant or account, the account belongs to another tenant, or no `change grants` there. All are identical |
+| `404` | No such tenant or account, the account belongs to another tenant, no `change grants` there, or `read_log_metadata` is to be added without `grant log metadata` there. All are identical |
 | `409` | Stale revision, inexact change, or a disabled account |
 | `503` + `Retry-After` | Too many concurrent reads, a commit or another change is in the way, or the authority is unavailable |
 
@@ -1114,6 +1124,85 @@ $ sqlite3 -readonly STATE_DIR/authority.sqlite "SELECT a.at_ns, a.event,
 Limits: a member has one tenant and one token. It cannot choose or replace the token
 itself, and there is no sign-in.
 
+## Reading log metadata: authority only (M3 slice 11)
+
+**There is no query yet, and no route returns log data.** This is only the authority that
+a query will have to ask, tested with synthetic data. TEST-006 stays open until the real
+query and fetch path exists, and real data stays behind gate G6.
+
+The right covers **the event time and severity number of the tenant's own logs**. It does
+not cover bodies, attributes, names, spans, status or another tenant. Only a service
+account can hold it. Three steps lead to a read, each off by default:
+
+1. The local operator allows it for one tenant, new or old:
+
+   ```
+   $ observer-observe allow-log-metadata-reads STATE_DIR TENANT_ID
+   ALLOWED
+   ```
+
+   The command works like [`allow-grant-changes`](#changing-a-service-accounts-grants-m3-slice-7)
+   and cannot be taken back. It gives the owner `grant log metadata`, not the right to
+   read.
+2. The owner adds `read_log_metadata` to a service account through the
+   [grants route](#changing-a-service-accounts-grants-m3-slice-7), which also needs
+   `change grants`. Removing it needs only `change grants`.
+3. The owner issues a credential for that account. This has no route or command yet, only
+   the library call `Authority::issue_log_reader`. It takes the public ids of tenant and
+   account and the current revision, and needs `change grants`, `issue credentials` and
+   `grant log metadata`. The account must hold the right already.
+
+> **The owner can read as any such service account.** It receives the token when it is
+> issued or rotated, and can use it. Nothing shows who used it.
+
+- **One use.** The credential cannot send telemetry, read status or manage anything, even
+  if its account may. No other credential of the account can read log metadata. The P1
+  issue route is unchanged and cannot issue one.
+- **One grant.** The credential is bound to the grant it was issued for. Removing
+  `read_log_metadata` ends it for good, and adding it again does not bring it back: issue
+  another.
+- **Rotation** through the [usual route](#creating-service-accounts-and-rotating-credentials-m3-slice-5)
+  keeps the scope and the grant. It is refused with `409` once the grant is gone. The
+  original works until it is revoked.
+- **[Revoking](#revocation)** ends it at once, and so does disabling the service account.
+  Neither a restart nor owner recovery ends or revives one. So if the owner token was
+  stolen, also remove and add `read_log_metadata` again on each account that holds it.
+- **Restoring an older backup** brings back the credentials and grants of that time, as
+  for everything else.
+
+**Decisions.** A read is decided on the current authority when it begins, before each
+query, page and fetch, and once more when the result is released. No lock is held while
+data is read. The last decision and the handover of the finished result to the sender are
+one step, which excludes any change of the authority, by this process or another. So a
+change is either made before, and the result is dropped, or after the handover, and then
+the result cannot be called back. Sending it to the client comes later. If the authority
+cannot be read, nothing is released.
+
+| Refusal | When |
+| --- | --- |
+| Unauthenticated | The token is unknown or revoked, its account is disabled, or it is an owner, member or task token |
+| Denied | Any other credential, or one whose grant is gone |
+| Unavailable | The authority cannot be read now |
+
+**Audit.** Grants are recorded in [`grant_audit`](#changing-a-service-accounts-grants-m3-slice-7).
+`reader_audit` records each issue, rotation and first revoke of such a credential in the
+transaction that makes it, with time, actor, credential, the rotated original and the
+resulting revision, by internal key and without secrets. If it cannot be recorded, nothing
+changes. Reads are not recorded.
+
+**If a revoke fails with `500`,** assume that the credential still works. A revoke whose
+record in `reader_audit` fails is rolled back with it. There are two cases:
+
+- **The authority can still be written.** End the access another way, with the owner token:
+  [remove `read_log_metadata`](#changing-a-service-accounts-grants-m3-slice-7) from the
+  account, which ends all its credentials for log metadata, or
+  [disable the account](#listing-agents-and-disabling-principals-m3-slice-9), which ends
+  everything it does, for good, and needs its own operator command. Neither writes to
+  `reader_audit`; each has an audit record of its own and is made only with it.
+- **The authority's storage cannot commit changes.** Then these fail too. Make the storage
+  writable again first, then retry. If that takes a backup, credentials and grants return
+  to their state at that time, as described above.
+
 ## Revocation
 
 `revoke` sets `revoked_ns` (never deletes, idempotent: a retried revoke never
@@ -1216,6 +1305,12 @@ host fault injection, disk fill, real data or untrusted network exposure.
   stale and repeated requests, audit records and their atomicity, tokens in no file or
   output, access lost while status is read (needs `failpoints`; also a unit test in
   `authority.rs`), and the upgrade from format 9.
+- `log_metadata.rs` — the authority over log metadata, without a query: the three steps
+  and what is refused before each, the single use, every right that issuing needs, no
+  revival after withdrawal, restart or recovery, rotation, access lost at each decision of
+  a read, no release after an answered change made by another process, audit records and
+  their atomicity, and the upgrade from format 10. A unit test in `authority.rs` checks
+  that the release excludes any change.
 - `intake.rs` — TEST-030 response meanings, unauthorized never stored,
   TEST-043 tenant-from-authority (not client attributes), partial success, JSON
   path.
@@ -1281,7 +1376,7 @@ TEST-053, and TEST-005 for the local M3 scope, which is reading a tenant's statu
 | TEST-006, tenant isolation | Status shows a member, a service account and a task only their own tenant: another tenant's logs and spans, sent under the same service name, change nothing in it. Naming a tenant in a query string or `X-Scope-OrgID` gets `400` on status and intake and stores nothing. For the owner, a tenant without the opt-in, and another tenant's account, credential, agent, task or member, get the same `404` as one that does not exist. For reading and changing grants, so does an id of another kind. A member, service account or task gets the same `403` there for its own, foreign and missing ids | **Not complete.** There is no authorized telemetry query and no reference to fetch yet, so neither they nor hiding what exists from them can be tested. No principal but the owner can address another tenant. Replies are compared by status, body and all headers but `Date`, not by timing |
 
 **No public way yet** to enable or delete a principal, disable the owner, list credentials or tasks, withdraw an operator opt-in, let anyone but its issuer end a
-task, let a member replace its own token, or read the audit other than with `sqlite3`. Credentials are still issued and
+task, let a member replace its own token, issue a credential that reads log metadata, or read the audit other than with `sqlite3`. Credentials are still issued and
 revoked by tenant name. The flow does without these.
 
 ## No claims

@@ -345,7 +345,7 @@ impl App {
             (true, true) => Affects::Both,
             (true, false) => Affects::Logs,
             (false, true) => Affects::Spans,
-            // No commit depends on the right to read status.
+            // No commit depends on a right to read.
             (false, false) => return self.authority.write(apply),
         };
         self.order_change(affects, ORDER_WAIT, apply)

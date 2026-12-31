@@ -121,6 +121,22 @@ Consequences of 1 and 3:
   database keep a membership from being moved, deleted or reopened. Creating, replacing
   and revoking are audited in the same transaction.
 - Member changes are not ordered against commits, because no commit rests on a member.
+- Reading log metadata is a right of its own (owner decision, 2026-12-30): the event time
+  and severity number of the tenant's own logs, for service accounts only. No other right
+  includes it. It is off until the local operator lets the owner give it, one tenant at a
+  time, and the owner then grants it to an account. There is no query yet; what follows
+  is only the authority for one.
+- What the operator gives the owner is the right to give this one, not to read. **The
+  owner has custody of these credentials too**, and can read as the service account.
+- Such a credential is issued by an operation of its own, never by the P1 route, and does
+  nothing else. It names the one grant it was issued for. Because the key of a grant is
+  never used twice, withdrawing the right ends the credential for good, unlike an ingest
+  credential, which works again when its right is given back.
+- Issuing, rotating and revoking these credentials is audited in the same transaction.
+- A read is decided again before each query, page and fetch, with nothing locked in
+  between. The final decision and the handover of the finished result are one step under
+  the authority's lock, which does no I/O and cannot wait. A change that was answered
+  before that step always prevents it. What was handed over cannot be recalled.
 - Older binaries cannot enforce this, so the upgraded format deliberately stops
   them. There is no rollback in place.
 
@@ -160,7 +176,10 @@ engine would add a component without removing one.
 - Reading the audit through the API, and how long to keep it.
 - Credential discovery: no route lists credentials, so one whose id was lost
   cannot be revoked through the API.
-- Audit of upgrades, of issuing, rotating and revoking credentials, and
+- A route to issue credentials for log metadata, whether they expire, and an audit of
+  reads. The query itself, its references and any other telemetry come with the
+  investigation API ([#19](https://github.com/JNLei/observer/issues/19)).
+- Audit of upgrades, of issuing, rotating and revoking ordinary credentials, and
   of refused requests, including refused uses of a task.
 - Linking a replacement credential to its original. Only their shared service
   account is recorded.
@@ -173,7 +192,7 @@ Storage engines stay with G2 ([ADR-025](ADR-025-g2-engine-decision.md)).
 `backend/observe/tests/bootstrap.rs`, `principals.rs`, `authorization.rs`,
 `discovery.rs`, `service_accounts.rs`, `rotation.rs`, `commit_order.rs`,
 `grant_changes.rs`, `policy_api.rs`, `agents.rs`, `agent_tasks.rs`, `lifecycle.rs`,
-`members.rs` and `acceptance.rs`. The owner has accepted TEST-053, and TEST-005 for the local M3
+`members.rs`, `log_metadata.rs` and `acceptance.rs`. The owner has accepted TEST-053, and TEST-005 for the local M3
 scope: a human, a service account and an agent reading their tenant's status. TEST-006 is
 not complete: it needs authorized telemetry queries and reference fetches;
 see [what the acceptance flow shows](../implementation/otlp-intake.md#m3-acceptance-flow).

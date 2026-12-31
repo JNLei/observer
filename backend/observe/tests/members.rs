@@ -729,7 +729,7 @@ fn upgrading_keeps_ids_and_states_and_gives_no_right() {
     let schema = "SELECT name||' '||COALESCE(sql,'') FROM sqlite_master ORDER BY 1";
     let version = "SELECT ''||user_version FROM pragma_user_version";
     let current = column(&dir, schema);
-    sql(&dir, TO_FORMAT_9);
+    sql(&dir, &format!("{TO_FORMAT_10}{TO_FORMAT_9}"));
     assert_eq!(one(&dir, version), "9");
     assert!(!column(&dir, schema).join(" ").contains("member"));
     let known = "SELECT 'tenant '||id||public_id||policy_version||capture FROM tenants
@@ -771,7 +771,7 @@ fn upgrading_keeps_ids_and_states_and_gives_no_right() {
 
     for _ in 0..2 {
         assert!(observe("init", &dir));
-        assert_eq!(one(&dir, version), "10");
+        assert_eq!(one(&dir, version), "11");
         assert_eq!(column(&dir, known), before);
         assert_eq!(column(&dir, schema), current);
     }
