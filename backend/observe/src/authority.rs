@@ -1345,6 +1345,19 @@ pub fn lock_server(dir: &Path) -> Result<File> {
     Ok(lock)
 }
 
+/// Exists in the state directory while restored log readers may not all be invalidated.
+const READERS_PENDING: &str = "log-readers.pending";
+
+/// Refuse to serve after [`Authority::invalidate_restored_log_readers`] was started and
+/// did not finish. A server calls this holding [`lock_server`].
+pub(crate) fn check_readers_invalidated(dir: &Path) -> Result<()> {
+    if present(&dir.join(READERS_PENDING))? {
+        eprintln!("observe: invalidate-log-readers did not finish; run it again before serve");
+        return Err(Error::Conflict);
+    }
+    Ok(())
+}
+
 pub struct Authority {
     db: Mutex<Connection>,
     /// When each task issued by this process ends, on the [`elapsed`] clock. A task
@@ -1815,6 +1828,65 @@ impl Authority {
     /// its rights to change grants and to issue credentials.
     pub fn allow_log_metadata_reads(&self, dir: &Path, tenant: &str) -> Result<bool> {
         self.allow(dir, tenant, &[Permission::GrantLogMetadata])
+    }
+
+    /// Local operator step after restoring an older authority, before serving it: end
+    /// every credential for log metadata in it that is not revoked, and return how many
+    /// that were, including those of disabled accounts. Reading again takes a new one from
+    /// [`Self::issue_log_reader`].
+    ///
+    /// Each such credential is bound to one grant. That grant is replaced by an equal one,
+    /// recorded as removed and added by the operator, so the service account keeps the
+    /// right and no old credential fits it. Nothing else changes but the revision of the
+    /// tenants concerned. Repeating it changes nothing until a reader is issued, which it
+    /// would then end as well: a restored one cannot be told from a new one.
+    ///
+    /// Refused while a server is running. The credentials are ended all or none, and while
+    /// [`READERS_PENDING`] exists no server starts ([`check_readers_invalidated`]). An error
+    /// does not say that it exists: it may not have been created, or be removed already with
+    /// only the last sync failed. So after any error, do not serve but repeat this.
+    pub fn invalidate_restored_log_readers(&self, dir: &Path) -> Result<i64> {
+        let _lock = lock_server(dir)?;
+        let pending = dir.join(READERS_PENDING);
+        OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&pending)?
+            .sync_all()?;
+        File::open(dir)?.sync_all()?;
+
+        let db = self.db()?;
+        let tx = begin_exclusive(&db)?;
+        upgrade(&tx)?;
+        let bound: Vec<(i64, i64, i64)> = tx
+            .prepare(
+                "SELECT g.principal_id, g.tenant_id, count(*)
+                 FROM grants g JOIN credentials c ON c.log_metadata_grant=g.id
+                 WHERE c.revoked_ns IS NULL GROUP BY g.id ORDER BY g.id",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut ended = 0;
+        for (principal, tenant, readers) in bound {
+            let right = Permission::ReadLogMetadata;
+            if !Self::withdraw(&tx, By::Operator, principal, tenant, right)?
+                || !Self::grant(&tx, By::Operator, principal, tenant, right)?
+            {
+                return Err(Error::Internal);
+            }
+            ended += readers;
+        }
+        tx.commit()?;
+
+        // SQLite commits by deleting its journal and does not sync that. Were the file
+        // below gone after a power loss but the journal back, a server would start on the
+        // old credentials.
+        File::open(dir)?.sync_all()?;
+        fs::remove_file(&pending)?;
+        File::open(dir)?.sync_all()?;
+        Ok(ended)
     }
 
     /// Give the active owner `permissions` in one tenant, as the local operator. True

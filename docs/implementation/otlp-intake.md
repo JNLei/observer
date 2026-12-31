@@ -261,16 +261,24 @@ or unprovisioned one.
    the last credential was issued or revoked. An older one gives the next tenant
    an id that already owns retained data, so that tenant can see it, and makes
    later-revoked credentials valid again; one from before a grant was removed or
-   an account disabled undoes that too. `recover-owner` repairs none of this. A
+   an account disabled undoes that too. `recover-owner` repairs none of this, and step
+   3 only ends the credentials for log metadata. A
    backup from before the identity upgrade, or one holding rows an older binary
    added after it, also gets new public ids, different from those handed out
    since; take a new backup after upgrading.
-2. Restore `authority.sqlite` (mode 0600), then run `recover-owner` **before**
-   `serve`. The backup may hold a ticket that has since been used, for as long as it
-   would have lasted, or an earlier
+2. Restore `authority.sqlite` (mode 0600). Leave no `authority.sqlite-journal` of the
+   replaced database beside it.
+3. Run `invalidate-log-readers`, with the server still stopped. It ends every
+   [credential for log metadata](#after-restoring-a-backup) in the backup. If it fails,
+   do not go on, even though `serve` may start: fix the cause and repeat it until it
+   succeeds.
+4. Run `recover-owner` **before** `serve`. The backup may hold a ticket that has since
+   been used, for as long as it would have lasted, or an earlier
    owner token; both work again until recovery replaces them. It also ends every
    [agent task](#agents-and-their-tasks-m3-slice-8) in the backup.
-3. If no backup is recent enough, do not serve the retained logs with it. Keep
+5. Run `serve`, redeem the new ticket, and only then issue new credentials for log
+   metadata, for each account that still should have one.
+6. If no backup is recent enough, do not serve the retained logs with it. Keep
    that state directory offline and run `init` on a new one.
 
 Limits: there is one owner.
@@ -523,9 +531,9 @@ reply.
 
 ## Authority upgrade and rollback
 
-`serve`, `init` and `recover-owner` upgrade an older authority in one
-transaction, so an interrupted upgrade leaves the old format and the next run
-repeats it. **Stop the server and back up `authority.sqlite` first.** The commands
+`serve`, `init`, `recover-owner`, `invalidate-log-readers` and the `allow-…` commands
+upgrade an older authority in one transaction, so an interrupted upgrade leaves the old
+format and the next run repeats it. **Stop the server and back up `authority.sqlite` first.** The commands
 refuse to upgrade while a server is running, and give up after 2 seconds if
 another process keeps reading the file; run them again. Take a new backup
 afterwards.
@@ -1168,7 +1176,8 @@ account can hold it. Three steps lead to a read, each off by default:
   Neither a restart nor owner recovery ends or revives one. So if the owner token was
   stolen, also remove and add `read_log_metadata` again on each account that holds it.
 - **Restoring an older backup** brings back the credentials and grants of that time, as
-  for everything else.
+  for everything else, until the [step below](#after-restoring-a-backup) ends the
+  credentials.
 
 **Decisions.** A read is decided on the current authority when it begins, before each
 query, page and fetch, and once more when the result is released. No lock is held while
@@ -1201,7 +1210,55 @@ record in `reader_audit` fails is rolled back with it. There are two cases:
   `reader_audit`; each has an audit record of its own and is made only with it.
 - **The authority's storage cannot commit changes.** Then these fail too. Make the storage
   writable again first, then retry. If that takes a backup, credentials and grants return
-  to their state at that time, as described above.
+  to their state at that time, and the next step is required.
+
+### After restoring a backup
+
+A backup can hold credentials for log metadata that were revoked, or whose right was
+withdrawn, after it was taken. The local operator ends all of them, with the server
+stopped and before it serves the restored authority:
+
+```
+$ observer-observe invalidate-log-readers STATE_DIR
+INVALIDATED 2
+```
+
+The number counts the unrevoked credentials whose grant was still there, including those
+of disabled accounts, which could not be used anyway. The whole order is under
+[restoring a backup](#first-owner-bootstrap-and-recovery-m3-slice-1-spec-26-s12): stop,
+restore, `invalidate-log-readers`, `recover-owner`, `serve`, issue again.
+
+- **Effect.** In every tenant, each unrevoked credential for log metadata is refused for
+  good, as after a withdrawal. The command replaces the grant it is bound to with an equal
+  one, so the service account keeps the right. Nobody can read with it until the owner
+  issues a credential for that account again, on the current revision.
+- **Not affected.** Every other credential and grant, members, agents, the owner and
+  stored batches. The revision of each tenant concerned advances by two for each account.
+- **The right itself comes back with the backup.** An account that lost
+  `read_log_metadata` after the backup holds it again, though no credential can use it.
+  Check the grants, and remove those that should be gone, before issuing.
+- **Audit.** For each account, `grant_audit` gets a `remove` and an `add` of
+  `read log_metadata` with source `operator`, in the same transaction. `reader_audit`
+  gets nothing, as for any withdrawal.
+- **Failure.** Whatever the error, do not start the server, and stop it if it is running.
+  Fix the cause and repeat the command until it prints `INVALIDATED`. The credentials are
+  ended all together with their records, or not at all, but a failure does not tell which.
+- **`serve` may still start after a failure.** While `STATE_DIR/log-readers.pending`
+  exists, it refuses. The command writes that file before it changes anything and removes
+  it last, so an interruption in between leaves it. The file can be missing if the command
+  failed earlier, for example because a server was running or the directory could not be
+  written. It is also gone if only the very last step failed, which makes its removal
+  durable; the credentials are ended then. Do not delete the file yourself. No other
+  command removes it, and binaries from before this command ignore it.
+- **Repeating** it is safe and prints `INVALIDATED 0` if there is nothing left to end.
+  Once new credentials are issued it ends those too, because it cannot tell them from
+  restored ones. So do not run it as part of an ordinary restart.
+
+> **Nothing detects a restore.** If an older `authority.sqlite` gets back in any other way,
+> such as a snapshot of the disk or virtual machine, a copy of the whole state directory,
+> or a restore without this command, `serve` starts and the old credentials work. Stop the
+> server and follow the order above. A snapshot of a running virtual machine brings back a
+> running server: what it answers before it is stopped cannot be called back.
 
 ## Revocation
 
@@ -1309,7 +1366,9 @@ host fault injection, disk fill, real data or untrusted network exposure.
   and what is refused before each, the single use, every right that issuing needs, no
   revival after withdrawal, restart or recovery, rotation, access lost at each decision of
   a read, no release after an answered change made by another process, audit records and
-  their atomicity, and the upgrade from format 10. A unit test in `authority.rs` checks
+  their atomicity, the command after a restore (what it ends and leaves alone, issuing
+  again, repeating, a running server, a busy authority, a failed record, and no `serve`
+  until it succeeds), and the upgrade from format 10. A unit test in `authority.rs` checks
   that the release excludes any change.
 - `intake.rs` — TEST-030 response meanings, unauthorized never stored,
   TEST-043 tenant-from-authority (not client attributes), partial success, JSON

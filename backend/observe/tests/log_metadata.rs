@@ -1,7 +1,7 @@
 //! The authority over log metadata (M3, ADR-026): the operator's opt-in, the grant, the
 //! credentials that read and do nothing else, what ends them, the decisions around a read
-//! and its release, and the upgrade from format 10. No query exists yet, so a string
-//! stands in for a result. Synthetic data only.
+//! and its release, the offline step after a restore, and the upgrade from format 10. No
+//! query exists yet, so a string stands in for a result. Synthetic data only.
 //!
 //! The server under test is another process. Issuing and reading have no route, so the
 //! tests do them on the same database from here.
@@ -12,12 +12,18 @@ use common::*;
 use observer_observe::authority::{Authority, IssuedLogReader, Key, LogMetadataAccess};
 use observer_observe::{Error, Result};
 use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Read};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use tokio::sync::oneshot;
 
 const NOTHING: &str = "00000000000000000000000000000000";
 const OPT_IN: &str = "log-metadata-reads";
 const RESULT: &str = "a synthetic result";
+const INVALIDATE: &str = "invalidate-log-readers";
+/// Left while [`INVALIDATE`] has not finished.
+const PENDING: &str = "log-readers.pending";
 
 fn sql(dir: &Path, statement: &str) {
     let db = rusqlite::Connection::open(dir.join("authority.sqlite")).unwrap();
@@ -684,6 +690,298 @@ fn changes_are_recorded_without_tokens_or_not_made() {
             assert!(!found, "a token is in {path:?}");
         }
     }
+}
+
+/// Run [`INVALIDATE`]: how many credentials it says it ended, or that it failed, which
+/// comes with a warning not to serve.
+fn invalidate(dir: &Path) -> Option<i64> {
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_observer-observe"));
+    let out = command.arg(INVALIDATE).arg(dir).output().unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    let errors = String::from_utf8(out.stderr).unwrap();
+    let warned = errors.contains("serve may still start. Do not start the server");
+    assert_eq!(out.status.success(), !text.is_empty());
+    assert_eq!(out.status.success(), !warned, "{errors}");
+    let ended = text.trim().strip_prefix("INVALIDATED ")?;
+    Some(ended.parse().unwrap())
+}
+
+/// `serve` refuses to start because of [`PENDING`], and for no other reason.
+fn pending_stops_serve(dir: &Path) {
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_observer-observe"));
+    command
+        .arg("serve")
+        .arg(dir)
+        .env("OBSERVE_LISTEN", "127.0.0.1:0");
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = ChildGuard(command.spawn().unwrap());
+    // Ends when the process does, or with the line that says it listens.
+    let mut line = String::new();
+    let stdout = child.0.stdout.take().unwrap();
+    BufReader::new(stdout).read_line(&mut line).unwrap();
+    assert_eq!(line, "", "the server started");
+    let mut errors = String::new();
+    let mut stderr = child.0.stderr.take().unwrap();
+    stderr.read_to_string(&mut errors).unwrap();
+    assert_eq!(child.0.wait().unwrap().code(), Some(1));
+    let reason = "observe: invalidate-log-readers did not finish; run it again before serve";
+    assert_eq!(errors.lines().next(), Some(reason), "{errors}");
+}
+
+/// [`state`] without what [`INVALIDATE`] renews: the revisions, the keys of the grants to
+/// read log metadata, and their audit.
+fn kept(dir: &Path) -> Vec<String> {
+    let mut kept = column(
+        dir,
+        "SELECT 'right '||principal_id||' '||tenant_id FROM grants
+         WHERE action='read' AND resource='log_metadata'
+         UNION ALL SELECT 'member '||principal_id||' '||hex(digest) FROM members
+         UNION ALL SELECT 'task '||id||' '||COALESCE(ended_ns,'-') FROM agent_tasks
+         UNION ALL SELECT 'owner '||hex(owner_digest) FROM meta ORDER BY 1",
+    );
+    kept.extend(state(dir).into_iter().filter(|row| {
+        let renewed = row.starts_with("grant ") && row.ends_with(" read log_metadata");
+        !renewed && !row.starts_with("tenant ") && !row.starts_with("grant audit ")
+    }));
+    kept
+}
+
+/// The documented restore: before the authority is served again, one offline command ends
+/// every reader in it, also one revoked since the backup. Reading again takes a new
+/// credential. Everybody else keeps what the backup gives them.
+#[test]
+fn a_restored_reader_is_ended_before_serving() {
+    let root = TempDir::new();
+    let (mut f, child, first) = reading(&root);
+    let first = first.credential;
+    let second = f.rotate(&first.id);
+    // A reader in another tenant, and a member, an agent with a live task and an account
+    // that may read but has no credential for it.
+    let bravo = field(&f.post("/api/v1/tenants", json!({"tenant": "bravo"})), "id");
+    let body = json!({"service": "svc", "permissions": ["ingest_logs"]});
+    let other = field(
+        &f.post("/api/v1/tenants/bravo/credentials", body),
+        "principal",
+    );
+    let body = json!({"name": "idle"});
+    let idle = f.post(&format!("{}/service-accounts", base(&f.alpha)), body);
+    assert!(allow(&f.dir, OPT_IN, &bravo).0);
+    for (tenant, account) in [(&bravo, &other), (&f.alpha, &field(&idle, "id"))] {
+        let body = json!({"expected_revision": f.revision(tenant), "add": ["read_log_metadata"]});
+        assert_eq!(f.post(&f.grants(tenant, account), body).status, 200);
+    }
+    let now = f.revision(&bravo);
+    let owner = key(&f.owner);
+    let theirs = f.authority.issue_log_reader(&owner, &bravo, &other, now);
+    let theirs = theirs.unwrap().credential;
+    assert!(allow(&f.dir, "member-management", &f.alpha).0);
+    let body = json!({"name": "ann", "expected_revision": f.revision(&f.alpha)});
+    let ann = f.post(&format!("{}/members", base(&f.alpha)), body);
+    let path = format!("{}/members/{}/grants", base(&f.alpha), field(&ann, "id"));
+    let body = json!({"expected_revision": f.revision(&f.alpha), "add": ["read_status"]});
+    assert_eq!(f.post(&path, body).status, 200);
+    assert!(allow_agent_tasks(&f.dir, &f.alpha).0);
+    let agent = field(&create_agent(f.port, &f.owner, &f.alpha, "triage"), "id");
+    let body = json!({"task": "check", "expected_revision": f.revision(&f.alpha)});
+    let path = format!("{}/agents/{agent}/tasks", base(&f.alpha));
+    assert_eq!(f.post(&path, body).status, 201);
+    let old = [first.token.clone(), field(&second, "token"), theirs.token];
+
+    crash(child);
+    let database = f.dir.join("authority.sqlite");
+    let backup = root.0.join("backup");
+    std::fs::copy(&database, &backup).unwrap();
+    let (port, child) = serve_any_port(&f.dir);
+    f.port = port;
+    assert_eq!(f.revoke(&first.id), 204);
+    let since = f.issue().unwrap().credential;
+    crash(child);
+    std::fs::rename(&backup, &database).unwrap();
+    f.authority = Authority::open(&f.dir, false).unwrap();
+
+    // Without the command the backup gives them all back, the revoked one included.
+    for token in &old {
+        assert_eq!(f.reads(token), Ok(()));
+    }
+    let access = f.access(&old[0]).unwrap();
+    let audit = "SELECT a.source||' '||a.change||' '||a.action||' '||a.resource||' '
+            ||t.name||' '||p.name||' '||a.policy_revision
+        FROM grant_audit a JOIN tenants t ON t.id=a.tenant_id
+        JOIN principals p ON p.id=a.principal_id ORDER BY a.id";
+    let revision = |tenant: &str| -> i64 {
+        let query = format!("SELECT ''||policy_version FROM tenants WHERE name='{tenant}'");
+        one(&f.dir, &query).parse().unwrap()
+    };
+    let revisions = [revision("alpha"), revision("bravo")];
+    let (before, mut records) = (kept(&f.dir), column(&f.dir, audit));
+    assert_eq!(invalidate(&f.dir), Some(3));
+    assert_eq!(kept(&f.dir), before);
+    for (tenant, now) in ["alpha", "bravo"].iter().zip(revisions) {
+        for (n, change) in ["remove", "add"].iter().enumerate() {
+            let now = now + 1 + n as i64;
+            records.push(format!(
+                "operator {change} read log_metadata {tenant} svc {now}"
+            ));
+        }
+    }
+    assert_eq!(column(&f.dir, audit), records);
+
+    let dead = |f: &Fixture| {
+        for token in &old {
+            assert_eq!(f.access(token).err(), Some(Error::Denied));
+        }
+        assert_eq!(f.access(&since.token).err(), Some(Error::Unauthenticated));
+    };
+    dead(&f);
+    assert_eq!(f.release(&access), (Err(Error::Denied), None));
+    // Repeating it finds nothing to do.
+    let done = state(&f.dir);
+    assert_eq!(invalidate(&f.dir), Some(0));
+    assert_eq!(state(&f.dir), done);
+
+    let (port, child) = serve_any_port(&f.dir);
+    f.port = port;
+    dead(&f);
+    for token in &old {
+        assert_eq!(f.uses(token), [403, 403, 403]);
+    }
+    for id in [&first.id, &field(&second, "id")] {
+        assert_eq!(f.rotate(id).status, 409);
+    }
+    assert_eq!(f.uses(&f.service), [200, 200, 200]);
+    assert_eq!(f.uses(&field(&ann, "token")), [401, 401, 200]);
+    // The account kept its right, and the owner issues for it on a current view only.
+    let stale = f
+        .authority
+        .issue_log_reader(&owner, &f.alpha, &f.account, revisions[0]);
+    assert_eq!(stale.err(), Some(Error::Conflict));
+    let new = f.issue().unwrap().credential;
+    assert_eq!(f.reads(&new.token), Ok(()));
+    let access = f.access(&new.token).unwrap();
+    assert_eq!(access.principal(), f.account);
+    dead(&f);
+
+    // An ordinary restart and owner recovery neither revive nor end any.
+    crash(child);
+    let (_, child) = serve_any_port(&f.dir);
+    assert!(observe("recover-owner", &f.dir));
+    dead(&f);
+    assert_eq!(f.reads(&new.token), Ok(()));
+    // The command cannot tell a new one from a restored one.
+    crash(child);
+    assert_eq!(invalidate(&f.dir), Some(1));
+    assert_eq!(f.access(&new.token).err(), Some(Error::Denied));
+}
+
+/// The command does nothing beside a server. Once it has begun, it ends every reader with
+/// its record or none, and until it has succeeded no server starts.
+#[test]
+fn no_server_starts_until_restored_readers_are_ended() {
+    let root = TempDir::new();
+    let (mut f, child, reader) = reading(&root);
+    let token = &reader.credential.token;
+    let bare = f.post(
+        &format!("{}/service-accounts", base(&f.alpha)),
+        json!({"name": "second"}),
+    );
+    let second = field(&bare, "id");
+    let body = json!({"expected_revision": f.revision(&f.alpha), "add": ["read_log_metadata"]});
+    assert_eq!(f.post(&f.grants(&f.alpha, &second), body).status, 200);
+    let other = f.issue_for(&f.owner, &f.alpha, &second).unwrap().credential;
+    let before = state(&f.dir);
+    let unchanged = |f: &Fixture, pending: bool| {
+        assert_eq!(state(&f.dir), before);
+        assert_eq!(f.dir.join(PENDING).exists(), pending);
+        for token in [token, &other.token] {
+            assert_eq!(f.reads(token), Ok(()));
+        }
+    };
+
+    assert_eq!(invalidate(&f.dir), None, "beside a server");
+    unchanged(&f, false);
+    assert_eq!(f.uses(&f.service), [200, 200, 200]);
+    crash(child);
+    let lock = std::fs::File::open(f.dir.join("server.lock")).unwrap();
+    lock.try_lock().unwrap();
+    assert_eq!(invalidate(&f.dir), None, "the lock alone");
+    unchanged(&f, false);
+    drop(lock);
+
+    // The file that stops a server cannot be written, so only the warning is left.
+    let mode = |mode| std::fs::set_permissions(&f.dir, PermissionsExt::from_mode(mode)).unwrap();
+    mode(0o500);
+    assert_eq!(invalidate(&f.dir), None, "an unwritable directory");
+    mode(0o700);
+    unchanged(&f, false);
+
+    // Another process keeps the authority busy.
+    let busy = rusqlite::Connection::open(f.dir.join("authority.sqlite")).unwrap();
+    busy.execute_batch("BEGIN IMMEDIATE").unwrap();
+    assert_eq!(invalidate(&f.dir), None);
+    busy.execute_batch("ROLLBACK").unwrap();
+    unchanged(&f, true);
+    pending_stops_serve(&f.dir);
+
+    // The last record fails, after the first account was dealt with.
+    sql(
+        &f.dir,
+        "CREATE TRIGGER broken BEFORE INSERT ON grant_audit
+             WHEN NEW.change='add' AND NEW.principal_id=
+                 (SELECT id FROM principals WHERE name='second')
+             BEGIN SELECT RAISE(ABORT,'no'); END;",
+    );
+    for _ in 0..2 {
+        assert_eq!(invalidate(&f.dir), None);
+        unchanged(&f, true);
+        pending_stops_serve(&f.dir);
+    }
+    // No other command makes up for it.
+    assert!(observe("init", &f.dir));
+    assert!(observe("recover-owner", &f.dir));
+    pending_stops_serve(&f.dir);
+    unchanged(&f, true);
+
+    // The credential of a disabled account counts too.
+    sql(
+        &f.dir,
+        "DROP TRIGGER broken; UPDATE principals SET disabled_at=1 WHERE name='second'",
+    );
+    assert_eq!(invalidate(&f.dir), Some(2));
+    assert!(!f.dir.join(PENDING).exists());
+    // Stopped after its commit: repeating it is what lets a server start.
+    std::fs::write(f.dir.join(PENDING), "").unwrap();
+    pending_stops_serve(&f.dir);
+    assert_eq!(invalidate(&f.dir), Some(0));
+    let (port, _child) = serve_any_port(&f.dir);
+    f.port = port;
+    assert_eq!(f.uses(&f.service), [200, 200, 200]);
+    assert_eq!(f.access(token).err(), Some(Error::Denied));
+    assert_eq!(f.access(&other.token).err(), Some(Error::Unauthenticated));
+}
+
+/// A backup from before there were readers is upgraded on the way. One that is no
+/// authority, or of a newer format, is refused and not served.
+#[test]
+fn restoring_another_format() {
+    let root = TempDir::new();
+    let (mut f, child) = start(&root);
+    crash(child);
+    let version = "SELECT ''||user_version FROM pragma_user_version";
+    sql(&f.dir, "PRAGMA user_version=12");
+    assert_eq!(invalidate(&f.dir), None);
+    assert_eq!(one(&f.dir, version), "12");
+    sql(&f.dir, "PRAGMA user_version=11");
+    sql(&f.dir, TO_FORMAT_10);
+    assert_eq!(invalidate(&f.dir), Some(0));
+    assert_eq!(one(&f.dir, version), "11");
+    let (port, child) = serve_any_port(&f.dir);
+    f.port = port;
+    assert_eq!(f.uses(&f.service), [200, 200, 200]);
+    crash(child);
+
+    std::fs::write(f.dir.join("authority.sqlite"), "").unwrap();
+    assert_eq!(invalidate(&f.dir), None);
+    pending_stops_serve(&f.dir);
 }
 
 /// The upgrade from format 10 keeps every id and state, gives nobody a right and ends
