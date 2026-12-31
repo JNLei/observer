@@ -105,7 +105,7 @@ caller's pages too, then deletes, reads and loses its rights.
 3. Response timing, covered and recorded separately from that comparison.
 4. Counts, budgets and watermarks, once callers can see them.
 
-G2 (engine choice, [#18](https://github.com/JNLei/observer/issues/18), with TEST-011
-and TEST-038) and G6 (before real data) stay open. So do the G3 schema and the P3
+G2 (engine choice, [#18](https://github.com/JNLei/observer/issues/18), with TEST-011),
+TEST-038 (now a P6 exit) and G6 (before real data) stay open. So do the G3 schema and the P3
 snapshot pagination and budget criteria
 ([#19](https://github.com/JNLei/observer/issues/19)).

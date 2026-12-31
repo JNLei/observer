@@ -38,8 +38,8 @@ approved tail tolerance. No unexplained loss and no lost field.
 Full ingest throughput parity is required; there is no weakening via tolerances.
 
 Peers: OpenObserve for logs and spans, Langfuse for LLM runs, a metrics engine
-chosen at G2; plus N0 (Collector direct to the same store) to expose Observer's
-own overhead.
+chosen at G2-M, at P4 entry ([ADR-025](ADR-025-g2-engine-decision.md)); plus N0
+(Collector direct to the same store) to expose Observer's own overhead.
 
 ## Alternatives
 

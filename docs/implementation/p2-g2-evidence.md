@@ -6,6 +6,11 @@ research, runs or measurements. The draft decision record is
 [ADR-025](../adr/ADR-025-g2-engine-decision.md) (PROPOSED);
 [ADR-020](../adr/ADR-020-storage-candidate-gate.md) stays PROPOSED.
 
+**Update 2026-12-30:** the owner approved splitting the gate (Item 19, approval
+event e1806; [ADR-025](../adr/ADR-025-g2-engine-decision.md)). G2 now covers logs
+and spans (P2); G2-M is the metrics engine decision at P4 entry. No evidence
+below changed.
+
 Scope: REQ-026, REQ-041; ADR-007, ADR-013, ADR-A8 (engine deferred), ADR-019,
 ADR-020, ADR-022; spec [§28 and §30–31](../architecture/AI_Native_Observability_Architecture_Spec_v0.6.md#28-typed-signals-and-storage-roles--target-engine-deferred);
 [roadmap](roadmap.md#v06-revision--phases-requirements-and-tests);
@@ -211,27 +216,28 @@ P2 has no metrics adapter, candidate version, license record, layout test,
 recovery case or peer run. §28.2 names only a role: an existing
 Prometheus-compatible engine compared with a columnar store. Metrics evidence
 (TEST-045, TEST-062 metrics, scored peer run) is planned in P4. ADR-022 expects
-a metrics peer to be chosen at G2; this pack gives no basis for that choice.
+a metrics peer to be chosen at G2-M; this pack gives no basis for that choice.
 
 ## Gates that stay open
 
 | Item | State |
 | --- | --- |
-| G2 | open; owner decision |
+| G2 (logs, spans; P2) | open; owner decision |
+| G2-M (metrics; P4 entry) | open; owner decision |
 | ADR-020 | PROPOSED |
 | TEST-064 | run and published, with the limits above |
 | TEST-011 | qualified; not marked met |
-| TEST-038 (Rust/Go gate) | **NOT RUN; a separate, unresolved P2 exit** that no G2 choice closes |
+| TEST-038 (Rust/Go gate) | **NOT RUN; open.** Now a P6 exit, not a P2 exit (e1814, [ADR-024](../adr/ADR-024-p1-exit-criteria.md#amendment-test-038-moves-to-p6)) |
 | TEST-067 | NOT RUN; G4 precedes the first scored peer run |
 | M3 authorization | **required before production integration**; all adapters are trial code |
 | Owned ingest log | kept provisionally by the project manager, not the owner ([ADR-024](../adr/ADR-024-p1-exit-criteria.md) Part 2), to be revisited when a real store exists in P2; not revisited here. ADR-017 stays PROPOSED; G1a and G1b stay open |
 
 ## Choices for the owner
 
-All are unanswered. Engine decisions come first; the follow-ups below them are
-separate and none of them decides an engine.
+All are unanswered except F1 and F2 (e1806). Engine decisions come first; the
+follow-ups below them are separate and none of them decides an engine.
 
-### Engine decisions (G2)
+### Engine decisions (G2: logs, spans; G2-M: metrics)
 
 Choose exactly one option per signal. The recommended default is **select none**
 for all three.
@@ -250,22 +256,22 @@ remain trial candidates under any "select none".
 - **It defers the decision. G2 stays open.** It does not satisfy issue #18's
   exit "G2 decided by the owner and recorded in an ADR", so under the current
   scope P2 does not complete.
-- **Metrics has a timing consequence.** G2 covers log, span *and* metric engines
-  (spec §31.3) and is a P2 exit (§31.2). Metrics evidence (TEST-045, TEST-062
-  metrics) is planned in P4. Waiting for it therefore keeps G2 and P2 from
-  closing before P4, unless metrics evidence is gathered earlier or the owner
-  approves a change to the exit (F1).
+- **Metrics no longer holds P2.** G2-M is decided at P4 entry (spec §31.3);
+  metrics evidence (TEST-045, TEST-062 metrics) is still planned in P4.
+  Unscored exploratory metrics candidate and license evidence may be collected
+  before G2-M; it is outside the P2 and P4 exits and does not require G4.
+  Production metrics implementation follows engine selection, and scored peer
+  work still requires G4.
 
 ### Follow-ups
 
-F1 and F2 include possible changes to phase scope or exits. Any move or split is
-a **proposal needing owner approval**. This patch supersedes nothing and changes
-no exit criterion.
+F1 and F2 are answered by the approved gate split (e1806). The other follow-ups
+change no phase scope or exit criterion here.
 
 | ID | Kind | Question | Options | Recommended default and why |
 | --- | --- | --- | --- | --- |
-| F1 | Process | How to handle metrics within the P2 exit? | (a) leave scope as is, so G2 and P2 wait; (b) gather metrics evidence in P2; (c) propose splitting G2 by signal or moving metrics out of the P2 exit | (a) until the owner approves (b) or (c): it changes nothing, at the cost above |
-| F2 | Peer | When is the metrics peer named? Spec §30.2 and [ADR-022](../adr/ADR-022-peer-matching-gate.md) place the choice at G2; G4 is the later gate for pinned versions, machine and latency objectives before a scored run | (a) keep it at G2; (b) name it now, ahead of G2; (c) propose moving it to G4 | (a): follows the spec; unnamed while G2-M is open. No basis for a name today |
+| F1 | Process | How to handle metrics within the P2 exit? | answered (e1806) | Split by signal: G2 for logs and spans in P2; G2-M at P4 entry |
+| F2 | Peer | When is the metrics peer named? | answered with F1 (e1806) | At G2-M, P4 entry; G4 still precedes any scored run |
 | F3 | Peer | OpenObserve artifact expiry (2027-03-23) | (a) keep a verified copy; (b) re-pin at G4 | (b) if this run need not be reproduced, otherwise (a) |
 | F4 | Evidence | Durability bar before a selection | (a) require demonstrated sync-before-ack and a declared failure scope; (b) accept "configured, unverified" with the scope written down | (a): no store's power-loss behaviour is known |
 | F5 | Evidence | Next ClickHouse layout evidence | (a) put L1 and L2, each with and without daily partitions, in the adapter and run suite, recovery and matched-memory timings; (b) a narrower set; (c) none yet | (a): joins the layout and adapter evidence; retention needs decide whether partitions matter |
