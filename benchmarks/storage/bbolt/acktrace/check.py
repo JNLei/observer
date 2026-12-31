@@ -217,7 +217,8 @@ def touches(call, path):
 
 def database_calls(calls, path):
     """Every call on the database file; exactly one open, no second descriptor."""
-    mine = [c for c in calls if touches(c, path)]
+    # The one execve, checked in check_process, names the file in its arguments.
+    mine = [c for c in calls if c.name != "execve" and touches(c, path)]
     need(mine, "the database never appears")
     opened = mine[0]
     need(opened.name == "openat" and opened.value is not None and opened.value >= 0

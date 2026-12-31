@@ -80,7 +80,8 @@ def post(batch):
 
 def passing():
     t = Trace()
-    t.call(100, f'execve("{h(b"/home/u/bin")}", [], 0x1 /* 1 var */)')
+    # As traced: the program's arguments name the database.
+    t.call(100, f'execve("{h(b"/home/u/bin")}", ["{h(b"-db")}", "{h(DB)}"], 0x1 /* 1 var */)')
     t.call(100, "clone(child_stack=0x1, flags=CLONE_VM|CLONE_THREAD)", "101")
     t.call(100, f'openat(AT_FDCWD<{h(b"/home/u")}>, "{h(DB)}", O_RDWR|O_CREAT|O_CLOEXEC, 0600)', fd_db())
     t.call(100, f"epoll_ctl(5<{h(b'anon_inode:[eventpoll]')}>, EPOLL_CTL_ADD, {fd_db()}, {{events=EPOLLIN|EPOLLET, data={{u32=1, u64=1}}}})",
