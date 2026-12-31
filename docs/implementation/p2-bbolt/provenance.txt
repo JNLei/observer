@@ -1,0 +1,27 @@
+commit 38b7f8b8623d3b54f02de78fafa80b0a52c1e558
+uncommitted:
+Darwin 24.6.0 arm64
+go version go1.27.4 darwin/arm64
+/dev/disk3s5 on /System/Volumes/Data (apfs, local, journaled, nobrowse, protect, root data)
+linked packages outside the standard library:
+go.etcd.io/bbolt/errors v1.4.3
+go.etcd.io/bbolt/internal/common v1.4.3
+go.etcd.io/bbolt/internal/freelist v1.4.3
+golang.org/x/sys/unix v0.29.0
+go.etcd.io/bbolt v1.4.3
+example.invalid/observe/bbolt-trial 
+benchmarks/ingest/bin/bbolt-trial: go1.27.4
+	path	example.invalid/observe/bbolt-trial
+	mod	example.invalid/observe/bbolt-trial	(devel)	
+	dep	go.etcd.io/bbolt	v1.4.3	h1:dEadXpI6G79deX5prL3QRNP6JB8UxVkqo4UPnHaNXJo=
+	dep	golang.org/x/sys	v0.29.0	h1:TPYlXGxvx1MGTn2GiZDhnjPA9wZzZeGKHHmKhHYvgaU=
+	build	-buildmode=exe
+	build	-compiler=gc
+	build	-trimpath=true
+	build	CGO_ENABLED=0
+	build	GOARCH=arm64
+	build	GOOS=darwin
+	build	GOARM64=v8.0
+4adca4b5c1dcc62d907378393e339dc86cc56b53a85e7b72a5fad371e461d5fc  benchmarks/ingest/bin/bbolt-trial
+21b5422f04e869d17df991fc2d21eb144de16986f2310ae7fc0a12ff3e085dc4  target/release/storage-bench
+e663dd92bab5377e38dc040cfd79b830061fb957c19f9d962b68dff8991702bd  benchmarks/storage/bbolt/go.sum

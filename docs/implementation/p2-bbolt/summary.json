@@ -1,0 +1,270 @@
+{
+  "full_report_sha256": "542236a3d073b9ddfeafd4ca70c17084c6e026114e1ad442db2d42453392dad1",
+  "accepted": true,
+  "unverified": [
+    "durability"
+  ],
+  "declarations": {
+    "adapter": "bbolt",
+    "aggregates": [],
+    "batch_dedup": true,
+    "batch_dedup_window": 4294967295,
+    "deletion": null,
+    "durability": "configured: bbolt NoSync, NoGrowSync and NoFreelistSync false, reply only after Update returns nil; not traced, unproven",
+    "limits": [
+      "tenant separation is the adapter's and the process's: whoever reaches the socket can name any tenant",
+      "one process, one file and one writer at a time serve both signals and every tenant",
+      "no call can be cancelled and no execution time limit is enforced",
+      "a batch ID sent again with other rows is refused, not silently dropped",
+      "identical rows of one tenant and signal collapse, even across batches",
+      "batch markers and rows are never removed: no deletion, retention, compaction or space reclaim",
+      "a page over 11 MiB of row bytes is refused, whatever its row limit",
+      "no aggregates and no attribute search"
+    ],
+    "native_queries": [
+      "POST /write: one batch of one tenant and signal, one transaction",
+      "POST /range: by tenant, signal and time",
+      "POST /trace: by tenant, signal, trace ID and time",
+      "POST /record: by tenant, signal, record ID and time"
+    ],
+    "query_time_limit": null,
+    "signals": [
+      "Logs",
+      "Spans"
+    ],
+    "synced_before_ack": true,
+    "visible_on_success": true,
+    "write_time_limit": null
+  },
+  "logs_first": {
+    "checks": {
+      "round_trip": "Pass",
+      "promoted_fields": "Pass",
+      "replay": "Pass",
+      "lost_reply": "Pass",
+      "identical_records": "Pass",
+      "time_range": "Pass",
+      "large_page": "Pass",
+      "late_arrival": "Pass",
+      "trace_lookup": "Pass",
+      "record_lookup": "Pass",
+      "tenant_isolation": "Pass",
+      "visibility": "Pass",
+      "time_limit": "Pass",
+      "spans": "Pass",
+      "aggregates": "Pass",
+      "deletion": "Pass",
+      "durability": "Unverified",
+      "restart": "Pass"
+    },
+    "controls_caught": {
+      "DropsTenantFilter": "tenant_isolation / ExtraRows",
+      "RepliesBeforeWriting": "visibility / NotVisible",
+      "LosesOneRecord": "round_trip / MissingRows",
+      "CutsTraces": "trace_lookup / MissingRows",
+      "HidesRecordTruncation": "record_lookup / Truncation",
+      "TraceIgnoresWindow": "trace_lookup / ExtraRows",
+      "RecordIgnoresWindow": "record_lookup / ExtraRows",
+      "MergesSameTimeVersions": "record_lookup / MissingRows",
+      "DropsSpanEvents": "spans / Altered"
+    },
+    "controls_missed": [],
+    "controls_not_applicable": [
+      "ClaimsSync",
+      "IgnoresDelete",
+      "CountsExtra",
+      "IgnoresWriteLimit"
+    ]
+  },
+  "spans_only": {
+    "checks": {
+      "round_trip": "Pass",
+      "promoted_fields": "Pass",
+      "replay": "Pass",
+      "lost_reply": "Pass",
+      "identical_records": "Pass",
+      "time_range": "Pass",
+      "large_page": "Pass",
+      "late_arrival": "Pass",
+      "trace_lookup": "Pass",
+      "record_lookup": "Pass",
+      "tenant_isolation": "Pass",
+      "visibility": "Pass",
+      "time_limit": "Pass",
+      "spans": "Pass",
+      "aggregates": "Pass",
+      "deletion": "Pass",
+      "durability": "Unverified",
+      "restart": "Pass"
+    },
+    "controls_caught": {
+      "DropsTenantFilter": "tenant_isolation / ExtraRows",
+      "RepliesBeforeWriting": "visibility / NotVisible",
+      "LosesOneRecord": "round_trip / MissingRows",
+      "CutsTraces": "trace_lookup / MissingRows",
+      "HidesRecordTruncation": "record_lookup / Truncation",
+      "TraceIgnoresWindow": "trace_lookup / ExtraRows",
+      "RecordIgnoresWindow": "record_lookup / ExtraRows",
+      "MergesSameTimeVersions": "record_lookup / MissingRows",
+      "DropsSpanEvents": "spans / Altered"
+    },
+    "controls_missed": [],
+    "controls_not_applicable": [
+      "ClaimsSync",
+      "IgnoresDelete",
+      "CountsExtra",
+      "IgnoresWriteLimit"
+    ]
+  },
+  "proofs": [
+    {
+      "name": "acknowledge_kill_reopen",
+      "passed": true
+    },
+    {
+      "name": "kill_under_load",
+      "passed": true
+    },
+    {
+      "name": "detector_controls",
+      "passed": true
+    }
+  ],
+  "settings_reported_by_process": {
+    "freelist": "array",
+    "no_freelist_sync": false,
+    "no_grow_sync": false,
+    "no_sync": false,
+    "page_size": 16384
+  },
+  "acknowledged_rounds": [
+    {
+      "arm": "bbolt-logs",
+      "round": 1,
+      "killed": true,
+      "recovered": true,
+      "replay_verified": true,
+      "failure": null,
+      "acknowledged": 80,
+      "verified": 80,
+      "raw_range_rows": 80,
+      "trace_reads": 80,
+      "id_reads": 80
+    },
+    {
+      "arm": "bbolt-spans",
+      "round": 1,
+      "killed": true,
+      "recovered": true,
+      "replay_verified": true,
+      "failure": null,
+      "acknowledged": 80,
+      "verified": 80,
+      "raw_range_rows": 80,
+      "trace_reads": 10,
+      "id_reads": 80
+    },
+    {
+      "arm": "bbolt-logs",
+      "round": 2,
+      "killed": true,
+      "recovered": true,
+      "replay_verified": true,
+      "failure": null,
+      "acknowledged": 80,
+      "verified": 80,
+      "raw_range_rows": 80,
+      "trace_reads": 80,
+      "id_reads": 80
+    },
+    {
+      "arm": "bbolt-spans",
+      "round": 2,
+      "killed": true,
+      "recovered": true,
+      "replay_verified": true,
+      "failure": null,
+      "acknowledged": 80,
+      "verified": 80,
+      "raw_range_rows": 80,
+      "trace_reads": 10,
+      "id_reads": 80
+    },
+    {
+      "arm": "bbolt-logs",
+      "round": 3,
+      "killed": true,
+      "recovered": true,
+      "replay_verified": true,
+      "failure": null,
+      "acknowledged": 80,
+      "verified": 80,
+      "raw_range_rows": 80,
+      "trace_reads": 80,
+      "id_reads": 80
+    },
+    {
+      "arm": "bbolt-spans",
+      "round": 3,
+      "killed": true,
+      "recovered": true,
+      "replay_verified": true,
+      "failure": null,
+      "acknowledged": 80,
+      "verified": 80,
+      "raw_range_rows": 80,
+      "trace_reads": 10,
+      "id_reads": 80
+    }
+  ],
+  "kills_under_load": {
+    "acknowledged_batches_replayed_as_known": 120,
+    "batches_acknowledged": 416,
+    "kills": 30,
+    "kills_with_a_write_in_flight": 30,
+    "offline_checks_passed": 31,
+    "rows_at_end": 4288,
+    "rows_per_batch": 8,
+    "unacknowledged_absent_before_replay": 105,
+    "unacknowledged_never_sent": 0,
+    "unacknowledged_sent_without_a_reply": 120,
+    "unacknowledged_whole_before_replay": 15
+  },
+  "detector_controls": [
+    "torn batch: caught (is not the whole batch once)",
+    "lost acknowledged batch: caught (was acknowledged and is missing)",
+    "other tenant's rows: caught (is not the whole batch once)"
+  ],
+  "retrieval_surrogate": {
+    "evidence": "TEST-011 surrogate: adapter reads only, no agent orchestration core",
+    "chains": [
+      {
+        "signal": "Logs",
+        "input_sha256": "d074580b5ed7858e1253a97274b748849b2e381140dbede5678e4dabba8ffa47",
+        "time_range_rows": 16,
+        "trace_rows": 1,
+        "denied_lookups": [
+          "foreign trace",
+          "foreign record",
+          "empty tenant time range",
+          "empty tenant trace",
+          "empty tenant record"
+        ]
+      },
+      {
+        "signal": "Spans",
+        "input_sha256": "f8013bae940adda2c0341d215d82a1dc3331ed8419e11fb4abe533329cb986ab",
+        "time_range_rows": 16,
+        "trace_rows": 8,
+        "denied_lookups": [
+          "foreign trace",
+          "foreign record",
+          "empty tenant time range",
+          "empty tenant trace",
+          "empty tenant record"
+        ]
+      }
+    ]
+  },
+  "scope": "store process SIGKILL only; not host, power or disk failure; no sync-order trace; one process and one writer; no engine or language selection"
+}
