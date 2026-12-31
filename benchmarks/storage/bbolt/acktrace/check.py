@@ -6,7 +6,10 @@ Input is the output of
 and the driver's receipt. It passes only when the trace shows, for the one
 target write: data pwrites, a successful sync, one meta page pwrite, a second
 successful sync, the commit and return markers, and only then the first response
-byte. Anything missing, unexpected or unreadable rejects the trace.
+byte. The data pwrites must be exactly the page runs that the new meta page's
+tree and freelist have and the previous one's do not, both read from the pwrite
+buffers in the trace. Anything missing, unexpected or unreadable rejects the
+trace.
 
 Order is the order of trace lines. A system call split into "unfinished" and
 "resumed" enters at the first line and exits at the second. The stopped thread
@@ -52,6 +55,8 @@ SENDS = {"write", "writev", "pwrite64", "pwritev", "pwritev2", "sendto", "sendms
 RECEIVES = {"read", "readv", "recvfrom", "recvmsg", "recvmmsg"}
 MARKERS = ["mid-transaction", "before-commit", "on-commit", "after-commit"]
 META_MAGIC = 0xED0CDAED
+BRANCH, LEAF, FREELIST = 0x01, 0x02, 0x10
+KINDS = {BRANCH: "branch", LEAF: "leaf", FREELIST: "freelist"}
 EXIT_CODE = 3  # bbolt-trial's exit when its stdin closes
 
 
@@ -242,14 +247,122 @@ def database_calls(calls, path):
 
 
 def meta_page(call, page_size):
-    """The page number and transaction of a meta page pwrite."""
+    """The page number, high water mark, transaction, root and freelist of a meta page pwrite."""
     buf = call.data()
     need(len(buf) == page_size, "meta write is not one page")
     number, flags = struct.unpack_from("<QH", buf, 0)
     magic, version, size = struct.unpack_from("<III", buf, 16)
     pgid, txid = struct.unpack_from("<QQ", buf, 16 + 40)
     need(flags == 0x04 and magic == META_MAGIC and version == 2 and size == page_size, "not a meta page")
-    return number, pgid, txid
+    root, = struct.unpack_from("<Q", buf, 16 + 16)
+    freelist, = struct.unpack_from("<Q", buf, 16 + 32)
+    return number, pgid, txid, root, freelist
+
+
+def unpack(fmt, buf, at):
+    need(at + struct.calcsize(fmt) <= len(buf), "a page is shorter than its contents say")
+    return struct.unpack_from(fmt, buf, at)
+
+
+def walk(root, freelist, high, page_size, fetch):
+    """The page runs of one transaction, {first page: (pages, flags)}: its tree
+    and its freelist. fetch(page) gives the bytes of the run that starts there.
+
+    Every page below the high water mark must be in exactly one run or in the
+    freelist, which is bbolt's own consistency rule."""
+    runs = {}
+
+    def load(page, kinds):
+        need(2 <= page < high, f"page {page} is outside the database")
+        need(page not in runs, f"page {page} is referred to twice")
+        buf = fetch(page)
+        number, flags, count, overflow = unpack("<QHHI", buf, 0)
+        need(number == page and flags in kinds and len(buf) == (overflow + 1) * page_size
+             and page + overflow < high, f"page {page} is not the page that is referred to")
+        runs[page] = (overflow + 1, flags)
+        return buf, flags, count
+
+    def elements(buf, flags, count):
+        for i in range(count):
+            at = 16 + 16 * i
+            if flags == BRANCH:
+                tree(unpack("<Q", buf, at + 8)[0])
+                continue
+            bucket, pos, ksize, vsize = unpack("<IIII", buf, at)
+            need(at + pos + ksize + vsize <= len(buf), "a leaf element points past its page")
+            if not bucket & 1:
+                continue
+            value = buf[at + pos + ksize:at + pos + ksize + vsize]
+            child, = unpack("<Q", value, 0)
+            if child:
+                tree(child)
+                continue
+            inline = value[16:]  # a small bucket's one leaf page, kept in its parent
+            _, kind, inner, _ = unpack("<QHHI", inline, 0)
+            need(kind == LEAF, "an inline bucket is not a leaf")
+            elements(inline, kind, inner)
+
+    def tree(page):
+        elements(*load(page, {BRANCH, LEAF}))
+
+    tree(root)
+    buf, _, count = load(freelist, {FREELIST})
+    start = 16
+    if count == 0xFFFF:
+        count, start = unpack("<Q", buf, 16)[0], 24
+    free = list(unpack(f"<{count}Q", buf, start))
+    used = [p for first, (length, _) in runs.items() for p in range(first, first + length)]
+    need(sorted(used + free) == list(range(2, high)), "pages neither reachable nor free, or both")
+    return runs, set(free)
+
+
+def commit_pages(history, data, previous, meta, page_size):
+    """Require the target's data writes to be exactly the new transaction's runs.
+
+    history is every earlier pwrite of the database, data the target's data
+    pwrites, previous and meta the two meta pages."""
+    pages = {}
+    for call in history:
+        offset, length = pwrite(call)
+        buf = call.data()
+        need(len(buf) == length and offset % page_size == 0 and length % page_size == 0,
+             "an earlier database write is not whole pages")
+        for at in range(0, length, page_size):
+            pages[(offset + at) // page_size] = buf[at:at + page_size]
+
+    def before(page):
+        need(page in pages, f"page {page} of the previous transaction was never written")
+        overflow = unpack("<I", pages[page], 12)[0]
+        run = range(page, page + overflow + 1)
+        need(all(p in pages for p in run), f"page {page} of the previous transaction was never written whole")
+        return b"".join(pages[p] for p in run)
+
+    _, old_high, _, old_root, old_freelist = previous
+    old, old_free = walk(old_root, old_freelist, old_high, page_size, before)
+    unchanged = {first for first, (_, flags) in old.items() if flags != FREELIST}
+
+    written = {}
+    for call in data:
+        first = pwrite(call)[0] // page_size
+        need(first not in written, f"page {first} was written twice")
+        written[first] = call.data()
+
+    def after(page):
+        if page in unchanged:  # copy on write: a live page keeps its contents
+            return before(page)
+        need(page in written, f"page {page} of the new tree or freelist was not written")
+        return written[page]
+
+    _, high, _, root, freelist = meta
+    new, _ = walk(root, freelist, high, page_size, after)
+    required = {first: run for first, run in new.items() if first not in unchanged}
+    extra = sorted(set(written) - set(required))
+    need(not extra, f"unexpected data writes at pages {extra}")
+    need(all(p in old_free or p >= old_high for first, (length, _) in required.items()
+             for p in range(first, first + length)), "a page of the previous transaction was overwritten")
+    return [{"page": first, "pages": length,
+             "role": "root" if first == root else "freelist" if first == freelist else KINDS[flags]}
+            for first, (length, flags) in sorted(required.items())]
 
 
 def pwrite(call):
@@ -386,22 +499,27 @@ def check(trace, receipt):
     meta = metas[0]
     need(data, "no data page write")
 
-    number, pgid, txid = meta_page(meta, page_size)
+    new_meta = meta_page(meta, page_size)
+    number, pgid, txid = new_meta[:3]
     offset, _ = pwrite(meta)
     need(number == txid % 2 and offset == number * page_size, "meta write is at the wrong page")
     need(pgid * page_size <= receipt["db_before"]["size"], "the file had to grow")
     earlier = [c for c in db if c.name == "pwrite64" and c.exit < window_start and is_meta(c, page_size)]
-    need(earlier and meta_page(earlier[-1], page_size)[2] + 1 == txid,
-         "the meta write is not the transaction after the last warm-up write")
-    named = False
+    need(earlier, "no earlier meta write")
+    previous = meta_page(earlier[-1], page_size)
+    need(previous[2] + 1 == txid, "the meta write is not the transaction after the last warm-up write")
     for call in data:
         offset, length = pwrite(call)
         need(offset >= 2 * page_size and offset % page_size == 0 and length % page_size == 0
              and offset + length <= pgid * page_size, "data write outside the data pages")
-        buf = call.data()
-        need(len(buf) == length, "data buffer does not match its length")
-        named = named or batch in buf
-    need(named, "no data page holds the target batch ID")
+        need(len(call.data()) == length, "data buffer does not match its length")
+    history = [c for c in db if c.name == "pwrite64" and c.exit < window_start]
+    required = commit_pages(history, data, previous, new_meta, page_size)
+    for run in required:
+        call = next(c for c in data if pwrite(c)[0] == run["page"] * page_size)
+        run["holds_batch"] = batch in call.data()
+        run["step"] = f"data write {data.index(call) + 1}"
+    need(any(run["holds_batch"] for run in required), "no data page holds the target batch ID")
 
     steps = [("request", reads[-1]), ("mid-transaction", mid), ("before-commit", before_commit)]
     steps += [(f"data write {i + 1}", c) for i, c in enumerate(data)]
@@ -432,6 +550,8 @@ def check(trace, receipt):
         "txid": txid,
         "meta_offset": pwrite(meta)[0],
         "data_writes": [pwrite(c) for c in data],
+        "previous_txid": previous[2],
+        "required_runs": required,
         "data_sync": data_sync.name,
         "meta_sync": meta_sync.name,
         "threads": len(exited),
@@ -475,8 +595,21 @@ def mutants(trace, facts):
         need(count == 1, f"mutant of {step} changed nothing")
         return out
 
+    def without_all(steps):
+        dropped = {i for step in steps for i in at[step]}
+        return [row for i, row in enumerate(rows) if i not in dropped]
+
+    # Each required page write on its own, and everything but one page that holds the batch ID.
+    runs = facts["required_runs"]
+    partial = {f"{run['role']}-write-absent-page-{run['page']}": joined(without(run["step"])) for run in runs}
+    for run in runs:
+        others = [other["step"] for other in runs if other is not run]
+        if run["holds_batch"] and others:
+            partial[f"only-batch-page-{run['page']}-written"] = joined(without_all(others))
+
     response = at["response"][0]
     return {
+        **partial,
         "data-sync-absent": joined(without("data sync")),
         "meta-sync-absent": joined(without("meta sync")),
         "data-sync-after-meta-write": joined(moved("data sync", "meta write", after=True)),

@@ -29,12 +29,80 @@ def fd_sock(inode, number=4):
     return f'{number}<UNIX-STREAM:[{inode}->{inode + 1},"{h(b"/home/u/run/s.sock")}"]>'
 
 
-def meta(txid, pgid=12):
-    page = bytearray(PAGE)
-    struct.pack_into("<QH", page, 0, txid % 2, 4)
-    struct.pack_into("<III", page, 16, check.META_MAGIC, 2, PAGE)
-    struct.pack_into("<QQ", page, 56, pgid, txid)
-    return bytes(page)
+def page(number, flags, count, body=b"", overflow=0):
+    """One bbolt page run: header, elements, data."""
+    return (struct.pack("<QHHI", number, flags, count, overflow) + body).ljust((overflow + 1) * PAGE, b"\0")
+
+
+def leaf_body(items):
+    """items: (is a bucket, key, value). An element's position counts from itself."""
+    elements, data = b"", b""
+    for i, (bucket, key, value) in enumerate(items):
+        elements += struct.pack("<IIII", bucket, 16 * (len(items) - i) + len(data), len(key), len(value))
+        data += key + value
+    return elements + data
+
+
+def leaf(number, items, overflow=0):
+    return page(number, check.LEAF, len(items), leaf_body(items), overflow)
+
+
+def branch(number, children):
+    elements, keys = b"", b""
+    for i, (key, child) in enumerate(children):
+        elements += struct.pack("<IIQ", 16 * (len(children) - i) + len(keys), len(key), child)
+        keys += key
+    return page(number, check.BRANCH, len(children), elements + keys)
+
+
+def freelist(number, free):
+    return page(number, check.FREELIST, len(free), struct.pack(f"<{len(free)}Q", *free))
+
+
+def bucket(root):
+    return struct.pack("<QQ", root, 0)
+
+
+def inline(items):
+    """A bucket small enough to live in its parent: no root page of its own."""
+    return bucket(0) + struct.pack("<QHHI", 0, check.LEAF, len(items), 0) + leaf_body(items)
+
+
+def meta(txid, root, free_page, pgid):
+    body = struct.pack("<IIIIQQQQQQ", check.META_MAGIC, 2, PAGE, 0, root, 0, free_page, pgid, txid, 0)
+    return page(txid % 2, 4, 0, body)
+
+
+def tenant(number, batches, logs):
+    return leaf(number, [(1, b"batches", inline([(0, b, bytes(32)) for b in batches])), (1, b"logs", bucket(logs))])
+
+
+# A new file, then the warm-up's transaction 2: a root, a tenant bucket holding
+# an inline one, and a branch over a two-page leaf and a one-page leaf.
+INIT = (meta(0, 3, 2, 4)[:PAGE] + meta(1, 3, 2, 4) + freelist(2, []) + leaf(3, []))
+WARM = [
+    leaf(4, [(1, b"t", bucket(5))]),
+    tenant(5, [b"warmup-0"], 6),
+    branch(6, [(b"a", 7), (b"b", 9)]),
+    leaf(7, [(0, b"a", bytes(PAGE))], overflow=1),
+    leaf(9, [(0, b"b", b"small")]),
+    freelist(10, [2, 3]),
+]
+WARM_META = meta(2, 4, 10, 11)
+TARGET_META = meta(3, 12, 13, 14)
+
+
+def target_pages(row_leaf):
+    """Transaction 3 by copy on write: the small leaf and everything above it."""
+    free = sorted({2, 4, 5, 6, 9, 10} - {row_leaf})
+    pages = {
+        row_leaf: leaf(row_leaf, [(0, b"b", b"small"), (0, b"row-" + BATCH.encode(), b"x")]),
+        3: branch(3, [(b"a", 7), (b"b", row_leaf)]),
+        11: tenant(11, [BATCH.encode(), b"warmup-0"], 3),
+        12: leaf(12, [(1, b"t", bucket(11))]),
+        13: freelist(13, free),
+    }
+    return sorted(pages.items())
 
 
 def response(body):
@@ -78,7 +146,7 @@ def post(batch):
     return b"POST /write HTTP/1.1\r\nHost: localhost\r\nContent-Length: %d\r\n\r\n" % len(body), body
 
 
-def passing():
+def passing(row_leaf=2):
     t = Trace()
     # As traced: the program's arguments name the database.
     t.call(100, f'execve("{h(b"/home/u/bin")}", ["{h(b"-db")}", "{h(DB)}"], 0x1 /* 1 var */)')
@@ -88,7 +156,7 @@ def passing():
            "-1 EPERM (Operation not permitted)")
     t.call(100, f"fcntl({fd_db()}, F_GETFL)", "0x20002 (flags O_RDWR|O_LARGEFILE)")
     t.call(100, f"flock({fd_db()}, LOCK_EX|LOCK_NB)")
-    t.pwrite(100, bytes(4 * PAGE), 0)
+    t.pwrite(100, INIT, 0)
     t.sync(100)
     t.call(100, f"mmap(NULL, 32768, PROT_READ, MAP_SHARED, {fd_db()}, 0)", "0xffff0000")
     t.serve(101, 200, b"GET /ready HTTP/1.1\r\n\r\n", response(json.dumps(READY).encode()))
@@ -101,9 +169,10 @@ def passing():
     t.marker(101, "before-commit")
     t.call(101, f"ftruncate({fd_db()}, 65536)")
     t.sync(101, name="fsync")
-    t.pwrite(101, bytes(PAGE), 4 * PAGE)
+    for buf in WARM:
+        t.pwrite(101, buf, struct.unpack_from("<Q", buf)[0] * PAGE, "warm")
     t.sync(101)
-    t.pwrite(101, meta(2), 0)
+    t.pwrite(101, WARM_META, 0)
     t.sync(101)
     t.marker(101, "on-commit")
     t.marker(101, "after-commit")
@@ -121,11 +190,12 @@ def passing():
     t.marker(100, "mid-transaction", "mid")
     t.marker(100, "before-commit", "before-commit")
     t.call(100, f"fstat({fd_db()}, {{st_mode=S_IFREG|0600, st_size=65536, ...}})")
-    t.pwrite(100, bytes(PAGE - len(BATCH)) + BATCH.encode(), 5 * PAGE, "data")
+    for number, buf in target_pages(row_leaf):
+        t.pwrite(100, buf, number * PAGE, "data")
     t.add(100, f"fdatasync({fd_db()} <unfinished ...>", "data sync")
     t.add(100, "--- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=100, si_uid=501} ---")
     t.add(100, "<... fdatasync resumed>) = 0 <0.001000>", "data sync")
-    t.pwrite(100, meta(3), PAGE, "meta")
+    t.pwrite(100, TARGET_META, PAGE, "meta")
     t.sync(100, "meta sync")
     t.marker(100, "on-commit", "on-commit")
     t.marker(100, "after-commit", "after-commit")
@@ -174,10 +244,14 @@ class CheckTest(unittest.TestCase):
         facts = check.check(self.t.text(), self.receipt)
         self.assertEqual(
             [s["step"] for s in facts["order"]],
-            ["request", "mid-transaction", "before-commit", "data write 1", "data sync", "meta write",
-             "meta sync", "on-commit", "after-commit", "response"])
+            ["request", "mid-transaction", "before-commit", *(f"data write {i}" for i in range(1, 6)),
+             "data sync", "meta write", "meta sync", "on-commit", "after-commit", "response"])
+        self.assertEqual(
+            [(r["page"], r["role"], r["holds_batch"]) for r in facts["required_runs"]],
+            [(2, "leaf", True), (3, "branch", False), (11, "leaf", True), (12, "root", False), (13, "freelist", False)])
         self.assertEqual((facts["txid"], facts["meta_offset"], facts["database_fd"], facts["socket_fd"]), (3, PAGE, 3, 4))
-        self.assertEqual(len(facts["order"][4]["lines"]), 2)
+        self.assertEqual(facts["previous_txid"], 2)
+        self.assertEqual(len(facts["order"][8]["lines"]), 2)
 
     def test_every_mutant_of_a_passing_trace_is_rejected(self):
         facts = check.check(self.t.text(), self.receipt)
@@ -193,6 +267,13 @@ class CheckTest(unittest.TestCase):
             "truncated-mid-line": "cut inside|unreadable|unpaired|exit_group",
             "data-sync-wrong-fd": "two syncs",
             "early-ack": "not after",
+            "leaf-write-absent-page-2": "page 2 of the new tree or freelist was not written",
+            "branch-write-absent-page-3": "page 3 of the new tree or freelist was not written",
+            "leaf-write-absent-page-11": "page 11 of the new tree or freelist was not written",
+            "root-write-absent-page-12": "page 12 of the new tree or freelist was not written",
+            "freelist-write-absent-page-13": "page 13 of the new tree or freelist was not written",
+            "only-batch-page-2-written": "was not written",
+            "only-batch-page-11-written": "was not written",
         }
         self.assertEqual(set(results), set(expected))
         for name, pattern in expected.items():
@@ -224,9 +305,55 @@ class CheckTest(unittest.TestCase):
         for name, body in extra.items():
             with self.subTest(name):
                 self.rejects("growth, mapping|two syncs", self.insert("response", body))
-        page = bytes(PAGE)
-        self.rejects("one meta write", self.insert("on-commit", f'pwrite64({fd_db()}, "{h(meta(4))}", {PAGE}, 0) = {PAGE}'))
-        self.rejects("not after", self.insert("on-commit", f'pwrite64({fd_db()}, "{h(page)}", {PAGE}, {6 * PAGE}) = {PAGE}'))
+        second = meta(4, 12, 13, 14)
+        self.rejects("one meta write", self.insert("on-commit", f'pwrite64({fd_db()}, "{h(second)}", {PAGE}, 0) = {PAGE}'))
+
+    def written(self, number, buf):
+        return f'pwrite64({fd_db()}, "{h(buf)}", {len(buf)}, {number * PAGE}) = {len(buf)}'
+
+    def test_data_writes_must_be_exactly_the_new_pages(self):
+        for which, (number, _) in enumerate(target_pages(2)):
+            with self.subTest(absent=number):
+                rows = list(self.t.rows)
+                del rows[self.index("data", which)]
+                self.rejects(f"page {number} of the new tree or freelist was not written", rows)
+        pages = dict(target_pages(2))
+        self.rejects("written twice", self.insert("data sync", self.written(12, pages[12])))
+        # A page nothing refers to: a freed one, a live unchanged one, and a new one.
+        for number in (4, 9):
+            with self.subTest(unexpected=number):
+                self.rejects(rf"unexpected data writes at pages \[{number}\]",
+                             self.insert("data sync", self.written(number, leaf(number, []))))
+        rows = list(self.t.rows)
+        rows.insert(self.index("meta"), rows.pop(self.index("data", 4)))
+        self.rejects("data sync is not after data write 5", rows)
+
+    def test_pages_that_do_not_agree_are_rejected(self):
+        pages = dict(target_pages(2))
+        for reason, which, number, buf in [
+            ("page 2 is not the page", 0, 2, leaf(7, [])),
+            ("page 13 is not the page", 4, 13, leaf(13, [])),
+            ("neither reachable nor free", 4, 13, freelist(13, [4, 5, 6, 9])),
+            ("neither reachable nor free", 4, 13, freelist(13, [2, 4, 5, 6, 9, 10])),
+            ("neither reachable nor free", 2, 11, tenant(11, [BATCH.encode()], 6)),
+            ("referred to twice", 1, 3, branch(3, [(b"a", 7), (b"b", 7)])),
+            ("outside the database", 1, 3, branch(3, [(b"a", 7), (b"b", 99)])),
+            ("shorter than its contents", 4, 13, page(13, check.FREELIST, 9999)),
+            ("points past its page", 3, 12, page(12, check.LEAF, 1, struct.pack("<IIII", 1, 16, 9999, 16))),
+        ]:
+            with self.subTest(reason, page=number):
+                self.rejects(reason, self.replace("data", h(pages[number]), h(buf), which))
+
+    def test_previous_transaction_must_be_in_the_trace(self):
+        rows = list(self.t.rows)
+        del rows[self.index("warm", 4)]
+        self.rejects("page 9 of the previous transaction was never written", rows)
+
+    def test_a_page_of_the_previous_transaction_is_not_reused(self):
+        # Page 10 is the previous freelist, still needed if this commit is lost.
+        t, receipt = passing(row_leaf=10)
+        with self.assertRaisesRegex(check.Reject, "was overwritten"):
+            check.check(t.text(), receipt)
 
     def test_second_descriptor_reopen_and_other_writes(self):
         self.rejects("on the database", self.insert("mid", f"dup3({fd_db()}, 9, 0) = {fd_db(9)}"))
@@ -252,8 +379,12 @@ class CheckTest(unittest.TestCase):
         del rows[self.index("on-commit")]
         self.rejects("markers", rows)
         self.rejects("markers", self.insert("response", self.t.rows[self.index("on-commit")].split(" ", 4)[-1]))
-        self.rejects("transaction after", self.replace("meta", h(meta(3)), h(meta(5))))
-        self.rejects("holds the target batch", self.replace("data", h(BATCH.encode()), h(bytes(len(BATCH)))))
+        self.rejects("transaction after", self.replace("meta", h(TARGET_META), h(meta(5, 12, 13, 14))))
+        rows = list(self.t.rows)
+        for which in (0, 2):
+            i = self.index("data", which)
+            rows[i] = rows[i].replace(h(BATCH.encode()), h(bytes(len(BATCH))))
+        self.rejects("holds the target batch", rows)
 
     def test_settings_receipt_and_process(self):
         for change, reason in [
