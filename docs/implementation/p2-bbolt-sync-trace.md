@@ -89,13 +89,17 @@ Checker tests, anywhere with Python 3.9 or later:
 python3 -m unittest discover -s benchmarks/storage/bbolt/acktrace
 ```
 
-A trace needs Linux, strace and an ext4 directory under `$HOME`. `drive.py`
-allows one traced attempt per parent directory.
+A trace needs Linux, strace and an ext4 directory under `$HOME`. Build the
+binary, put it with `drive.py` and `check.py` in one directory on that machine,
+and run the rest there. `drive.py` allows one traced attempt per parent
+directory.
 
 ```sh
 (cd benchmarks/storage/bbolt &&
   GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -mod=readonly -trimpath \
-    -tags acktrace -o bbolt-trial-acktrace .)
+    -tags acktrace -o <dir>/bbolt-trial-acktrace .)
+
+mkdir ~/acktrace
 python3 drive.py rehearsal ./bbolt-trial-acktrace ~/acktrace/rehearsal
 python3 drive.py trace     ./bbolt-trial-acktrace ~/acktrace/live
 python3 check.py ~/acktrace/live/trace.strace ~/acktrace/live/receipt.json \
