@@ -54,15 +54,39 @@ is synthetic. The full report and logs stay outside git.
 | Shared suite, spans only | 17 pass, `durability` UNVERIFIED |
 | Negative controls | 9 of 9 applicable caught, in each of the two runs |
 | Acknowledge, kill, reopen (3 rounds x logs, spans; 2 tenants) | 480 acknowledged, 480 verified before any write; 480 ID reads, 270 trace reads; replay of every batch recognised and added no row |
-| Kills under load (4 callers: 2 tenants x 2 signals) | 30 kills, each with a write sent and unanswered; 416 acknowledged batches, none missing or partial |
+| Kills under load (4 callers: 2 tenants x 2 signals) | 30 kill rounds; 416 acknowledged batches, none missing or partial |
 | Time, trace, record chain | passed for logs and spans; surrogate only |
 | Go tests | 8 pass without the `failpoints` tag; 11 pass with it, and one helper for the killed child is skipped |
 
-In the kill run, 120 batches were sent without a reply. Before replay, 15 were
-stored whole and 105 were absent; none was partial. Each replay's "already
-known" answer matched whether the rows were there. At the end the file held
-4,288 rows, which is exactly the 536 batches of 8 written, and all 31 offline
-checks (bbolt's page check plus an index check) passed.
+Across the 30 kill rounds with four callers, 120 write attempts ended without a
+reply; each caller stops at its first. The harness relay outlives the store and
+keeps accepting, so an attempt made after the store died also ends this way.
+Before their replay, 15 of the 120 batches were stored whole, which confirms
+that those reached the store. The other 105 were absent, and whether they
+reached it is unknown. None was partial. Each replay's "already known" answer
+matched whether the rows were there. At the end the file held 4,288 rows, which
+is exactly the 536 batches of 8 written, and all 31 offline checks (bbolt's page
+check plus an index check) passed.
+
+Three counters in [summary.json](p2-bbolt/summary.json) keep the names the run
+recorded, and say less than the names suggest:
+
+- `kills_with_a_write_in_flight` (30) counts rounds in which an attempt ended
+  without a reply, not kills that caught a write in the store. The runner's
+  requirement of at least one such round cannot show that any kill did.
+- `unacknowledged_sent_without_a_reply` (120) counts attempts that connected to
+  the relay and got no reply, not writes known to have reached the store.
+- `unacknowledged_never_sent` (0) counts attempts that failed before being
+  handed to the relay. The relay stays up, so zero does not show that every
+  attempt reached the store.
+
+**Two gaps in the harness.** Under load, each of the four streams (one tenant
+and signal) is compared before its own replay, but the second to fourth are
+compared after earlier streams were replayed. The offline check runs before any
+replay, and the acknowledged rounds compare everything before any write. The
+harness also discards the killed process's exit status, so a store that had
+already exited would still be counted as killed. The Go failpoint tests do
+require SIGKILL.
 
 Deterministic cases, in the Go tests: a SIGKILL inside the transaction leaves
 nothing of the batch; a SIGKILL after commit and before the reply leaves it
@@ -71,14 +95,16 @@ whole, and replay adds nothing.
 **The checks were shown to fail.** A test-only writer that uses one transaction
 per row is killed mid-batch and reported as partial. Against the real store the
 kill proof's verifier rejected a half-written batch, a missing acknowledged
-batch and another tenant's rows. A removed row is caught by the offline check. A
-deliberately broken Go test made the runner exit 1.
+batch and another tenant's rows. A removed row is caught by the offline check.
+A deliberately broken Go test made the runner exit 1 (operator observation; no
+saved artifact).
 
-**Reruns.** The first run of the runner exited 0 although `go list -m all` had
-failed inside its provenance step, because that step was piped. The step was
-removed (it needs modules that are not linked and were not fetched) and the pipe
-taken out. Counts under load differ from run to run: an earlier run at an
-uncommitted tree acknowledged 253 batches. Its results also passed.
+**Reruns** (operator observations; no saved artifact). The first run of the
+runner exited 0 although `go list -m all` had failed inside its provenance step,
+because that step was piped. The step was removed (it needs modules that are not
+linked and were not fetched) and the pipe taken out. Counts under load differ
+from run to run: an earlier run at an uncommitted tree acknowledged 253 batches.
+Its results also passed.
 
 ## Against the process-crash bar
 
