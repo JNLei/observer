@@ -13,8 +13,9 @@ use hyper::Request;
 use serde_json::Value as Json;
 use std::fs::{DirBuilder, OpenOptions};
 use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,6 +24,8 @@ use tokio::task::JoinSet;
 use tokio::time::{sleep, Instant};
 
 const READY_WAIT: Duration = Duration::from_secs(20);
+const CHECK_WAIT: Duration = Duration::from_secs(60);
+const SIGKILL: i32 = 9;
 
 pub struct BboltServer {
     binary: PathBuf,
@@ -145,26 +148,44 @@ impl BboltServer {
         }
     }
 
-    /// SIGKILL, and wait for the process to be gone.
-    pub(crate) fn kill(&mut self) -> Result<()> {
+    /// SIGKILL the running process and reap it. Returns its PID. Fails if there
+    /// is no process, if it had already exited, or if SIGKILL did not end it.
+    pub(crate) fn kill(&mut self) -> Result<u32> {
+        kill_live(&mut self.child)
+    }
+
+    /// End whatever process is left, for cleanup. Proves nothing about it.
+    fn discard(&mut self) {
         if let Some(mut child) = self.child.take() {
-            child.kill()?;
-            child.wait()?;
+            let _ = child.kill();
+            let _ = child.wait();
         }
-        Ok(())
     }
 
     /// bbolt's page check and the index check over the file of a stopped
     /// process. Returns the number of rows in it, every tenant's.
     pub(crate) fn check(&self) -> Result<u64> {
         ensure!(self.child.is_none(), "checking a running store");
-        let output = Command::new(&self.binary)
+        let mut child = Command::new(&self.binary)
             .arg("check")
             .arg("-db")
             .arg(self.directory.join("db"))
             .env_clear()
             .stdin(Stdio::null())
-            .output()?;
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        // Blocks its thread, so no caller's timeout can end it.
+        let deadline = std::time::Instant::now() + CHECK_WAIT;
+        while child.try_wait()?.is_none() {
+            if std::time::Instant::now() >= deadline {
+                child.kill()?;
+                child.wait()?;
+                bail!("check did not finish in {CHECK_WAIT:?}");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let output = child.wait_with_output()?;
         ensure!(
             output.status.success(),
             "check failed: {}",
@@ -181,7 +202,6 @@ impl BboltServer {
 impl Harness for BboltServer {
     /// SIGKILL, then a new process over the same file.
     async fn restart(&mut self) -> Result<()> {
-        ensure!(self.child.is_some(), "bbolt-trial is not running");
         self.kill()?;
         self.spawn().await
     }
@@ -193,6 +213,84 @@ impl Harness for BboltServer {
 
 impl Drop for BboltServer {
     fn drop(&mut self) {
-        let _ = self.kill();
+        self.discard();
+    }
+}
+
+/// A SIGKILL from anyone else after the liveness check would look the same.
+fn kill_live(owned: &mut Option<Child>) -> Result<u32> {
+    let child = owned.as_mut().context("bbolt-trial is not running")?;
+    let pid = child.id();
+    if let Some(status) = child.try_wait()? {
+        bail!("bbolt-trial {pid} had exited before the kill: {status}");
+    }
+    child
+        .kill()
+        .with_context(|| format!("killing bbolt-trial {pid}"))?;
+    let status = child.wait()?;
+    *owned = None;
+    died_of_sigkill(pid, status)?;
+    Ok(pid)
+}
+
+fn died_of_sigkill(pid: u32, status: ExitStatus) -> Result<()> {
+    ensure!(
+        status.signal() == Some(SIGKILL),
+        "bbolt-trial {pid} was not ended by SIGKILL: {status}"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A disposable shell as the owned child. Nothing here runs the store.
+    fn child(script: &str) -> Option<Child> {
+        Some(
+            Command::new("/bin/sh")
+                .args(["-c", script])
+                .stdin(Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
+    }
+
+    #[test]
+    fn a_running_child_is_reaped_as_killed() {
+        let mut owned = child("exec sleep 30");
+        let pid = owned.as_ref().unwrap().id();
+        assert_eq!(kill_live(&mut owned).unwrap(), pid);
+        assert!(owned.is_none());
+    }
+
+    #[test]
+    fn a_missing_child_is_a_failure() {
+        let said = kill_live(&mut None).unwrap_err().to_string();
+        assert!(said.contains("not running"), "{said}");
+    }
+
+    #[test]
+    fn a_child_that_already_ended_is_a_failure_however_it_ended() {
+        for script in ["exit 0", "exit 3", "kill -TERM $$", "kill -KILL $$"] {
+            let mut owned = child(script);
+            while owned.as_mut().unwrap().try_wait().unwrap().is_none() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let said = kill_live(&mut owned).unwrap_err().to_string();
+            assert!(said.contains("exited before the kill"), "{script}: {said}");
+        }
+    }
+
+    #[test]
+    fn only_sigkill_counts_as_killed() {
+        // Raw wait statuses: a signal in the low byte, an exit code above it.
+        assert!(died_of_sigkill(1, ExitStatus::from_raw(SIGKILL)).is_ok());
+        for raw in [0, 3 << 8, 15, 6] {
+            assert!(
+                died_of_sigkill(1, ExitStatus::from_raw(raw)).is_err(),
+                "{raw}"
+            );
+        }
     }
 }

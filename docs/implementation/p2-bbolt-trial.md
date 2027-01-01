@@ -80,7 +80,8 @@ recorded, and say less than the names suggest:
   handed to the relay. The relay stays up, so zero does not show that every
   attempt reached the store.
 
-**Two gaps in the harness.** Under load, each of the four streams (one tenant
+**Two gaps in the harness of that run** (since changed, see
+[Later harness changes](#later-harness-changes-not-yet-run)). Under load, each of the four streams (one tenant
 and signal) is compared before its own replay, but the second to fourth are
 compared after earlier streams were replayed. The offline check runs before any
 replay, and the acknowledged rounds compare everything before any write. The
@@ -187,3 +188,58 @@ The runner also needs the Rust dependencies already fetched. `mkdir` is there
 because `fetch-go.sh` fails in a checkout that has no `.tools` directory.
 `scripts/check.sh` now formats, vets, tests and builds the Go module, on Linux in
 CI; that shows nothing about macOS crash behaviour.
+
+## Later harness changes, not yet run
+
+No run has used any of this. The results above come from the harness at
+`38b7f8b`, and nothing here meets a bar, closes a gate or selects an engine.
+
+- A kill needs a running child and counts only if SIGKILL ended it. A child that
+  had already exited, or ended any other way, fails the proof.
+- After each kill, before anything opens the file again, the database is copied,
+  made read-only and hashed. The PID and copy are recorded.
+- Under load, every batch every stream has sent is compared, and the offline
+  check's row count must equal the rows of the batches read as whole, before the
+  first replay. A failure there writes nothing. A writer that stops before the
+  kill fails the round.
+- The detector controls, the acknowledged rounds (3 x logs, spans) and the 30
+  load rounds run in that order and stop at the first failure.
+- The load budget is 600 s, up from 120 s, because each round reads all earlier
+  batches. It has not been measured.
+
+The proofs alone, without the shared suite:
+
+```sh
+storage-bench --store bbolt --bin <bbolt-trial> --proofs-only <new directory>
+```
+
+The directory must not exist and its path is at most 80 bytes.
+`<directory>-attempted` is created first and kept, so the name is refused even
+after the directory is removed. `report.json`, `record/events.jsonl`, every
+killed database (43 in a full pass) and every working directory stay, on failure
+too. The run stops after 15 minutes. If the runner itself is killed there is no
+`report.json`, only the event log.
+
+The full run (`scripts/bench-bbolt.sh`) now also leaves its database copies and
+event log behind, beside its temporary directory with the suffix `-kept`. It has
+not been run since, so whether it still fits its ten minutes is unknown.
+
+For a later Linux run, put the directory on ext4 and point `TMPDIR` at ext4 as
+well: `/tmp` may be tmpfs. The report records the store binary's SHA-256, so the
+tagged build of the [sync trace](p2-bbolt-sync-trace.md) can be matched to it.
+
+Limits of a pass:
+
+- SIGKILL of the store only, with the page cache intact. A SIGKILL from
+  elsewhere just before the harness's own looks the same.
+- A batch's marker cannot be read. Whether it matches its rows is learned only
+  from a replay's answer, after the round's earlier replays have written. The
+  offline check does not read markers.
+- Under load, each round replays each stream's unanswered batches and its last
+  acknowledged one, not every batch.
+- The harness does not read the `ACKTRACE` lines a tagged build puts in
+  `bbolt.log`; they are not evidence of anything here.
+- A database copy is read-only by mode bits only. `restart_ms` of an
+  acknowledged round includes the copy and the check.
+- The harness changes were tested with fakes and disposable child processes, not
+  against the store.

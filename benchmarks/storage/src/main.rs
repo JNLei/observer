@@ -24,7 +24,8 @@ use storage_bench::victoriatraces_server::VictoriaTracesServer;
 const USAGE: &str =
     "usage: storage-bench --store loki|clickhouse|victoriatraces|bbolt --bin <server> \
                      [--config <loki.yaml>] \
-                     [--recovery | --retrieval [--time-base-ns <ns>]] --out <report.json>";
+                     [--recovery | --retrieval [--time-base-ns <ns>]] --out <report.json>\n\
+       storage-bench --store bbolt --bin <server> --proofs-only <new directory>";
 
 struct Arguments {
     store: String,
@@ -34,11 +35,14 @@ struct Arguments {
     recovery: bool,
     retrieval: bool,
     time_base_ns: Option<u64>,
+    /// The attempt location of the bbolt proofs alone.
+    proofs_only: Option<PathBuf>,
 }
 
 fn arguments() -> Result<Arguments> {
     let (mut store, mut binary, mut config, mut out) = (None, None, None, None);
     let (mut recovery, mut retrieval, mut time_base_ns) = (false, false, None);
+    let mut proofs_only = None;
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
         if flag == "--recovery" {
@@ -56,8 +60,21 @@ fn arguments() -> Result<Arguments> {
             "--config" => config = Some(PathBuf::from(value)),
             "--out" => out = Some(PathBuf::from(value)),
             "--time-base-ns" => time_base_ns = Some(value.parse().context(USAGE)?),
+            "--proofs-only" => proofs_only = Some(PathBuf::from(value)),
             _ => bail!("unknown argument {flag}; {USAGE}"),
         }
+    }
+    if let Some(location) = &proofs_only {
+        ensure!(
+            store.as_deref() == Some("bbolt")
+                && out.is_none()
+                && config.is_none()
+                && !recovery
+                && !retrieval
+                && time_base_ns.is_none(),
+            USAGE
+        );
+        out = Some(location.join("report.json"));
     }
     let (Some(store), Some(binary), Some(out)) = (store, binary, out) else {
         bail!(USAGE);
@@ -74,6 +91,7 @@ fn arguments() -> Result<Arguments> {
         recovery,
         retrieval,
         time_base_ns,
+        proofs_only,
     })
 }
 
@@ -135,6 +153,12 @@ async fn trial<A: Adapter, H: Harness>(
 #[tokio::main]
 async fn main() -> Result<()> {
     let arguments = arguments()?;
+    if let Some(location) = &arguments.proofs_only {
+        let passed = bbolt_proofs::proofs_only(&arguments.binary, location).await?;
+        ensure!(passed, "proofs failed; see {}", location.display());
+        println!("proofs passed; report in {}", arguments.out.display());
+        return Ok(());
+    }
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
     // Short, because a Unix socket path has to fit in about 100 bytes.
     let directory = std::env::temp_dir().join(format!("obs-st-{}", std::process::id()));

@@ -1,6 +1,7 @@
 //! What the shared suite cannot show about the bbolt arm: kills while writes are
 //! in flight, and the process-crash bar of acknowledge, kill, reopen, compare
-//! and only then replay.
+//! and only then replay. The database is copied as each kill left it, before
+//! anything opens it again.
 //!
 //! A killed process leaves the operating system's cache intact, so nothing here
 //! says anything about host, power or disk failure, or about sync order.
@@ -15,18 +16,40 @@ use crate::contract::{
 use crate::controls::{Broken, Fault};
 use crate::process_crash::{self, Process, Trial};
 use crate::suite::{log_rows, same, span_rows, Config};
-use anyhow::{ensure, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use opentelemetry_proto::tonic::common::v1::{any_value::Value as Any, AnyValue};
 use p1_bench::record::Corpus;
 use serde_json::{json, Value as Json};
+use sha2::{Digest, Sha256};
+use std::fs::{DirBuilder, File, OpenOptions};
+use std::future::Future;
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::task::JoinSet;
-use tokio::time::{sleep, Instant};
+use tokio::time::{sleep, timeout, Instant};
 
 const KILLS: u32 = 30;
-const KILL_BUDGET: Duration = Duration::from_secs(120);
+/// For the load rounds, each of which reads every batch of every earlier one.
+const KILL_BUDGET: Duration = Duration::from_secs(600);
+/// For a whole [`proofs_only`] run.
+const PROOFS_BUDGET: Duration = Duration::from_secs(900);
+/// The longest attempt location that leaves room for a Unix socket path.
+const LOCATION_BYTES: usize = 80;
+/// What a pass does not show.
+const LIMITS: [&str; 5] = [
+    "store process SIGKILL only, with the page cache intact: not host, kernel, power or disk \
+     failure, and no sync-order trace",
+    "a batch's marker cannot be read: rows are compared before any replay, and whether a \
+     marker matches its rows is learned only from a replay's answer, after the round's earlier \
+     replays have written; the offline check does not read markers",
+    "after a round under load, each stream's unanswered batches and its last acknowledged one \
+     are replayed, not every batch",
+    "a kept database is read-only by its mode bits, which its owner can change",
+    "restart_ms of an acknowledged round includes copying and checking the killed database",
+];
 /// Rows of one batch written under load.
 const ROWS: u64 = 8;
 /// Batches read at once; their rows fit one page.
@@ -37,12 +60,128 @@ const ROUNDS: u32 = 3;
 const HOUR_NS: u64 = 3_600_000_000_000;
 const TIME_BASE_NS: u64 = 1_700_000_000_000_000_000;
 
-impl Process for BboltServer {
+/// A store that also says whether it already held a batch's marker.
+trait Replay: Adapter {
+    async fn replay(
+        &self,
+        call: Call<'_>,
+        batch: &BatchId,
+        rows: &[Row],
+    ) -> Result<bool, StoreError>;
+}
+
+impl Replay for Bbolt {
+    async fn replay(
+        &self,
+        call: Call<'_>,
+        batch: &BatchId,
+        rows: &[Row],
+    ) -> Result<bool, StoreError> {
+        self.write_reporting(call, batch, rows).await
+    }
+}
+
+fn digest(path: &Path) -> Result<String> {
+    let mut hasher = Sha256::new();
+    let mut file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    std::io::copy(&mut file, &mut hasher)?;
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+fn sync_directory(of: &Path) -> Result<()> {
+    let parent = of.parent().filter(|p| !p.as_os_str().is_empty());
+    File::open(parent.unwrap_or(Path::new(".")))?.sync_all()?;
+    Ok(())
+}
+
+/// Write a file that must not exist yet, and have it on disk.
+fn create(path: &Path, contents: &str) -> Result<()> {
+    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    file.write_all(contents.as_bytes())?;
+    file.sync_all()?;
+    sync_directory(path)
+}
+
+/// A new read-only copy of `from` at `to`, on disk and read back. Returns its
+/// length and SHA-256.
+fn keep(from: &Path, to: &Path) -> Result<(u64, String)> {
+    let mut copy = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o400)
+        .open(to)
+        .with_context(|| format!("creating {}", to.display()))?;
+    let bytes = std::io::copy(&mut File::open(from)?, &mut copy)?;
+    copy.sync_all()?;
+    sync_directory(to)?;
+    let sha256 = digest(from)?;
+    ensure!(
+        digest(to)? == sha256,
+        "the kept copy of {} differs from it",
+        from.display()
+    );
+    Ok((bytes, sha256))
+}
+
+/// What a run keeps, and never removes or overwrites: a log of events and the
+/// database as each kill left it.
+struct Ledger {
+    directory: PathBuf,
+}
+
+impl Ledger {
+    fn new(directory: &Path) -> Result<Self> {
+        DirBuilder::new()
+            .mode(0o700)
+            .create(directory)
+            .with_context(|| format!("creating {}", directory.display()))?;
+        sync_directory(directory)?;
+        Ok(Ledger {
+            directory: directory.to_owned(),
+        })
+    }
+
+    fn event(&self, event: &Json) -> Result<()> {
+        let mut log = OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(self.directory.join("events.jsonl"))?;
+        log.write_all(format!("{event}\n").as_bytes())?;
+        log.sync_all()?;
+        Ok(())
+    }
+
+    /// Record a kill, copy the database before anything opens it again, then
+    /// check it offline. Returns the rows the check counted.
+    fn preserve(&self, server: &BboltServer, pid: u32, kill: &str) -> Result<u64> {
+        self.event(&json!({"event": "killed", "kill": kill, "pid": pid, "signal": "SIGKILL"}))?;
+        let kept = self.directory.join(format!("{kill}.db"));
+        let (bytes, sha256) = keep(&server.directory().join("db"), &kept)?;
+        self.event(&json!({"event": "kept", "kill": kill, "bytes": bytes, "sha256": sha256}))?;
+        let rows = server
+            .check()
+            .with_context(|| format!("offline check after kill {kill}"))?;
+        self.event(&json!({"event": "checked", "kill": kill, "rows": rows}))?;
+        Ok(rows)
+    }
+}
+
+/// A server whose database is kept and checked at its kill.
+struct Preserved<'a> {
+    server: &'a mut BboltServer,
+    ledger: &'a Ledger,
+    kill: &'a str,
+    rows: Option<u64>,
+}
+
+impl Process for Preserved<'_> {
     fn kill(&mut self) -> Result<()> {
-        self.kill()
+        let pid = self.server.kill()?;
+        self.rows = Some(self.ledger.preserve(self.server, pid, self.kill)?);
+        Ok(())
     }
     async fn spawn(&mut self) -> Result<()> {
-        self.spawn().await
+        self.server.spawn().await
     }
 }
 
@@ -235,10 +374,128 @@ impl Tally {
     }
 }
 
+/// What each writer was told in a round, by batch number.
+fn replies(streams: &[Stream], round: &[Tries]) -> Json {
+    let told = |(stream, tries): (&Stream, &Tries)| {
+        let batches: Vec<Json> = tries
+            .iter()
+            .map(|(n, reply)| match reply {
+                Ok(()) => json!([n, "acknowledged"]),
+                Err(error) => json!([n, error.to_string()]),
+            })
+            .collect();
+        json!({
+            "tenant": stream.owner,
+            "signal": signal_name(stream.signal),
+            "batches": batches,
+        })
+    };
+    streams.iter().zip(round).map(told).collect()
+}
+
+/// Everything a kill must have left, read before anything is written again:
+/// every batch every stream has sent, earlier rounds' among them, and no row in
+/// the file beyond those read. `first[i]` is this round's first batch of stream
+/// `i`, and `file_rows` the offline check's count of the killed database.
+/// Returns what the store holds of this round's batches.
+async fn compare<A: Adapter>(
+    adapter: &A,
+    streams: &[Stream],
+    first: &[u64],
+    round: &[Tries],
+    file_rows: u64,
+) -> Result<Vec<Vec<State>>> {
+    let mut states = Vec::new();
+    let mut whole = 0;
+    for ((stream, &first), tries) in streams.iter().zip(first).zip(round) {
+        // Each earlier batch was acknowledged or has been replayed.
+        let mut numbers: Vec<(u64, bool)> = (1..first).map(|n| (n, true)).collect();
+        let earlier = numbers.len();
+        numbers.extend(tries.iter().map(|(n, reply)| (*n, reply.is_ok())));
+        let found = verify(adapter, stream, &numbers)
+            .await
+            .context("before replay")?;
+        whole += found.iter().filter(|s| **s == State::Whole).count() as u64;
+        states.push(found[earlier..].to_vec());
+    }
+    ensure!(
+        file_rows == whole * ROWS,
+        "before replay: the file holds {file_rows} rows, the reads account for {}",
+        whole * ROWS
+    );
+    Ok(states)
+}
+
+/// One round after a kill: compare everything, and only if all of it holds,
+/// replay and compare the replayed rounds' batches again.
+async fn recover<A: Replay>(
+    adapter: &A,
+    streams: &[Stream],
+    next: &mut [u64],
+    round: &[Tries],
+    file_rows: u64,
+    tally: &mut Tally,
+) -> Result<()> {
+    let mut in_flight = false;
+    for tries in round {
+        for (n, reply) in tries {
+            match reply {
+                Ok(()) => tally.acknowledged += 1,
+                Err(StoreError::Indeterminate(_)) => {
+                    in_flight = true;
+                    tally.unacknowledged_sent += 1;
+                }
+                Err(StoreError::Unavailable(_)) => tally.unacknowledged_not_sent += 1,
+                Err(error) => anyhow::bail!("batch {n}: {error}"),
+            }
+        }
+    }
+    let states = compare(adapter, streams, next, round, file_rows).await?;
+
+    // Nothing above wrote. Every stream passed, so replay.
+    for ((stream, tries), states) in streams.iter().zip(round).zip(&states) {
+        for ((n, reply), before) in tries.iter().zip(states) {
+            if reply.is_ok() {
+                continue;
+            }
+            let stored = *before == State::Whole;
+            tally.unacknowledged_stored_before_replay += u64::from(stored);
+            tally.unacknowledged_absent_before_replay += u64::from(!stored);
+            let (batch, rows) = stream.batch(*n)?;
+            let known = adapter
+                .replay(Call::new(&stream.tenant), &batch, &rows)
+                .await
+                .context("replay")?;
+            ensure!(
+                known == stored,
+                "batch {n}: rows {before:?} but its marker says known = {known}"
+            );
+        }
+        if let Some((n, _)) = tries.iter().rev().find(|(_, reply)| reply.is_ok()) {
+            let (batch, rows) = stream.batch(*n)?;
+            let known = adapter
+                .replay(Call::new(&stream.tenant), &batch, &rows)
+                .await
+                .context("replay of an acknowledged batch")?;
+            ensure!(known, "acknowledged batch {n} has no marker");
+            tally.acknowledged_replayed += 1;
+        }
+    }
+    for ((stream, tries), next) in streams.iter().zip(round).zip(next) {
+        let all: Vec<(u64, bool)> = tries.iter().map(|(n, _)| (*n, true)).collect();
+        verify(adapter, stream, &all)
+            .await
+            .context("after replay")?;
+        *next = tries.last().map_or(*next, |(n, _)| n + 1);
+    }
+    tally.kills_with_a_write_in_flight += u32::from(in_flight);
+    Ok(())
+}
+
 /// Four callers write, two tenants times two signals, and the process is killed
 /// at a different point each round. bbolt lets one transaction write at a time,
 /// so this is not evidence about parallel commits.
-async fn under_load(server: &mut BboltServer, tally: &mut Tally) -> Result<()> {
+async fn under_load(server: &mut BboltServer, tally: &mut Tally, ledger: &Ledger) -> Result<()> {
     let streams = Stream::all()?;
     let mut next = vec![1_u64; streams.len()];
     let started = Instant::now();
@@ -269,71 +526,28 @@ async fn under_load(server: &mut BboltServer, tally: &mut Tally) -> Result<()> {
             40 + u64::from(tally.kills) * 37 % 160,
         ))
         .await;
-        server.kill()?;
+        // A writer stops only when a write fails, which nothing has caused yet.
+        ensure!(
+            writers.try_join_next().is_none(),
+            "a writer stopped before the kill"
+        );
+        let pid = server.kill()?;
         tally.kills += 1;
         let mut round = vec![Tries::new(); streams.len()];
         while let Some(done) = writers.join_next().await {
             let (index, tries) = done??;
             round[index] = tries;
         }
-        server.check().context("offline check after a kill")?;
+        // The process is gone and no writer is left.
+        let kill = format!("load{:02}", tally.kills);
+        ledger.event(
+            &json!({"event": "replies", "kill": kill, "streams": replies(&streams, &round)}),
+        )?;
+        let rows = ledger.preserve(server, pid, &kill)?;
         tally.checks_passed += 1;
         server.spawn().await?;
-
-        let adapter = server.adapter();
-        let mut in_flight = false;
-        for (index, stream) in streams.iter().enumerate() {
-            let tries = &round[index];
-            for (n, reply) in tries {
-                match reply {
-                    Ok(()) => tally.acknowledged += 1,
-                    Err(StoreError::Indeterminate(_)) => {
-                        in_flight = true;
-                        tally.unacknowledged_sent += 1;
-                    }
-                    Err(StoreError::Unavailable(_)) => tally.unacknowledged_not_sent += 1,
-                    Err(error) => anyhow::bail!("batch {n}: {error}"),
-                }
-            }
-            let numbers: Vec<(u64, bool)> =
-                tries.iter().map(|(n, reply)| (*n, reply.is_ok())).collect();
-            // Compared before anything is written again.
-            let before = verify(&adapter, stream, &numbers)
-                .await
-                .context("before replay")?;
-            for (&(n, acknowledged), before) in numbers.iter().zip(before) {
-                if acknowledged {
-                    continue;
-                }
-                let stored = before == State::Whole;
-                tally.unacknowledged_stored_before_replay += u64::from(stored);
-                tally.unacknowledged_absent_before_replay += u64::from(!stored);
-                let (batch, rows) = stream.batch(n)?;
-                let known = adapter
-                    .write_reporting(Call::new(&stream.tenant), &batch, &rows)
-                    .await
-                    .context("replay")?;
-                ensure!(
-                    known == stored,
-                    "batch {n}: rows {before:?} but its marker says known = {known}"
-                );
-            }
-            if let Some(&(n, _)) = numbers.iter().rev().find(|(_, acked)| *acked) {
-                let (batch, rows) = stream.batch(n)?;
-                let known = adapter
-                    .write_reporting(Call::new(&stream.tenant), &batch, &rows)
-                    .await
-                    .context("replay of an acknowledged batch")?;
-                ensure!(known, "acknowledged batch {n} has no marker");
-                tally.acknowledged_replayed += 1;
-            }
-            let all: Vec<(u64, bool)> = numbers.iter().map(|&(n, _)| (n, true)).collect();
-            verify(&adapter, stream, &all)
-                .await
-                .context("after replay")?;
-            next[index] = tries.last().map_or(next[index], |(n, _)| n + 1);
-        }
-        tally.kills_with_a_write_in_flight += u32::from(in_flight);
+        recover(&server.adapter(), &streams, &mut next, &round, rows, tally).await?;
+        ledger.event(&json!({"event": "load_round_passed", "tally": tally.json()}))?;
     }
 
     // Everything again, then every tenant's rows in the file.
@@ -344,8 +558,8 @@ async fn under_load(server: &mut BboltServer, tally: &mut Tally) -> Result<()> {
         verify(&adapter, stream, &all).await.context("at the end")?;
         expected += all.len() as u64 * ROWS;
     }
-    server.kill()?;
-    tally.rows_at_end = server.check().context("offline check at the end")?;
+    let pid = server.kill()?;
+    tally.rows_at_end = ledger.preserve(server, pid, "load-end")?;
     tally.checks_passed += 1;
     ensure!(
         tally.rows_at_end == expected,
@@ -361,15 +575,30 @@ async fn under_load(server: &mut BboltServer, tally: &mut Tally) -> Result<()> {
 
 /// Acknowledge four batches alternating between two tenants, kill, reopen and
 /// compare with no write or read in between (the shared Item 13 trial), then
-/// replay the four batches under their IDs and compare again.
+/// replay the four batches under their IDs and compare again. `name` labels the
+/// round's kills.
 async fn acknowledged_round(
     server: &mut BboltServer,
     signal: Signal,
     config: &Config,
     trial: &mut Trial,
+    ledger: &Ledger,
+    name: &str,
 ) -> Result<()> {
     let adapter: Bbolt = server.adapter();
-    process_crash::trial(&adapter, server, signal, config, trial).await?;
+    let mut process = Preserved {
+        server,
+        ledger,
+        kill: name,
+        rows: None,
+    };
+    process_crash::trial(&adapter, &mut process, signal, config, trial).await?;
+    ensure!(
+        process.rows == Some(trial.acknowledged as u64),
+        "before replay: the file holds {:?} rows, {} were acknowledged",
+        process.rows,
+        trial.acknowledged
+    );
 
     let mut tenants = Vec::new();
     for owner in process_crash::OWNERS {
@@ -402,8 +631,8 @@ async fn acknowledged_round(
         same(written, &page.rows).context("after replay")?;
         expected += written.len() as u64;
     }
-    server.kill()?;
-    let rows = server.check()?;
+    let pid = server.kill()?;
+    let rows = ledger.preserve(server, pid, &format!("{name}-end"))?;
     ensure!(rows == expected, "{rows} rows in the file, not {expected}");
     Ok(())
 }
@@ -413,16 +642,19 @@ async fn acknowledged(
     base: &Path,
     rounds: &mut Vec<Json>,
     settings: &mut Json,
+    ledger: &Ledger,
+    tidy: bool,
 ) -> Result<()> {
     for round in 1..=ROUNDS {
         for signal in SIGNALS {
             let name = signal_name(signal);
-            let directory = beside(base, &format!("a{round}{name}"));
-            let mut server = BboltServer::start(binary, &directory).await?;
+            let label = format!("a{round}{name}");
+            let mut server = BboltServer::start(binary, &beside(base, &label)).await?;
             *settings = server.settings().clone();
             let mut trial = Trial::default();
             let config = config(&format!("ack{round}-{name}"));
-            let ran = acknowledged_round(&mut server, signal, &config, &mut trial).await;
+            let ran =
+                acknowledged_round(&mut server, signal, &config, &mut trial, ledger, &label).await;
             let mut record = serde_json::to_value(&trial)?;
             record["arm"] = format!("bbolt-{name}").into();
             record["round"] = round.into();
@@ -430,9 +662,12 @@ async fn acknowledged(
             record["failure"] = json!(ran.as_ref().err().map(|e| format!("{e:#}")));
             record["evidence"] =
                 json!({"settings": server.settings(), "sync_events": "not observed"});
+            ledger.event(&json!({"event": "acknowledged_round", "record": record}))?;
             rounds.push(record);
             ran.with_context(|| format!("{name} round {round}"))?;
-            std::fs::remove_dir_all(server.directory())?;
+            if tidy {
+                std::fs::remove_dir_all(server.directory())?;
+            }
         }
     }
     Ok(())
@@ -501,36 +736,67 @@ fn proof(name: &'static str, result: Result<String>) -> Proof {
     }
 }
 
-/// Every proof, each over processes and files of its own next to `base`. A
-/// failed proof leaves its directory behind.
-pub async fn run(binary: &Path, base: &Path) -> (Vec<Proof>, Json) {
-    let (mut rounds, mut settings, mut tally) = (Vec::new(), Json::Null, Tally::default());
-    let ack = acknowledged(binary, base, &mut rounds, &mut settings)
-        .await
-        .map(|()| {
-            format!(
-                "{} rounds of logs and spans: compared after the kill and before any write, \
-                 then replayed and compared again",
-                rounds.len()
-            )
-        });
+/// The proofs of one run. Each is tried only if every one before it passed.
+#[derive(Default)]
+struct InOrder(Vec<Proof>);
 
-    let load = async {
-        let mut server = BboltServer::start(binary, &beside(base, "load")).await?;
-        under_load(&mut server, &mut tally).await?;
-        std::fs::remove_dir_all(server.directory())?;
-        anyhow::Ok(tally.json().to_string())
+impl InOrder {
+    async fn then(
+        &mut self,
+        ledger: &Ledger,
+        name: &'static str,
+        run: impl Future<Output = Result<String>>,
+    ) {
+        let result = if self.0.iter().all(|p| p.passed) {
+            run.await
+        } else {
+            Err(anyhow!("not run: an earlier proof failed"))
+        };
+        let mut done = proof(name, result);
+        if let Err(error) = ledger.event(&json!({"event": "proof", "proof": done})) {
+            done.passed = false;
+            done.detail = format!("{}; not recorded: {error:#}", done.detail);
+        }
+        self.0.push(done);
     }
-    .await;
+}
 
+/// The detector controls, then acknowledge-kill-reopen, then kills under load.
+/// `tidy` removes the working directories of what passed.
+async fn proofs(binary: &Path, base: &Path, ledger: &Ledger, tidy: bool) -> (Vec<Proof>, Json) {
+    let (mut rounds, mut settings, mut tally) = (Vec::new(), Json::Null, Tally::default());
     let mut said = Vec::new();
+    let mut order = InOrder::default();
+
     let detector = async {
         let server = BboltServer::start(binary, &beside(base, "ctl")).await?;
         said = controls(&server.adapter()).await?;
-        std::fs::remove_dir_all(server.directory())?;
+        if tidy {
+            std::fs::remove_dir_all(server.directory())?;
+        }
         anyhow::Ok(said.join("; "))
-    }
-    .await;
+    };
+    order.then(ledger, "detector_controls", detector).await;
+
+    let ack = async {
+        acknowledged(binary, base, &mut rounds, &mut settings, ledger, tidy).await?;
+        anyhow::Ok(format!(
+            "{} rounds of logs and spans: compared after the kill and before any write, \
+             then replayed and compared again",
+            rounds.len()
+        ))
+    };
+    order.then(ledger, "acknowledge_kill_reopen", ack).await;
+
+    let load = async {
+        let mut server = BboltServer::start(binary, &beside(base, "load")).await?;
+        under_load(&mut server, &mut tally, ledger).await?;
+        if tidy {
+            std::fs::remove_dir_all(server.directory())?;
+        }
+        anyhow::Ok(tally.json().to_string())
+    };
+    order.then(ledger, "kill_under_load", load).await;
 
     let evidence = json!({
         "settings": settings,
@@ -539,19 +805,421 @@ pub async fn run(binary: &Path, base: &Path) -> (Vec<Proof>, Json) {
         "detector_controls": said,
         "scope": "store process SIGKILL only; not host, power or disk failure; no sync-order \
                   trace; one process and one writer; no engine or language selection",
+        "limits": LIMITS,
     });
-    let proofs = vec![
-        proof("acknowledge_kill_reopen", ack),
-        proof("kill_under_load", load),
-        proof("detector_controls", detector),
-    ];
-    (proofs, evidence)
+    (order.0, evidence)
+}
+
+/// Every proof, each over processes and files of its own next to `base`,
+/// stopping at the first that fails. A failed proof leaves its directory
+/// behind; the killed databases are kept beside them either way.
+pub async fn run(binary: &Path, base: &Path) -> (Vec<Proof>, Json) {
+    match Ledger::new(&beside(base, "kept")) {
+        Ok(ledger) => proofs(binary, base, &ledger, true).await,
+        Err(error) => (vec![proof("kept_evidence", Err(error))], Json::Null),
+    }
+}
+
+/// The proofs alone, without the shared suite, in a location used once. The
+/// report, the event log, every killed database and every working directory stay
+/// there whether the run passes or not. Returns whether it passed.
+pub async fn proofs_only(binary: &Path, location: &Path) -> Result<bool> {
+    let binary = binary.canonicalize().context("store binary")?;
+    let sha256 = digest(&binary)?;
+    // Without a trailing separator, so that the marker is beside the location.
+    let location: PathBuf = location.components().collect();
+    ensure!(
+        location.file_name().is_some() && location.as_os_str().len() <= LOCATION_BYTES,
+        "the attempt location must name a directory in at most {LOCATION_BYTES} bytes"
+    );
+    let marker = beside(&location, "attempted");
+    let used = || {
+        format!(
+            "{} was already attempted or exists: an attempt location is used once",
+            location.display()
+        )
+    };
+    ensure!(!location.exists(), used());
+    // Taken first and kept beside the location, so removing that frees nothing.
+    create(&marker, &format!("store binary sha256 {sha256}\n")).with_context(used)?;
+    DirBuilder::new()
+        .mode(0o700)
+        .create(&location)
+        .with_context(used)?;
+    sync_directory(&location)?;
+    let ledger = Ledger::new(&location.join("record"))?;
+    ledger.event(&json!({"event": "started", "store_binary_sha256": sha256}))?;
+
+    let base = location.join("s");
+    let run = proofs(&binary, &base, &ledger, false);
+    let (proofs, evidence) = match timeout(PROOFS_BUDGET, run).await {
+        Ok(done) => done,
+        Err(_) => {
+            let error = anyhow!("not finished in {PROOFS_BUDGET:?}; see record/events.jsonl");
+            (vec![proof("proofs_budget", Err(error))], Json::Null)
+        }
+    };
+    for proof in &proofs {
+        let verdict = if proof.passed { "PASS" } else { "FAIL" };
+        println!("{verdict:<10} {:<24} {}", proof.name, proof.detail);
+    }
+    let passed = proofs.iter().all(|p| p.passed);
+    let report = json!({
+        "proofs_only": true,
+        "passed": passed,
+        "store_binary_sha256": sha256,
+        "proofs": proofs,
+        "bbolt": evidence,
+        "limits": LIMITS,
+    });
+    create(&location.join("report.json"), &format!("{report:#}\n"))?;
+    Ok(passed)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::contract::{Declarations, Page, Signal};
     use crate::memory::Memory;
+    use std::collections::BTreeSet;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Mutex;
+
+    /// [`Memory`] with batch markers that answer a replay, and a log of what
+    /// was asked of it, in order.
+    #[derive(Default)]
+    struct Marked {
+        memory: Memory,
+        markers: Mutex<BTreeSet<(String, String)>>,
+        asked: Mutex<Vec<&'static str>>,
+    }
+
+    impl Marked {
+        fn note(&self, what: &'static str) {
+            self.asked.lock().unwrap().push(what);
+        }
+
+        fn replays(&self) -> usize {
+            let asked = self.asked.lock().unwrap();
+            asked.iter().filter(|what| **what == "replay").count()
+        }
+
+        /// Rows put there as the store's own writer would have, not as a replay.
+        async fn put(&self, stream: &Stream, batch: &BatchId, rows: &[Row], marked: bool) {
+            let tenant = &stream.tenant;
+            self.memory
+                .write(Call::new(tenant), batch, rows)
+                .await
+                .unwrap();
+            if marked {
+                let key = (tenant.as_str().into(), batch.as_str().into());
+                self.markers.lock().unwrap().insert(key);
+            }
+        }
+    }
+
+    impl Adapter for Marked {
+        fn declarations(&self) -> Declarations {
+            self.memory.declarations()
+        }
+
+        async fn write(
+            &self,
+            call: Call<'_>,
+            batch: &BatchId,
+            rows: &[Row],
+        ) -> Result<(), StoreError> {
+            self.replay(call, batch, rows).await.map(drop)
+        }
+
+        async fn time_range(
+            &self,
+            call: Call<'_>,
+            signal: Signal,
+            window: Window,
+            limit: usize,
+        ) -> Result<Page, StoreError> {
+            self.note("read");
+            self.memory.time_range(call, signal, window, limit).await
+        }
+
+        async fn trace(
+            &self,
+            call: Call<'_>,
+            signal: Signal,
+            trace: TraceId,
+            window: Window,
+            limit: usize,
+        ) -> Result<Page, StoreError> {
+            self.note("read");
+            self.memory.trace(call, signal, trace, window, limit).await
+        }
+
+        async fn record(
+            &self,
+            call: Call<'_>,
+            signal: Signal,
+            id: &RecordId,
+            window: Window,
+            limit: usize,
+        ) -> Result<Page, StoreError> {
+            self.note("read");
+            self.memory.record(call, signal, id, window, limit).await
+        }
+    }
+
+    impl Replay for Marked {
+        async fn replay(
+            &self,
+            call: Call<'_>,
+            batch: &BatchId,
+            rows: &[Row],
+        ) -> Result<bool, StoreError> {
+            self.note("replay");
+            let key = (call.tenant.as_str().into(), batch.as_str().into());
+            if self.markers.lock().unwrap().contains(&key) {
+                return Ok(true);
+            }
+            self.memory.write(call, batch, rows).await?;
+            self.markers.lock().unwrap().insert(key);
+            Ok(false)
+        }
+    }
+
+    /// What one round after a kill is given.
+    struct Killed {
+        store: Marked,
+        streams: Vec<Stream>,
+        next: Vec<u64>,
+        round: Vec<Tries>,
+        /// As the offline check would count them.
+        rows: u64,
+    }
+
+    /// Batches 1 and 2 of each of the four streams are from earlier rounds. In
+    /// this one each had batch 3 acknowledged and batch 4 left without a reply.
+    /// `held` says how many rows of a stream's batch the store kept.
+    async fn killed(held: impl Fn(usize, u64) -> usize) -> Killed {
+        let store = Marked::default();
+        let streams = Stream::all().unwrap();
+        let mut total = 0;
+        for (index, stream) in streams.iter().enumerate() {
+            for n in 1..=4 {
+                let (batch, rows) = stream.batch(n).unwrap();
+                let kept = held(index, n);
+                if kept > 0 {
+                    // A marker commits with its whole batch or not at all.
+                    let marked = kept == rows.len();
+                    store.put(stream, &batch, &rows[..kept], marked).await;
+                }
+                total += kept as u64;
+            }
+        }
+        let round = streams
+            .iter()
+            .map(|_| {
+                let lost = Err(StoreError::Indeterminate("lost".into()));
+                vec![(3, Ok(())), (4, lost)]
+            })
+            .collect();
+        Killed {
+            store,
+            next: vec![3; streams.len()],
+            streams,
+            round,
+            rows: total,
+        }
+    }
+
+    /// Everything whole, but batch 4 reached only the first and third streams.
+    fn usual(index: usize, n: u64) -> usize {
+        match (n, index % 2) {
+            (4, 1) => 0,
+            _ => ROWS as usize,
+        }
+    }
+
+    /// `usual`, with `kept` rows of the last stream's batch `n`.
+    fn last(n: u64, kept: usize) -> impl Fn(usize, u64) -> usize {
+        move |index, batch| match (index, batch) == (3, n) {
+            true => kept,
+            false => usual(index, batch),
+        }
+    }
+
+    async fn recovered(k: &mut Killed, tally: &mut Tally) -> Result<()> {
+        recover(&k.store, &k.streams, &mut k.next, &k.round, k.rows, tally).await
+    }
+
+    /// The failure, after which nothing may have been replayed.
+    async fn refused(k: &mut Killed, wanted: &str) {
+        let error = recovered(k, &mut Tally::default()).await.unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.contains(wanted), "{error}");
+        assert_eq!(k.store.replays(), 0, "{error}");
+        assert_eq!(k.next, [3; 4]);
+    }
+
+    #[tokio::test]
+    async fn every_stream_is_read_before_the_first_replay() {
+        let mut k = killed(usual).await;
+        let mut tally = Tally::default();
+        recovered(&mut k, &mut tally).await.unwrap();
+
+        let asked = k.store.asked.lock().unwrap().clone();
+        let first = asked.iter().position(|what| *what == "replay").unwrap();
+        // Per stream one time read and, per batch, a trace and a record read.
+        assert_eq!(first, 4 * (1 + 4 * 2));
+        // Four unanswered batches and four acknowledged ones, then the round's
+        // two batches of each stream read again.
+        assert!(asked[first..first + 8].iter().all(|what| *what == "replay"));
+        assert_eq!(asked.len(), first + 8 + 4 * (1 + 2 * 2));
+        assert_eq!(k.next, [5; 4]);
+        assert_eq!(tally.unacknowledged_stored_before_replay, 2);
+        assert_eq!(tally.unacknowledged_absent_before_replay, 2);
+        assert_eq!(tally.acknowledged_replayed, 4);
+        assert_eq!(tally.kills_with_a_write_in_flight, 1);
+    }
+
+    #[tokio::test]
+    async fn a_missing_batch_of_the_last_stream_prevents_every_replay() {
+        // Acknowledged in this round, and in an earlier one.
+        for n in [3, 1] {
+            let mut k = killed(last(n, 0)).await;
+            refused(&mut k, "was acknowledged and is missing").await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_torn_batch_of_the_last_stream_prevents_every_replay() {
+        for (n, kept) in [(4, 4), (3, 7), (2, 1)] {
+            let mut k = killed(last(n, kept)).await;
+            refused(&mut k, "is not the whole batch once").await;
+        }
+    }
+
+    #[tokio::test]
+    async fn an_extra_record_in_the_last_stream_prevents_every_replay() {
+        // Inside a batch's time.
+        let mut k = killed(usual).await;
+        let (_, mut rows) = k.streams[3].batch(3).unwrap();
+        rows.truncate(1);
+        rows[0].id = RecordId::new("extra").unwrap();
+        let batch = BatchId::new("extra").unwrap();
+        k.store.put(&k.streams[3], &batch, &rows, false).await;
+        k.rows += 1;
+        refused(&mut k, "is not the whole batch once").await;
+
+        // Beyond every batch sent: only the count of the file's rows sees it.
+        let mut k = killed(usual).await;
+        let (batch, rows) = k.streams[3].batch(9).unwrap();
+        k.store.put(&k.streams[3], &batch, &rows, true).await;
+        k.rows += ROWS;
+        refused(&mut k, "the reads account for").await;
+    }
+
+    #[tokio::test]
+    async fn a_refused_write_in_the_last_stream_prevents_every_replay() {
+        let mut k = killed(usual).await;
+        k.round[3][1].1 = Err(StoreError::Refused {
+            status: 500,
+            message: "store error".into(),
+        });
+        refused(&mut k, "batch 4").await;
+        assert!(k.store.asked.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_marker_that_disagrees_with_its_rows_shows_only_at_replay() {
+        let mut k = killed(usual).await;
+        k.store
+            .markers
+            .lock()
+            .unwrap()
+            .remove(&(k.streams[0].tenant.as_str().into(), "logs-4".into()));
+        let error = recovered(&mut k, &mut Tally::default()).await.unwrap_err();
+        assert!(error.to_string().contains("known = false"), "{error}");
+        assert_eq!(k.store.replays(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_rounds_replies_are_recorded_by_stream_and_batch() {
+        let k = killed(usual).await;
+        let said = replies(&k.streams, &k.round);
+        assert_eq!(said.as_array().unwrap().len(), 4);
+        assert_eq!(said[3]["tenant"], "b");
+        assert_eq!(said[3]["signal"], "spans");
+        assert_eq!(said[3]["batches"][0], json!([3, "acknowledged"]));
+        assert_eq!(said[3]["batches"][1][0], 4);
+        assert_ne!(said[3]["batches"][1][1], "acknowledged");
+    }
+
+    /// A new directory under `/tmp`, short enough for socket paths.
+    fn scratch(name: &str) -> PathBuf {
+        let path = PathBuf::from(format!("/tmp/obs-{name}-{}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_kept_copy_is_read_only_and_never_overwritten() {
+        let parent = scratch("keep");
+        let (from, to) = (parent.join("db"), parent.join("kept"));
+        std::fs::write(&from, b"abc").unwrap();
+        let (bytes, sha256) = keep(&from, &to).unwrap();
+        assert_eq!(bytes, 3);
+        assert_eq!(
+            sha256,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let mode = std::fs::metadata(&to).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o400);
+        std::fs::write(&from, b"changed").unwrap();
+        assert!(keep(&from, &to).is_err());
+        assert_eq!(std::fs::read(&to).unwrap(), b"abc");
+        std::fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_proof_stops_the_run_and_its_location_is_used_once() {
+        let parent = scratch("once");
+        let location = parent.join("run");
+        // Exits at once instead of serving, so the first proof fails.
+        let store = Path::new("/usr/bin/false");
+        assert!(!proofs_only(store, &location).await.unwrap());
+
+        let report = std::fs::read(location.join("report.json")).unwrap();
+        let report: Json = serde_json::from_slice(&report).unwrap();
+        assert_eq!(report["passed"], false);
+        let proofs = report["proofs"].as_array().unwrap();
+        let names: Vec<&str> = proofs.iter().filter_map(|p| p["name"].as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "detector_controls",
+                "acknowledge_kill_reopen",
+                "kill_under_load"
+            ]
+        );
+        for later in &proofs[1..] {
+            assert_eq!(later["detail"], "not run: an earlier proof failed");
+        }
+        // Neither later proof started a store; the failed one's directory stays.
+        assert!(location.join("s-ctl").exists());
+        assert!(!location.join("s-a1logs").exists());
+        assert!(!location.join("s-load").exists());
+        let events = std::fs::read_to_string(location.join("record/events.jsonl")).unwrap();
+        assert_eq!(events.lines().count(), 4, "{events}");
+
+        let again = proofs_only(store, &location).await.unwrap_err();
+        assert!(format!("{again:#}").contains("used once"), "{again:#}");
+        // Removing the location does not free it.
+        std::fs::remove_dir_all(&location).unwrap();
+        let again = proofs_only(store, &location).await.unwrap_err();
+        assert!(format!("{again:#}").contains("used once"), "{again:#}");
+        assert!(!location.exists());
+        std::fs::remove_dir_all(parent).unwrap();
+    }
 
     #[tokio::test]
     async fn the_verifier_fails_each_way_it_should() {

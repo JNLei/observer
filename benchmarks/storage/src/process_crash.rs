@@ -102,7 +102,7 @@ pub(crate) struct Trial {
     killed: bool,
     restart_ms: Option<f64>,
     verify_ms: Option<f64>,
-    acknowledged: usize,
+    pub(crate) acknowledged: usize,
     /// Logical rows that matched the range read.
     verified: usize,
     /// Rows the range reads returned before identical repeats were collapsed.
