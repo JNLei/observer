@@ -1977,6 +1977,121 @@ async fn wait_marker(path: &std::path::Path) {
     }
 }
 
+/// `wait_marker` for the open-attempt kill test only: on timeout it reports
+/// what the child and the sink show, then fails. Every step is bounded, and a
+/// marker that appears during the diagnosis does not clear the failure.
+#[cfg(feature = "failpoints")]
+async fn wait_marker_diagnosed(
+    path: &std::path::Path,
+    mut guard: ChildGuard,
+    sink: &AttemptSink,
+) -> ChildGuard {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !path.exists() {
+        if Instant::now() >= deadline {
+            let report = diagnose_missing_marker(path, &mut guard.0, sink).await;
+            // `ChildGuard::drop` waits without a bound, so skip it for a child
+            // that the bounded cleanup could not reap.
+            if !matches!(guard.0.try_wait(), Ok(Some(_))) {
+                std::mem::forget(guard);
+            }
+            panic!("barrier {path:?} never reached\n{report}");
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    guard
+}
+
+/// Never panics: an error in one step is recorded and the next step runs.
+#[cfg(feature = "failpoints")]
+async fn diagnose_missing_marker(
+    path: &std::path::Path,
+    child: &mut std::process::Child,
+    sink: &AttemptSink,
+) -> String {
+    let observed = child.try_wait();
+    let limit = Duration::from_secs(1);
+    let attempts = tokio::time::timeout(limit, sink.attempts_for("alpha")).await;
+    let hellos = tokio::time::timeout(limit, sink.hellos()).await;
+    let resolves = tokio::time::timeout(limit, sink.resolves()).await;
+
+    let cleanup = match &observed {
+        Ok(Some(_)) => "none, the child had already exited".to_string(),
+        _ => {
+            let killed = child.kill();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let reaped = loop {
+                match child.try_wait() {
+                    Ok(None) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    other => break other,
+                }
+            };
+            format!("kill sent by this diagnosis: {killed:?}; try_wait after it: {reaped:?}")
+        }
+    };
+    let stderr = match child.stderr.take() {
+        Some(pipe) => bounded_stderr(pipe),
+        None => "not piped".to_string(),
+    };
+    format!(
+        "child try_wait before any cleanup: {observed:?}\n\
+         cleanup: {cleanup}\n\
+         sink at timeout: attempts(alpha)={attempts:?} hellos={hellos:?} resolves={resolves:?}\n\
+         marker visible after cleanup: {marker:?}\n\
+         child stderr {stderr}",
+        marker = path.try_exists(),
+    )
+}
+
+/// The last 8 KiB of the child's stderr, read without blocking for at most one
+/// second (a process that inherited the pipe can hold it open).
+#[cfg(feature = "failpoints")]
+fn bounded_stderr(mut pipe: std::process::ChildStderr) -> String {
+    use std::io::{ErrorKind, Read};
+    use std::os::fd::AsRawFd;
+
+    const KEEP: usize = 8 * 1024;
+    let fd = pipe.as_raw_fd();
+    // SAFETY: `fd` is owned by `pipe`, which outlives both calls.
+    let nonblocking = unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        flags >= 0 && libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) >= 0
+    };
+    if !nonblocking {
+        let err = std::io::Error::last_os_error();
+        return format!("not read, cannot set non-blocking: {err}");
+    }
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let mut kept = Vec::new();
+    let mut total = 0;
+    let mut chunk = [0u8; 4096];
+    let end = loop {
+        if Instant::now() >= deadline {
+            break "incomplete, no EOF within 1s".to_string();
+        }
+        match pipe.read(&mut chunk) {
+            Ok(0) => break "complete".to_string(),
+            Ok(n) => {
+                total += n;
+                kept.extend_from_slice(&chunk[..n]);
+                kept.drain(..kept.len().saturating_sub(KEEP));
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => break format!("incomplete, read failed: {e}"),
+        }
+    };
+    format!(
+        "({end}; last {} of {total} bytes):\n{}",
+        kept.len(),
+        String::from_utf8_lossy(&kept)
+    )
+}
+
 /// Phase 1 (in-process, graceful): one committed-with-dropped-reply intent
 /// with the mode durably Probe; evidence is unavailable (`resolve` down), so
 /// the intent cannot settle before the stop; the log is closed on return.
@@ -2047,8 +2162,9 @@ async fn real_kill_after_send_open_kept_until_aborted() {
     let barrier = dir.0.join("open-barrier");
     // The request times out (300 ms) while the sink holds it open; the S4b
     // ambiguity mark then commits and the child pauses there.
-    let mut guard = spawn_child(&dir.0, &sink, &barrier, "mark_after_commit", 1);
-    wait_marker(&barrier.join("mark_after_commit.reached")).await;
+    let guard = spawn_child(&dir.0, &sink, &barrier, "mark_after_commit", 1);
+    let marker = barrier.join("mark_after_commit.reached");
+    let mut guard = wait_marker_diagnosed(&marker, guard, &sink).await;
     assert_eq!(sink.attempts_for("alpha").await, 1, "sent and open");
     guard.kill();
     guard.wait();
