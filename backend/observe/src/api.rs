@@ -12,7 +12,7 @@ use crate::{
         MemberConfig, PrincipalKind, ServiceAccountConfig, TaskConfig, TenantConfig,
     },
     ingest::{self, json_reply, reply, App, JSON},
-    Error, Result,
+    log_read, Error, Result,
 };
 use bytes::Bytes;
 use http_body_util::Full;
@@ -147,6 +147,15 @@ pub(crate) async fn api(app: Arc<App>, req: Request<Incoming>, _started: Instant
     let path = req.uri().path().to_owned();
     let parts: Vec<_> = path.trim_start_matches('/').split('/').collect();
     let key = crate::Key::from_headers(req.headers())?;
+    // Draft, and off by default: then these paths are as unknown as any other.
+    if let (
+        &Method::POST,
+        ["api", "v1", "draft", "log-metadata", op @ ("query" | "fetch")],
+        Some(reads),
+    ) = (req.method(), parts.as_slice(), app.log_reads())
+    {
+        return log_read::read(&app, reads, key, req, *op == "fetch").await;
+    }
     match (req.method(), parts.as_slice()) {
         (&Method::POST, ["api", "v1", "bootstrap"]) => {
             ingest::body(req, 0, Duration::from_secs(2)).await?;

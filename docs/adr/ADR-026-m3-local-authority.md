@@ -124,8 +124,8 @@ Consequences of 1 and 3:
 - Reading log metadata is a right of its own (owner decision, 2026-12-30): the event time
   and severity number of the tenant's own logs, for service accounts only. No other right
   includes it. It is off until the local operator lets the owner give it, one tenant at a
-  time, and the owner then grants it to an account. There is no query yet; what follows
-  is only the authority for one.
+  time, and the owner then grants it to an account. What follows is only the authority for
+  a query; for the one there is, see the [amendment](#amendment-draft-query-for-a-synthetic-proof).
 - What the operator gives the owner is the right to give this one, not to read. **The
   owner has custody of these credentials too**, and can read as the service account.
 - Such a credential is issued by an operation of its own, never by the P1 route, and does
@@ -147,6 +147,24 @@ Consequences of 1 and 3:
   credentials and grants stay as they were in the backup.
 - Older binaries cannot enforce this, so the upgraded format deliberately stops
   them. There is no rollback in place.
+
+## Amendment: draft query for a synthetic proof
+
+The owner approved, on 2027-01-01 and ahead of G2, a swap of two trial stores behind one
+authorized workflow, with synthetic logs only
+([#86](https://github.com/JNLei/observer/issues/86), recorded in
+[#18](https://github.com/JNLei/observer/issues/18)). Its first part is a draft query and
+reference fetch of log metadata in `backend/observe`, on the authority above and
+[off by default](../implementation/otlp-intake.md#draft-query-of-log-metadata-synthetic-proof-only).
+
+- It adds no right, no credential and no way to issue one.
+- The backend has no authentication, so it is reached only through a Unix socket in a
+  directory private to the operator. Processes of the same user are trusted.
+- It names tenants to the backend by name, unlike choice 2, because the synthetic consumer
+  stamps names. They are unique and are not changed, but only within one authority, so a
+  store must not be used with another one. A production path needs the immutable key.
+- It is not the investigation API of [ADR-021](ADR-021-investigation-api.md), freezes no
+  interface and selects no engine. G2, G6, TEST-006 and TEST-011 stay open.
 
 ## Why no external engine now
 
@@ -185,8 +203,8 @@ engine would add a component without removing one.
 - Credential discovery: no route lists credentials, so one whose id was lost
   cannot be revoked through the API.
 - A route to issue credentials for log metadata, whether they expire, and an audit of
-  reads. The query itself, its references and any other telemetry come with the
-  investigation API ([#19](https://github.com/JNLei/observer/issues/19)).
+  reads. Beyond the draft above, the query itself, its references and any other telemetry
+  come with the investigation API ([#19](https://github.com/JNLei/observer/issues/19)).
 - Audit of upgrades, of issuing, rotating and revoking ordinary credentials, and
   of refused requests, including refused uses of a task.
 - Linking a replacement credential to its original. Only their shared service
@@ -200,7 +218,7 @@ Storage engines stay with G2 ([ADR-025](ADR-025-g2-engine-decision.md)).
 `backend/observe/tests/bootstrap.rs`, `principals.rs`, `authorization.rs`,
 `discovery.rs`, `service_accounts.rs`, `rotation.rs`, `commit_order.rs`,
 `grant_changes.rs`, `policy_api.rs`, `agents.rs`, `agent_tasks.rs`, `lifecycle.rs`,
-`members.rs`, `log_metadata.rs` and `acceptance.rs`. The owner has accepted TEST-053, and TEST-005 for the local M3
+`members.rs`, `log_metadata.rs`, `log_query.rs` and `acceptance.rs`. The owner has accepted TEST-053, and TEST-005 for the local M3
 scope: a human, a service account and an agent reading their tenant's status. TEST-006 is
-not complete: it needs authorized telemetry queries and reference fetches;
+not complete: the draft query and fetch have only met a fake backend;
 see [what the acceptance flow shows](../implementation/otlp-intake.md#m3-acceptance-flow).

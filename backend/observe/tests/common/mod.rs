@@ -756,11 +756,17 @@ pub fn spawn_serve(dir: &Path, port: u16, stderr: Option<&Path>) -> ChildGuard {
 /// [`free_port`] plus [`spawn_serve`], the port is never released in between,
 /// so a server started by a parallel test cannot take it.
 pub fn serve_any_port(dir: &Path) -> (u16, ChildGuard) {
+    serve_with(dir, &[])
+}
+
+/// [`serve_any_port`] with more of its environment set.
+pub fn serve_with(dir: &Path, env: &[(&str, &Path)]) -> (u16, ChildGuard) {
     let mut child = ChildGuard(
         std::process::Command::new(env!("CARGO_BIN_EXE_observer-observe"))
             .arg("serve")
             .arg(dir)
             .env("OBSERVE_LISTEN", "127.0.0.1:0")
+            .envs(env.iter().copied())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
             .spawn()

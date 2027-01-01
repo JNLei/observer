@@ -38,12 +38,14 @@ pub mod capture;
 mod clock;
 pub mod consumer;
 pub mod ingest;
+mod log_read;
 pub mod otlp;
 pub mod otlp_json;
 pub mod status;
 pub mod stored;
 
 use std::fmt;
+use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub use authority::{
@@ -193,6 +195,12 @@ pub struct Config {
     /// benchmark fixtures, which use seed-derived timestamps rather than wall
     /// clock. Production default keeps the realtime window.
     pub span_window_ns: Option<u64>,
+    /// Unix socket of the private backend for the draft reads of log metadata, in a
+    /// directory that only the operator can enter. `None`, the default: there are no such
+    /// routes.
+    pub log_read_socket: Option<PathBuf>,
+    /// How long a reference from such a query can be fetched.
+    pub log_reference_ttl: Duration,
 }
 
 impl Config {
@@ -245,6 +253,8 @@ impl Default for Config {
             admission_tenant_bytes: 32 * 1024 * 1024,
             body_timeout: Duration::from_secs(2),
             span_window_ns: Some(48 * 3_600 * 1_000_000_000),
+            log_read_socket: None,
+            log_reference_ttl: Duration::from_secs(300),
         }
     }
 }

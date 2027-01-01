@@ -135,6 +135,8 @@ fn run() -> Result<()> {
     if sink_spans.is_some() {
         cfg.spans_sink_visibility = sink_visibility("OBSERVE_SINK_SPANS_VISIBILITY")?;
     }
+    // Opt-in draft reads of log metadata from a private backend (#86). Absent -> no routes.
+    cfg.log_read_socket = env::var_os("OBSERVE_LOG_READ_SOCKET").map(PathBuf::from);
     let app = Arc::new(ingest::App::open(&dir, cfg.clone())?);
     let runtime = build_runtime(&cfg)?;
 

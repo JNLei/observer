@@ -504,6 +504,8 @@ fn intake_json(cfg: &Config) -> Value {
         admission_tenant_bytes,
         body_timeout,
         span_window_ns,
+        log_read_socket,
+        log_reference_ttl,
     } = cfg;
     json!({
         "limits": {
@@ -530,6 +532,8 @@ fn intake_json(cfg: &Config) -> Value {
         "admission_tenant_bytes": admission_tenant_bytes,
         "body_timeout_ms": ms(*body_timeout),
         "span_window_ns": span_window_ns,
+        "log_read_socket": log_read_socket,
+        "log_reference_ttl_ms": ms(*log_reference_ttl),
     })
 }
 
