@@ -2,9 +2,10 @@
 """Start the acktrace bbolt-trial build, send a fixed warm-up and one target
 write, and record what check.py needs. Linux only, synthetic data only.
 
-    drive.py rehearsal BINARY DIR    without a tracer
-    drive.py trace     BINARY DIR    under strace; allowed once
+    drive.py rehearsal BINARY DIR [logs|spans]    without a tracer
+    drive.py trace     BINARY DIR [logs|spans]    under strace; allowed once
 
+The signal, logs unless given, is that of the warm-up and of the target.
 DIR must not exist. A trace run first creates ../LIVE_TRACE_ATTEMPTED beside
 DIR and refuses to run if it is there, so a failed attempt cannot be repeated.
 """
@@ -28,6 +29,7 @@ TENANT = "acktrace-tenant"
 # The fixed warm-up: (tenant, payload bytes). The first write grows the file and
 # leaves free pages, so the target write does not have to.
 WARMUP = [("acktrace-pad", 150 * 1024), (TENANT, 64), (TENANT, 64), (TENANT, 64)]
+SIGNALS = ("logs", "spans")
 
 
 class UnixConnection(http.client.HTTPConnection):
@@ -51,7 +53,7 @@ def request(sock, method, route, body=None):
         connection.close()
 
 
-def write_body(tenant, batch, number, payload):
+def write_body(tenant, batch, number, payload, kind="logs"):
     text = lambda data: base64.b64encode(data).decode()
     row = {
         "id": f"row-{batch}",
@@ -60,7 +62,7 @@ def write_body(tenant, batch, number, payload):
         "promoted": text(b"synthetic"),
         "payload": text(payload),
     }
-    return {"tenant": tenant, "signal": "logs", "batch": batch, "rows": [row]}
+    return {"tenant": tenant, "signal": kind, "batch": batch, "rows": [row]}
 
 
 def filesystem(path):
@@ -124,7 +126,7 @@ def run(mode, binary, directory, receipt, running):
     receipt["warmup_writes"] = len(WARMUP)
     for number, (tenant, size) in enumerate(WARMUP):
         status, body = request(sock, "POST", "/write",
-                               write_body(tenant, f"warmup-{number}", number, b"x" * size))
+                               write_body(tenant, f"warmup-{number}", number, b"x" * size, receipt["signal"]))
         assert (status, body) == (200, '{"replayed":false}\n'), f"warm-up write {number}: {status}"
     time.sleep(0.5)
 
@@ -137,7 +139,8 @@ def run(mode, binary, directory, receipt, running):
     receipt["db_before"], receipt["db_fds_before"] = database(db, pid)
     receipt["batch"] = "ackbatch-" + secrets.token_hex(16)
     receipt["target_status"], receipt["target_body"] = request(
-        sock, "POST", "/write", write_body(TENANT, receipt["batch"], len(WARMUP), b"synthetic target"))
+        sock, "POST", "/write",
+        write_body(TENANT, receipt["batch"], len(WARMUP), b"synthetic target", receipt["signal"]))
     time.sleep(0.5)
     receipt["db_after"], receipt["db_fds_after"] = database(db, pid)
 
@@ -145,10 +148,18 @@ def run(mode, binary, directory, receipt, running):
     receipt["server_exit"] = process.wait(timeout=60)
 
 
-def main():
-    if len(sys.argv) != 4 or sys.argv[1] not in ("rehearsal", "trace"):
+def arguments(argv):
+    """(mode, binary, directory, signal) of a command line, or exit with the usage."""
+    if len(argv) not in (4, 5) or argv[1] not in ("rehearsal", "trace"):
         sys.exit(__doc__)
-    mode, binary, directory = sys.argv[1], os.path.abspath(sys.argv[2]), os.path.realpath(sys.argv[3])
+    kind = argv[4] if len(argv) == 5 else "logs"
+    if kind not in SIGNALS:
+        sys.exit(__doc__)
+    return argv[1], os.path.abspath(argv[2]), os.path.realpath(argv[3]), kind
+
+
+def main():
+    mode, binary, directory, chosen = arguments(sys.argv)
     home = os.path.realpath(os.environ["HOME"])
     assert os.path.commonpath([home, directory]) == home, "DIR must be under the home directory"
     os.umask(0o077)
@@ -156,6 +167,7 @@ def main():
     kind, point, options = filesystem(directory)
     receipt = {
         "mode": mode,
+        "signal": chosen,
         "page_size": os.sysconf("SC_PAGE_SIZE"),
         "filesystem": kind,
         "mount_point": point,
