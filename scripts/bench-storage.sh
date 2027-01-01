@@ -7,13 +7,17 @@
 # Observer-to-store recovery cases with the same pins. With --retrieval, run only
 # the time, trace, record chain (TEST-011 surrogate) on the pins already present:
 # it downloads nothing, and a store without its pin is NOT RUN and fails the run.
+# With --log-reads, run only the draft log reads of observe over Loki, then over
+# ClickHouse, with seeded synthetic logs, no download and no connection but to
+# loopback. Both pins must be there, on macOS arm64. It starts no agent.
 set -eu
 
 case "${1:-}" in
     '') mode=storage ;;
     --recovery) mode=storage-recovery ;;
     --retrieval) mode=storage-retrieval ;;
-    *) printf 'usage: %s [--recovery|--retrieval]\n' "$0" >&2; exit 2 ;;
+    --log-reads) mode=storage-log-reads ;;
+    *) printf 'usage: %s [--recovery|--retrieval|--log-reads]\n' "$0" >&2; exit 2 ;;
 esac
 [ "$#" -le 1 ] || exit 2
 
@@ -21,6 +25,61 @@ ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$ROOT"
 export CARGO_TARGET_DIR="$ROOT/target"
 mkdir -p benchmarks/ingest/bin benchmarks/ingest/results
+
+# Whether the file $1 is the one the fetch installed, which it pins as $2.
+# Compare before running it.
+pinned() {
+    pin=$(sed -n "s/^$2 = \"\([0-9a-f]*\)\"\$/\1/p" benchmarks/ingest/otlp/fetch_tools.py)
+    actual=$(shasum -a 256 "$1" | cut -d ' ' -f 1)
+    if [ -z "$pin" ] || [ "$actual" != "$pin" ]; then
+        printf '%s digest mismatch: %s\n' "$1" "$actual" >&2
+        exit 1
+    fi
+}
+
+if [ "$mode" = storage-log-reads ]; then
+    if [ "$(uname -s)-$(uname -m)" != Darwin-arm64 ]; then
+        printf 'NOT RUN: the stores are pinned for macOS arm64 only\n' >&2
+        exit 1
+    fi
+    bin=benchmarks/ingest/bin
+    for store in loki clickhouse; do
+        if [ ! -x "$bin/$store" ]; then
+            printf 'NOT RUN: pinned binary %s is absent\n' "$bin/$store" >&2
+            exit 1
+        fi
+    done
+    pinned "$bin/loki" LOKI_EXEC_SHA256
+    pinned "$bin/clickhouse" CLICKHOUSE_EXEC_SHA256
+    cargo build --release --locked -p storage-bench -p observer-observe
+    result_dir=$(mktemp -d "$ROOT/benchmarks/ingest/results/$mode.XXXXXX")
+    printf 'commit %s\n' "$(git describe --always --dirty --abbrev=40 --exclude '*')"
+    shasum -a 256 "$bin/loki" "$bin/clickhouse" target/release/storage-bench \
+        target/release/observer-observe | tee "$result_dir/binaries.sha256"
+    status=0
+    # One after the other, each with a new authority and a new, empty store.
+    for store in loki clickhouse; do
+        set -- --store "$store" --bin "$bin/$store" --log-reads target/release/observer-observe
+        if [ "$store" = loki ]; then
+            set -- "$@" --config benchmarks/storage/loki.yaml
+        fi
+        /usr/bin/sandbox-exec -p '(version 1)(allow default)(deny network-outbound (remote ip))(allow network-outbound (remote ip "localhost:*"))' \
+            target/release/storage-bench "$@" --out "$result_dir/$store.json" || status=1
+    done
+    [ "$status" = 0 ] || exit 1
+    # Both reports hold what was asked and answered. They must not differ there.
+    python3 -I - "$result_dir/loki.json" "$result_dir/clickhouse.json" <<'PY'
+import json
+import sys
+
+loki, clickhouse = (json.load(open(path)) for path in sys.argv[1:])
+for key in ("results", "refusals", "relabelling_control", "observe_sha256"):
+    if loki[key] != clickhouse[key]:
+        raise SystemExit(f"the stores differ in {key}")
+print(f"the stores agree: {len(loki['results'])} queries, {len(loki['refusals'])} refusals")
+PY
+    exit 0
+fi
 
 fetch() {
     if [ "$mode" != storage-retrieval ]; then

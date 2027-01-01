@@ -13,7 +13,7 @@ use observer_observe::authority::{Authority, Capture, Key};
 use observer_observe::{build_runtime, ingest::App, Config};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{symlink, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
@@ -419,7 +419,21 @@ fn off_by_default() {
     assert_eq!(f.fake.asked(), 0);
 }
 
-/// The backend can only be a socket in a directory that nobody else can enter.
+/// What can be in the socket's place, made at the first path. Where it can, it leads to the
+/// socket at the second.
+type Odd = (&'static str, fn(&Path, &Path));
+const ODD: [Odd; 5] = [
+    ("link", |node, real| symlink(real, node).unwrap()),
+    ("dangling", |node, _| symlink("nowhere", node).unwrap()),
+    ("second", |node, real| {
+        std::fs::hard_link(real, node).unwrap()
+    }),
+    ("file", |node, _| std::fs::write(node, "").unwrap()),
+    ("directory", |node, _| std::fs::create_dir(node).unwrap()),
+];
+
+/// The backend can only be a socket, itself and not a link to one, in a directory that
+/// nobody else can enter. Another owner takes root, so `log_read.rs` tests that.
 #[test]
 fn only_a_private_socket_is_accepted() {
     let root = TempDir::new();
@@ -429,7 +443,27 @@ fn only_a_private_socket_is_accepted() {
     std::fs::create_dir(&open).unwrap();
     std::fs::set_permissions(&open, PermissionsExt::from_mode(0o710)).unwrap();
     let link = root.0.join("link");
-    std::os::unix::fs::symlink(&root.0, &link).unwrap();
+    symlink(&root.0, &link).unwrap();
+    let real = root.0.join("real.sock");
+    let _listener = UnixListener::bind(&real).unwrap();
+    let refused = |socket: &Path| {
+        let mut child = ChildGuard(
+            std::process::Command::new(env!("CARGO_BIN_EXE_observer-observe"))
+                .arg("serve")
+                .arg(&dir)
+                .env("OBSERVE_LISTEN", "127.0.0.1:0")
+                .env(SOCKET, socket)
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        // Its first line, or the end because it has exited.
+        let mut said = String::new();
+        let stdout = child.0.stdout.take().unwrap();
+        BufReader::new(stdout).read_line(&mut said).unwrap();
+        assert_eq!(said, "", "{socket:?}");
+        assert!(!child.0.wait().unwrap().success(), "{socket:?}");
+    };
     for socket in [
         PathBuf::new(),
         "b.sock".into(),
@@ -441,15 +475,15 @@ fn only_a_private_socket_is_accepted() {
         root.0.join("missing/b.sock"),
         root.0.join("long".repeat(30)),
     ] {
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_observer-observe"))
-            .arg("serve")
-            .arg(&dir)
-            .env("OBSERVE_LISTEN", "127.0.0.1:0")
-            .env(SOCKET, &socket)
-            .output()
+        refused(&socket);
+    }
+    for (what, make) in ODD {
+        let node = root.0.join(format!("odd-{what}"));
+        make(&node, &real);
+        refused(&node);
+        std::fs::remove_file(&node)
+            .or_else(|_| std::fs::remove_dir(&node))
             .unwrap();
-        assert!(!out.status.success(), "{socket:?}");
-        assert!(out.stdout.is_empty(), "{socket:?}");
     }
     // It need not exist yet.
     serve_with(&dir, &[(SOCKET, &root.0.join("b.sock"))]);
@@ -464,6 +498,25 @@ fn only_a_private_socket_is_accepted() {
     assert_eq!(f.fake.asked(), 0);
     mode(0o700);
     assert_eq!(f.logs(&reader.token), Vec::<Value>::new());
+
+    // Nor is anything that takes the socket's place, even where it leads to the same
+    // backend, which would answer.
+    f.fake.store(vec![row("alpha", 1, T, 9)]);
+    let reference = f.reference(&reader.token);
+    let real = parent.join("real.sock");
+    std::fs::rename(&f.fake.socket, &real).unwrap();
+    f.fake.asked();
+    for (what, make) in ODD {
+        make(&f.fake.socket, &real);
+        is_unavailable(&f.query(&reader.token, window(T, HOUR, 1)));
+        is_unavailable(&f.fetch(&reader.token, &reference));
+        assert_eq!(f.fake.asked(), 0, "{what}");
+        std::fs::remove_file(&f.fake.socket)
+            .or_else(|_| std::fs::remove_dir(&f.fake.socket))
+            .unwrap();
+    }
+    std::fs::rename(&real, &f.fake.socket).unwrap();
+    assert_eq!(f.fetch(&reader.token, &reference).status, 200);
 }
 
 // ---------------------------------------------------------------------------

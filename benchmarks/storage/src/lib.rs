@@ -2,7 +2,8 @@
 //! adapter must pass, a Loki logs adapter, a ClickHouse logs and spans adapter
 //! and a VictoriaTraces spans adapter, an exploratory bbolt logs and spans arm,
 //! and the unscored OpenObserve peer run. It informs the owner's G2 storage engine
-//! decision and selects nothing. Not part of the product backend.
+//! decision and selects nothing. Not part of the product backend. [`log_reads`] is the
+//! private backend of `observe`'s draft log reads, for its synthetic trial only.
 
 pub mod bbolt;
 pub mod bbolt_proofs;
@@ -15,6 +16,7 @@ pub mod controls;
 pub mod harness;
 pub mod layout;
 pub mod layout_data;
+pub mod log_reads;
 pub mod loki;
 #[cfg(test)]
 mod memory;

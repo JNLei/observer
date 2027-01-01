@@ -29,6 +29,8 @@ ARCHIVES = {
 COLLECTOR_EXEC = {
     ("darwin", "arm64"): "b19bcb7c192c77126ba530fed7bf361183d125b8a9decdec265cbb68b856cc2b",
 }
+# The same for Loki, pinned for macOS arm64 only.
+LOKI_EXEC_SHA256 = "93a42457a30a682cecc9e6d1bd94b6abe81eb1d176b795791c6a2d811136f597"
 # ClickHouse ships a bare executable, pinned for macOS arm64 only. The digest is
 # the one in GitHub's release metadata for the asset.
 CLICKHOUSE_VERSION = "26.12.7.8"
@@ -200,7 +202,8 @@ if __name__ == "__main__":
     base = "https://github.com"
     if args.only in (None, "loki"):
         member = f"loki-{system}-{machine}"
-        install("loki", f"{base}/grafana/loki/releases/download/v3.7.10/{member}.zip", member, loki)
+        install("loki", f"{base}/grafana/loki/releases/download/v3.7.10/{member}.zip", member, loki,
+                LOKI_EXEC_SHA256 if (system, machine) == ("darwin", "arm64") else None)
     if args.only in (None, "collector"):
         asset = f"otelcol-contrib_0.165.0_{system}_{machine}.tar.gz"
         install("otelcol-contrib", f"{base}/open-telemetry/opentelemetry-collector-releases/releases/download/v0.165.0/{asset}",
