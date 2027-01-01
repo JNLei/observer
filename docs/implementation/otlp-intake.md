@@ -1134,9 +1134,9 @@ itself, and there is no sign-in.
 
 ## Reading log metadata: authority only (M3 slice 11)
 
-**There is no query yet, and no route returns log data.** This is only the authority that
-a query will have to ask, tested with synthetic data. TEST-006 stays open until the real
-query and fetch path exists, and real data stays behind gate G6.
+This is only the authority that a query has to ask. By default no route returns log data.
+The one query is a [draft for a synthetic proof](#draft-query-of-log-metadata-synthetic-proof-only),
+switched off unless configured. TEST-006 stays open, and real data stays behind gate G6.
 
 The right covers **the event time and severity number of the tenant's own logs**. It does
 not cover bodies, attributes, names, spans, status or another tenant. Only a service
@@ -1260,6 +1260,83 @@ restore, `invalidate-log-readers`, `recover-owner`, `serve`, issue again.
 > server and follow the order above. A snapshot of a running virtual machine brings back a
 > running server: what it answers before it is stopped cannot be called back.
 
+## Draft query of log metadata (synthetic proof only)
+
+The owner approved this ahead of gate G2, for synthetic logs only
+([#86](https://github.com/JNLei/observer/issues/86),
+[#18](https://github.com/JNLei/observer/issues/18)). It is a **draft**: paths, fields and
+the backend's side may change or go. It selects no engine, and there is no backend for it
+yet, only the fake in `log_query.rs`.
+
+It is off by default, and then its paths are as unknown as any other. To switch it on, give
+`serve` the Unix socket of a backend:
+
+```
+$ OBSERVE_LOG_READ_SOCKET=/private/dir/backend.sock observer-observe serve STATE_DIR
+```
+
+Only a [credential for log metadata](#reading-log-metadata-authority-only-m3-slice-11)
+reads, and only its own tenant's logs. Both requests are JSON, and a field that is not
+listed is refused.
+
+| `POST /api/v1/draft/log-metadata/…` | Request | Reply |
+| --- | --- | --- |
+| `query` | `{start_ns, end_ns, limit}`: `start_ns ≤ time < end_ns`, at most an hour, 1 to 100 logs | `{logs: [{reference, time_ns, severity}], truncated, withheld}`, by time |
+| `fetch` | `{reference}` | `{log: {reference, time_ns, severity}}` |
+
+- **`time_ns`** is an integer beyond what a double holds exactly. `severity` is the OTLP
+  severity number, 0 if the log has none.
+- **`truncated`** means that more logs matched. There is no cursor: ask for a shorter
+  window. **`withheld`** means that logs were left out because what is stored for them is
+  ambiguous. Neither says anything about logs that have not reached the store.
+- **A reference** is random and says nothing. It works for the service account that got it,
+  so also after a rotation, for five minutes, until a restart, and while the log is exactly
+  as it was. A service account holds 1000; its oldest give way. At most 64 accounts hold
+  any; another one's query gets `503` until some have expired.
+- **`404`** is the same for a reference that was made up, belongs to somebody else, has
+  expired or was displaced, and for a log that was deleted, changed or became ambiguous.
+  Replies are alike in status, body and all headers but `Date`. Timing was not compared,
+  and does differ: only a live reference of one's own causes a read.
+- **Access** is decided before the request body is read, again right before the backend is
+  asked, and with the release of the finished reply, `404` included. If it ended, the reply
+  is `401` or `403`, and no reference is made.
+- **`503`** is all that a caller learns if the backend is down, slow (two seconds in all),
+  refuses, or sends more than 64 KiB or anything outside the contract below. It is never
+  an empty reply. `stderr` says which, without content. The same goes for one read too
+  many: four run at once, two for one tenant. Intake and status do not use the backend.
+
+**The backend** gets two requests, at `/draft/v1/logs/range` with
+`{tenant, start_ns, end_ns, limit}` and at `/draft/v1/logs/record` with
+`{tenant, id, time_ns}`. It answers both with `200`, `application/json` and
+`{tenant, rows: [{tenant, id, time_ns, severity, version}], truncated, withheld}`. The
+outer `tenant` repeats the request's. That of a row is **the one stored with the log**,
+`id` its [record id](#capture-and-redaction-metadata-only-default), `version` a SHA-256
+in hex of everything stored about it. Rows come by time, then id in byte order, no id
+twice. A log with more than one version is left out and sets `withheld`. Ids, versions and
+tenants are not passed on.
+
+**What keeps tenants apart, and what does not**
+
+- **The backend must be private.** It serves every tenant without asking who calls. So it
+  is a Unix socket, never a TCP port, and its directory must belong to the user of `serve`
+  with no rights for others, checked at the start and before each read. Redirects are
+  errors, and no proxy setting is read. This keeps out other users, and anybody who has
+  only the server's URL and a token. **It does not keep out a process of the same user**,
+  which could also read the authority itself. So run an agent as another user or in a
+  sandbox without the socket and `STATE_DIR`.
+- **Wrong tenants are refused only as far as the backend is honest.** A reply that names
+  another tenant, in any row, is refused whole. A backend that labels another tenant's log
+  with the name it was asked for cannot be caught here. Each backend needs its own test.
+- **The tenant is named by its name**, because that is what
+  [`OBSERVE_STAMP_IDENTITY`](#sink-consumer-p1-i3b) stores with a log. Names are unique in
+  the authority's database, and nothing renames or deletes a tenant. That holds within one
+  authority only. After restoring an older authority or creating a new one, a new tenant
+  can get the name of a lost one, **and would read its logs**. So never use a store with
+  an authority other than the one it was filled under.
+
+**Not covered:** any real store, whether ending an exchange also ends the work in the
+backend, an audit of reads, and expiry of the credentials.
+
 ## Revocation
 
 `revoke` sets `revoked_ns` (never deletes, idempotent: a retried revoke never
@@ -1362,6 +1439,10 @@ host fault injection, disk fill, real data or untrusted network exposure.
   stale and repeated requests, audit records and their atomicity, tokens in no file or
   output, access lost while status is read (needs `failpoints`; also a unit test in
   `authority.rs`), and the upgrade from format 9.
+- `log_query.rs` — the draft query of log metadata against a fake backend: off by default,
+  a private socket only, two tenants with the same record id, everybody who may not read,
+  malformed requests, unusable references, access lost before and during a read, every
+  failure of the backend beside working intake, and the bounds.
 - `log_metadata.rs` — the authority over log metadata, without a query: the three steps
   and what is refused before each, the single use, every right that issuing needs, no
   revival after withdrawal, restart or recovery, rotation, access lost at each decision of
@@ -1432,7 +1513,7 @@ TEST-053, and TEST-005 for the local M3 scope, which is reading a tenant's statu
 | --- | --- | --- |
 | TEST-053, first authority from clean storage | `init` on nothing; a wrong ticket is refused; one owner per ticket, also after a restart; recovery beside a running server ends the old token and every task, and keeps tenants, accounts and rights | Expiry, the audit, races, crashes and repeated `init` are in `bootstrap.rs` and unit tests, which also use the database. A reboot was not tested, and the audit can only be read with `sqlite3` |
 | TEST-005, same authorization for each kind of principal | **Accepted for the local M3 scope.** A human (a member), a service account and an agent with a task are each refused and allowed alike to read their tenant's status. Each does only what it was granted, and the owner can neither ingest nor read status. A revoked member and a disabled agent or service account can do nothing more, also after a restart and recovery | Outside that scope: status is the only action they share, and there are no environments. The owner can use a member's token, so the flow does not tell humans apart. Rights withdrawn from the owner or an agent, and a disabled owner, are tested only by editing the database |
-| TEST-006, tenant isolation | Status shows a member, a service account and a task only their own tenant: another tenant's logs and spans, sent under the same service name, change nothing in it. Naming a tenant in a query string or `X-Scope-OrgID` gets `400` on status and intake and stores nothing. For the owner, a tenant without the opt-in, and another tenant's account, credential, agent, task or member, get the same `404` as one that does not exist. For reading and changing grants, so does an id of another kind. A member, service account or task gets the same `403` there for its own, foreign and missing ids | **Not complete.** There is no authorized telemetry query and no reference to fetch yet, so neither they nor hiding what exists from them can be tested. No principal but the owner can address another tenant. Replies are compared by status, body and all headers but `Date`, not by timing |
+| TEST-006, tenant isolation | Status shows a member, a service account and a task only their own tenant: another tenant's logs and spans, sent under the same service name, change nothing in it. Naming a tenant in a query string or `X-Scope-OrgID` gets `400` on status and intake and stores nothing. For the owner, a tenant without the opt-in, and another tenant's account, credential, agent, task or member, get the same `404` as one that does not exist. For reading and changing grants, so does an id of another kind. A member, service account or task gets the same `403` there for its own, foreign and missing ids | **Not complete.** The only telemetry query and reference fetch are a [draft](#draft-query-of-log-metadata-synthetic-proof-only), tested in `log_query.rs` against a fake backend and not part of this flow. No principal but the owner can address another tenant. Replies are compared by status, body and all headers but `Date`, not by timing |
 
 **No public way yet** to enable or delete a principal, disable the owner, list credentials or tasks, withdraw an operator opt-in, let anyone but its issuer end a
 task, let a member replace its own token, issue a credential that reads log metadata, or read the audit other than with `sqlite3`. Credentials are still issued and

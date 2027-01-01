@@ -86,7 +86,9 @@ All engine answers are unanswered.
 ## Consequences while open
 
 - P2 no longer waits for a metrics decision; its other exits are unchanged.
-- No production store dependency is adopted and `backend/observe` is unchanged.
+- No production store dependency is adopted. `backend/observe` gains only a draft read
+  path, off by default and without an engine, for a synthetic proof
+  ([ADR-026](ADR-026-m3-local-authority.md#amendment-draft-query-for-a-synthetic-proof)).
 - M3 authorization remains a prerequisite for production integration.
 - TEST-038 is open. It is no longer a P2 exit: it is a P6 exit (owner approval
   e1814, [ADR-024](ADR-024-p1-exit-criteria.md#amendment-test-038-moves-to-p6));

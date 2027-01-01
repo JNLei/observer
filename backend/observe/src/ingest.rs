@@ -11,6 +11,7 @@ use crate::{
         PrincipalKind,
     },
     capture::{self, RedactionConfig},
+    log_read::LogReads,
     otlp::{self, Limits},
     stored::{self, CaptureStatus, StoredBatch},
     Config, Error, Result,
@@ -106,6 +107,8 @@ pub struct App {
     logs_sink_visibility: crate::VisibilityContract,
     spans_sink_visibility: crate::VisibilityContract,
     decoders: Arc<Semaphore>,
+    /// The draft reads of log metadata, if switched on. Intake never waits for them.
+    log_reads: Option<LogReads>,
     cfg: Config,
 }
 
@@ -128,6 +131,10 @@ impl App {
         spans_failpoint: Option<observer_ingest_log::failpoint::FailpointConfig>,
     ) -> Result<Self> {
         crate::authority::check_readers_invalidated(dir)?;
+        let log_reads = match &cfg.log_read_socket {
+            Some(socket) => Some(LogReads::new(socket, cfg.log_reference_ttl)?),
+            None => None,
+        };
         let authority = Arc::new(crate::authority::Authority::open(dir, false)?);
         // Before the logs: a newer authority is refused without touching them,
         // and the classifier below needs the current format.
@@ -195,6 +202,7 @@ impl App {
             logs_sink_visibility: cfg.logs_sink_visibility,
             spans_sink_visibility: cfg.spans_sink_visibility,
             decoders: Arc::new(Semaphore::new(cfg.max_decoders.max(1))),
+            log_reads,
             cfg,
         };
         // A crash between revoke and hold leaves already-committed batches
@@ -220,6 +228,16 @@ impl App {
     /// Status-snapshot concurrency semaphore (bounded, per-request permit).
     pub(crate) fn status_permits(&self) -> &Arc<Semaphore> {
         &self.status
+    }
+
+    pub(crate) fn log_reads(&self) -> Option<&LogReads> {
+        self.log_reads.as_ref()
+    }
+
+    /// Test observability: how many references to logs are held.
+    #[doc(hidden)]
+    pub fn log_references(&self) -> usize {
+        self.log_reads().map_or(0, LogReads::held)
     }
 
     /// Per-signal sink visibility contract for `GET /v1/status`.

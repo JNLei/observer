@@ -1,7 +1,7 @@
 //! The authority over log metadata (M3, ADR-026): the operator's opt-in, the grant, the
 //! credentials that read and do nothing else, what ends them, the decisions around a read
-//! and its release, the offline step after a restore, and the upgrade from format 10. No
-//! query exists yet, so a string stands in for a result. Synthetic data only.
+//! and its release, the offline step after a restore, and the upgrade from format 10. A
+//! string stands in for a result; the draft query is in `log_query.rs`. Synthetic data only.
 //!
 //! The server under test is another process. Issuing and reading have no route, so the
 //! tests do them on the same database from here.
