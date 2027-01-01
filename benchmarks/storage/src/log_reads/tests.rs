@@ -259,6 +259,15 @@ async fn the_trial_holds_over_the_reference_adapter() {
     LocalSet::new().run_until(steps).await;
 }
 
+/// What the trial reports as listening, where it can run.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_listening_process_is_noticed() {
+    let _listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let found = listeners(std::process::id()).unwrap();
+    assert!(found.iter().any(|address| address == "127.0.0.1"));
+}
+
 /// A trial's directories are new and this user's alone, and so is the socket. A reader
 /// starts in no other kind of directory and replaces nothing.
 #[tokio::test]

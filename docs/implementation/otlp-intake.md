@@ -1265,8 +1265,8 @@ restore, `invalidate-log-readers`, `recover-owner`, `serve`, issue again.
 The owner approved this ahead of gate G2, for synthetic logs only
 ([#86](https://github.com/JNLei/observer/issues/86),
 [#18](https://github.com/JNLei/observer/issues/18)). It is a **draft**: paths, fields and
-the backend's side may change or go. It selects no engine, and there is no backend for it
-yet, only the fake in `log_query.rs`.
+the backend's side may change or go. It selects no engine. The only backends are the fake
+in `log_query.rs` and the [trial over two pinned stores](p2-synthetic-log-swap.md).
 
 It is off by default, and then its paths are as unknown as any other. To switch it on, give
 `serve` the Unix socket of a backend:
@@ -1319,7 +1319,10 @@ tenants are not passed on.
 
 - **The backend must be private.** It serves every tenant without asking who calls. So it
   is a Unix socket, never a TCP port, and its directory must belong to the user of `serve`
-  with no rights for others, checked at the start and before each read. Redirects are
+  with no rights for others. At the path itself there must be a socket of that user: no
+  link, no other file, no second name for it. Both are checked at the start, when it may
+  still be missing, and before each read, when it may not. Nothing is sent before the
+  system says that the process listening there is that user's too. Redirects are
   errors, and no proxy setting is read. This keeps out other users, and anybody who has
   only the server's URL and a token. **It does not keep out a process of the same user**,
   which could also read the authority itself. So run an agent as another user or in a
@@ -1334,8 +1337,9 @@ tenants are not passed on.
   can get the name of a lost one, **and would read its logs**. So never use a store with
   an authority other than the one it was filled under.
 
-**Not covered:** any real store, whether ending an exchange also ends the work in the
-backend, an audit of reads, and expiry of the credentials.
+**Not covered:** whether ending an exchange also ends the work in a store, an audit of
+reads, and expiry of the credentials. Real stores only as far as
+[the trial](p2-synthetic-log-swap.md) goes.
 
 ## Revocation
 
@@ -1439,10 +1443,10 @@ host fault injection, disk fill, real data or untrusted network exposure.
   stale and repeated requests, audit records and their atomicity, tokens in no file or
   output, access lost while status is read (needs `failpoints`; also a unit test in
   `authority.rs`), and the upgrade from format 9.
-- `log_query.rs` — the draft query of log metadata against a fake backend: off by default,
-  a private socket only, two tenants with the same record id, everybody who may not read,
-  malformed requests, unusable references, access lost before and during a read, every
-  failure of the backend beside working intake, and the bounds.
+- `log_query.rs` — the draft query of log metadata against a fake backend: off by default, a
+  private socket only and nothing in its place, two tenants with the same record id,
+  everybody who may not read, malformed requests, unusable references, access lost before
+  and during a read, every failure of the backend beside working intake, and the bounds.
 - `log_metadata.rs` — the authority over log metadata, without a query: the three steps
   and what is refused before each, the single use, every right that issuing needs, no
   revival after withdrawal, restart or recovery, rotation, access lost at each decision of
@@ -1513,7 +1517,7 @@ TEST-053, and TEST-005 for the local M3 scope, which is reading a tenant's statu
 | --- | --- | --- |
 | TEST-053, first authority from clean storage | `init` on nothing; a wrong ticket is refused; one owner per ticket, also after a restart; recovery beside a running server ends the old token and every task, and keeps tenants, accounts and rights | Expiry, the audit, races, crashes and repeated `init` are in `bootstrap.rs` and unit tests, which also use the database. A reboot was not tested, and the audit can only be read with `sqlite3` |
 | TEST-005, same authorization for each kind of principal | **Accepted for the local M3 scope.** A human (a member), a service account and an agent with a task are each refused and allowed alike to read their tenant's status. Each does only what it was granted, and the owner can neither ingest nor read status. A revoked member and a disabled agent or service account can do nothing more, also after a restart and recovery | Outside that scope: status is the only action they share, and there are no environments. The owner can use a member's token, so the flow does not tell humans apart. Rights withdrawn from the owner or an agent, and a disabled owner, are tested only by editing the database |
-| TEST-006, tenant isolation | Status shows a member, a service account and a task only their own tenant: another tenant's logs and spans, sent under the same service name, change nothing in it. Naming a tenant in a query string or `X-Scope-OrgID` gets `400` on status and intake and stores nothing. For the owner, a tenant without the opt-in, and another tenant's account, credential, agent, task or member, get the same `404` as one that does not exist. For reading and changing grants, so does an id of another kind. A member, service account or task gets the same `403` there for its own, foreign and missing ids | **Not complete.** The only telemetry query and reference fetch are a [draft](#draft-query-of-log-metadata-synthetic-proof-only), tested in `log_query.rs` against a fake backend and not part of this flow. No principal but the owner can address another tenant. Replies are compared by status, body and all headers but `Date`, not by timing |
+| TEST-006, tenant isolation | Status shows a member, a service account and a task only their own tenant: another tenant's logs and spans, sent under the same service name, change nothing in it. Naming a tenant in a query string or `X-Scope-OrgID` gets `400` on status and intake and stores nothing. For the owner, a tenant without the opt-in, and another tenant's account, credential, agent, task or member, get the same `404` as one that does not exist. For reading and changing grants, so does an id of another kind. A member, service account or task gets the same `403` there for its own, foreign and missing ids | **Not complete.** The only telemetry query and reference fetch are a [draft](#draft-query-of-log-metadata-synthetic-proof-only), tested in `log_query.rs` against a fake backend and in a [trial](p2-synthetic-log-swap.md) with seeded logs, and not part of this flow. No principal but the owner can address another tenant. Replies are compared by status, body and all headers but `Date`, not by timing |
 
 **No public way yet** to enable or delete a principal, disable the owner, list credentials or tasks, withdraw an operator opt-in, let anyone but its issuer end a
 task, let a member replace its own token, issue a credential that reads log metadata, or read the audit other than with `sqlite3`. Credentials are still issued and

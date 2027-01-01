@@ -1,0 +1,202 @@
+{
+  "batches": 21,
+  "listening": {
+    "observe": [
+      "127.0.0.1"
+    ],
+    "store": [
+      "127.0.0.1"
+    ],
+    "trial": []
+  },
+  "observe_sha256": "dd0d85a998be28ab468876dd48d6fcd9fb371c34606b50c8564b38ef9387fa44",
+  "passed": true,
+  "refusals": [
+    {
+      "case": "crowd",
+      "refusal": "TooMany"
+    },
+    {
+      "case": "misfiled",
+      "refusal": "ForeignTenant"
+    },
+    {
+      "case": "1 ms limit",
+      "refusal": "StoreLimit"
+    },
+    {
+      "case": "dropped filter, query of alpha",
+      "refusal": "ForeignTenant"
+    },
+    {
+      "case": "dropped filter, fetch of alpha",
+      "refusal": "ForeignTenant"
+    },
+    {
+      "case": "dropped filter, query of bravo",
+      "refusal": "ForeignTenant"
+    },
+    {
+      "case": "dropped filter, fetch of bravo",
+      "refusal": "ForeignTenant"
+    },
+    {
+      "case": "stopped",
+      "refusal": "Store"
+    },
+    {
+      "case": "stopped, empty",
+      "refusal": "Store"
+    },
+    {
+      "case": "stopped, fetch",
+      "refusal": "Store"
+    }
+  ],
+  "relabelling_control": {
+    "answer": {
+      "logs": [
+        [
+          900000000000,
+          24
+        ]
+      ],
+      "truncated": false,
+      "withheld": true
+    },
+    "leaked_to": "alpha"
+  },
+  "results": [
+    {
+      "answer": {
+        "logs": [
+          [
+            600000000000,
+            5
+          ],
+          [
+            600000000000,
+            6
+          ],
+          [
+            660000000000,
+            7
+          ]
+        ],
+        "truncated": false,
+        "withheld": true
+      },
+      "hour": 0,
+      "limit": 100,
+      "tenant": "alpha"
+    },
+    {
+      "answer": {
+        "logs": [
+          [
+            600000000000,
+            17
+          ],
+          [
+            600000000000,
+            18
+          ],
+          [
+            660000000000,
+            19
+          ],
+          [
+            900000000000,
+            24
+          ]
+        ],
+        "truncated": false,
+        "withheld": true
+      },
+      "hour": 0,
+      "limit": 100,
+      "tenant": "bravo"
+    },
+    {
+      "answer": {
+        "logs": [
+          [
+            600000000000,
+            5
+          ]
+        ],
+        "truncated": true,
+        "withheld": false
+      },
+      "hour": 0,
+      "limit": 1,
+      "tenant": "alpha"
+    },
+    {
+      "answer": {
+        "logs": [
+          [
+            600000000000,
+            17
+          ],
+          [
+            600000000000,
+            18
+          ]
+        ],
+        "truncated": true,
+        "withheld": false
+      },
+      "hour": 0,
+      "limit": 2,
+      "tenant": "bravo"
+    },
+    {
+      "answer": {
+        "logs": [
+          [
+            6000000000000,
+            0
+          ]
+        ],
+        "truncated": false,
+        "withheld": true
+      },
+      "hour": 1,
+      "limit": 100,
+      "tenant": "alpha"
+    },
+    {
+      "answer": {
+        "logs": [],
+        "truncated": false,
+        "withheld": true
+      },
+      "hour": 1,
+      "limit": 100,
+      "tenant": "bravo"
+    },
+    {
+      "answer": {
+        "logs": [],
+        "truncated": false,
+        "withheld": false
+      },
+      "hour": 2,
+      "limit": 100,
+      "tenant": "alpha"
+    },
+    {
+      "answer": {
+        "logs": [],
+        "truncated": false,
+        "withheld": false
+      },
+      "hour": 2,
+      "limit": 100,
+      "tenant": "bravo"
+    }
+  ],
+  "store": "clickhouse",
+  "store_sha256": "dc713c366a0a25bd8681b4fba41ec4ab4bb5dadf1532e42523f972e326d10100"
+}

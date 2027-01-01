@@ -607,7 +607,7 @@ fn serve(binary: &Path, root: &Root) -> Result<(Process, SocketAddr)> {
 
 /// The TCP addresses a process listens on, all of which must be loopback. Every process of
 /// this user can connect to them.
-fn listeners(pid: u32) -> Result<Vec<String>> {
+pub(super) fn listeners(pid: u32) -> Result<Vec<String>> {
     let out = Command::new("/usr/sbin/lsof")
         .args([
             "-nP",
@@ -630,9 +630,9 @@ fn listeners(pid: u32) -> Result<Vec<String>> {
 }
 
 fn digest(path: &Path) -> Result<String> {
-    let bytes = std::fs::read(path)?;
-    let digest = Sha256::digest(bytes);
-    Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
+    let mut hash = Sha256::new();
+    std::io::copy(&mut File::open(path)?, &mut hash)?;
+    Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// One pinned store in a new `directory`, which the caller removes.
@@ -669,19 +669,20 @@ async fn run_store(
             let config = config.context("Loki needs its configuration")?;
             let mut server = LokiHarness::start(binary, config, &root.store()).await?;
             listening["store"] = json!(listeners(server.pid().context("loki")?)?);
+            listening["trial"] = json!(listeners(std::process::id())?);
             let adapter = Box::leak(Box::new(Loki::new(server.socket())));
             self::trial(adapter, &root, &operator, start, || server.kill()).await?
         }
         "clickhouse" => {
             let mut server = ClickHouseServer::start(binary, &root.store()).await?;
             listening["store"] = json!(listeners(server.pid().context("clickhouse")?)?);
+            // This process has the harness's relay, as long as the server is there.
+            listening["trial"] = json!(listeners(std::process::id())?);
             let adapter = Box::leak(Box::new(server.adapter()));
             self::trial(adapter, &root, &operator, start, || server.kill()).await?
         }
         other => bail!("no log reads over {other}"),
     };
-    // This process, with the harness's relay.
-    listening["trial"] = json!(listeners(std::process::id())?);
     for private in [root.path(), &root.authority(), &root.store()] {
         let mode = std::fs::symlink_metadata(private)?.mode();
         ensure!(mode & 0o077 == 0, "{} is not private", private.display());
