@@ -434,6 +434,11 @@ def check(trace, receipt):
     need(length and int(length.group(1)) == len(body), "extra or missing request bytes on the target socket")
     sent_request = json.loads(body)
     need(sent_request["batch"] == receipt["batch"] and len(sent_request["rows"]) == 1, "another request on the target socket")
+    # A receipt without the key is from the driver that only wrote logs (PR 82). A key that is there must be good.
+    expected, signal = receipt.get("signal", "logs"), sent_request.get("signal")
+    need(expected in ("logs", "spans"), "the receipt names no known signal")
+    need(signal in ("logs", "spans"), "the target request names no known signal")
+    need(signal == expected, "the target request's signal is not the receipt's")
     accepts = [c for c in calls if c.name in {"accept4", "accept"} and c.value is not None and c.value >= 0]
     mine = [c for c in accepts if c.ret_fds and c.ret_fds[0][1:] == ("socket", target)]
     need(len(mine) == 1 and mine[0].exit < reads[0].entry and mine[0].value == reads[0].fd,
@@ -544,6 +549,7 @@ def check(trace, receipt):
         return [call.entry + 1] if call.entry == call.exit else [call.entry + 1, call.exit + 1]
 
     return {
+        "signal": signal,
         "page_size": page_size,
         "database_fd": db_fd,
         "socket_fd": reads[0].fd,

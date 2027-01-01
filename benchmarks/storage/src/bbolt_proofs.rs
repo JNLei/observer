@@ -7,7 +7,7 @@
 //! says anything about host, power or disk failure, or about sync order.
 
 use crate::bbolt::{signal_name, Bbolt};
-use crate::bbolt_server::BboltServer;
+use crate::bbolt_server::{BboltServer, Ending};
 use crate::clickhouse_proofs::Proof;
 use crate::contract::{
     Adapter, BatchId, Call, Data, RecordId, Row, Signal, StoreError, StoredRow, TenantId, TraceId,
@@ -26,12 +26,14 @@ use std::future::Future;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::task::JoinSet;
-use tokio::time::{sleep, timeout, Instant};
+use tokio::time::{sleep, timeout, timeout_at, Instant};
 
 const KILLS: u32 = 30;
+/// For writers to end after the kill, which is longer than one call may take.
+const WRITER_WAIT: Duration = Duration::from_secs(15);
 /// For the load rounds, each of which reads every batch of every earlier one.
 const KILL_BUDGET: Duration = Duration::from_secs(600);
 /// For a whole [`proofs_only`] run.
@@ -78,6 +80,57 @@ impl Replay for Bbolt {
         rows: &[Row],
     ) -> Result<bool, StoreError> {
         self.write_reporting(call, batch, rows).await
+    }
+}
+
+/// What the load rounds need of the server, so that the ways a round stops can
+/// be run without a process.
+trait Loaded {
+    type Client: Replay + Send + Sync + 'static;
+    fn client(&self) -> Self::Client;
+    /// [`write_until_failure`], as something a task of its own can run.
+    fn writer(
+        client: Arc<Self::Client>,
+        stream: Stream,
+        from: u64,
+        tries: Log,
+    ) -> impl Future<Output = Result<()>> + Send + 'static;
+    /// [`BboltServer::end`].
+    fn end(&mut self) -> Ending;
+    /// The database file.
+    fn database(&self) -> PathBuf;
+    /// The offline check's row count.
+    fn check(&self) -> Result<u64>;
+    async fn spawn(&mut self) -> Result<()>;
+    fn writer_wait(&self) -> Duration {
+        WRITER_WAIT
+    }
+}
+
+impl Loaded for BboltServer {
+    type Client = Bbolt;
+    fn client(&self) -> Bbolt {
+        self.adapter()
+    }
+    fn writer(
+        client: Arc<Bbolt>,
+        stream: Stream,
+        from: u64,
+        tries: Log,
+    ) -> impl Future<Output = Result<()>> + Send + 'static {
+        write_until_failure(client, stream, from, tries)
+    }
+    fn end(&mut self) -> Ending {
+        BboltServer::end(self)
+    }
+    fn database(&self) -> PathBuf {
+        self.directory().join("db")
+    }
+    fn check(&self) -> Result<u64> {
+        BboltServer::check(self)
+    }
+    async fn spawn(&mut self) -> Result<()> {
+        BboltServer::spawn(self).await
     }
 }
 
@@ -151,13 +204,18 @@ impl Ledger {
         Ok(())
     }
 
+    /// Keep `database` as `<kill>.db` and record its hash.
+    fn snapshot(&self, database: &Path, kill: &str) -> Result<()> {
+        let kept = self.directory.join(format!("{kill}.db"));
+        let (bytes, sha256) = keep(database, &kept)?;
+        self.event(&json!({"event": "kept", "kill": kill, "bytes": bytes, "sha256": sha256}))
+    }
+
     /// Record a kill, copy the database before anything opens it again, then
     /// check it offline. Returns the rows the check counted.
-    fn preserve(&self, server: &BboltServer, pid: u32, kill: &str) -> Result<u64> {
+    fn preserve(&self, server: &impl Loaded, pid: u32, kill: &str) -> Result<u64> {
         self.event(&json!({"event": "killed", "kill": kill, "pid": pid, "signal": "SIGKILL"}))?;
-        let kept = self.directory.join(format!("{kill}.db"));
-        let (bytes, sha256) = keep(&server.directory().join("db"), &kept)?;
-        self.event(&json!({"event": "kept", "kill": kill, "bytes": bytes, "sha256": sha256}))?;
+        self.snapshot(&server.database(), kill)?;
         let rows = server
             .check()
             .with_context(|| format!("offline check after kill {kill}"))?;
@@ -492,73 +550,190 @@ async fn recover<A: Replay>(
     Ok(())
 }
 
+/// One writer's tries, noted as they are made so that stopping it loses none.
+type Log = Arc<Mutex<Tries>>;
+
+/// Write batches from `n` on until one is not acknowledged.
+async fn write_until_failure<A: Adapter>(
+    adapter: Arc<A>,
+    stream: Stream,
+    mut n: u64,
+    tries: Log,
+) -> Result<()> {
+    loop {
+        let (batch, rows) = stream.batch(n)?;
+        // Noted first: a writer stopped here may already have sent the batch.
+        let unanswered = Err(StoreError::Indeterminate("no reply seen".into()));
+        tries.lock().expect("tries").push((n, unanswered));
+        let written = adapter
+            .write(Call::new(&stream.tenant), &batch, &rows)
+            .await;
+        let failed = written.is_err();
+        if let Some(last) = tries.lock().expect("tries").last_mut() {
+            *last = (n, written);
+        }
+        if failed {
+            return Ok(());
+        }
+        n += 1;
+    }
+}
+
+/// Kill the process and account for every writer. Returns what became of the
+/// process, and everything that keeps the round from going on in the order seen.
+async fn stop_round(
+    server: &mut impl Loaded,
+    writers: &mut JoinSet<(usize, Result<()>)>,
+    streams: &[Stream],
+    logs: &[Log],
+) -> (Ending, Vec<String>) {
+    let named = |index: usize| {
+        let stream = &streams[index];
+        format!("writer {} {}", stream.owner, signal_name(stream.signal))
+    };
+    let mut wrong = Vec::new();
+    // A writer stops only when a write fails, which nothing has caused yet.
+    while let Some(done) = writers.try_join_next() {
+        wrong.push(match done {
+            Ok((index, Ok(()))) => match logs[index].lock().expect("tries").last() {
+                Some((n, Err(error))) => format!(
+                    "{} stopped before the kill at batch {n}: {error}",
+                    named(index)
+                ),
+                _ => format!("{} stopped before the kill", named(index)),
+            },
+            Ok((index, Err(error))) => {
+                format!("{} stopped before the kill: {error:#}", named(index))
+            }
+            Err(error) => format!("a writer stopped before the kill: {error}"),
+        });
+    }
+    let ending = server.end();
+    if !matches!(ending, Ending::Killed(_)) {
+        wrong.push(ending.to_string());
+    }
+    let deadline = Instant::now() + server.writer_wait();
+    loop {
+        match timeout_at(deadline, writers.join_next()).await {
+            Ok(None) => break,
+            Ok(Some(Ok((_, Ok(()))))) => {}
+            Ok(Some(Ok((index, Err(error))))) => {
+                wrong.push(format!("{}: {error:#}", named(index)));
+            }
+            Ok(Some(Err(error))) => wrong.push(format!("a writer did not finish: {error}")),
+            Err(_) => {
+                wrong.push("writers still ran after the kill and were stopped".into());
+                writers.shutdown().await;
+                break;
+            }
+        }
+    }
+    // One that failed just before the kill was not seen to stop, but may have
+    // an answer that no kill gives.
+    if wrong.is_empty() {
+        for (index, log) in logs.iter().enumerate() {
+            match log.lock().expect("tries").last() {
+                Some((_, Err(StoreError::Indeterminate(_) | StoreError::Unavailable(_)))) => {}
+                Some((n, Err(error))) => {
+                    wrong.push(format!("{} batch {n}: {error}", named(index)));
+                }
+                _ => wrong.push(format!("{} ended with no failed write", named(index))),
+            }
+        }
+    }
+    (ending, wrong)
+}
+
+/// Record a round that may not go on, and keep the database if nothing can be
+/// writing it. Nothing is checked, reopened or replayed, and no kill is counted.
+/// The error leads with why the round stopped; what else fails is added after.
+fn abandon(
+    ledger: &Ledger,
+    database: &Path,
+    name: &str,
+    why: &[String],
+    ending: &Ending,
+    replies: Json,
+) -> anyhow::Error {
+    let name = format!("{name}-abandoned");
+    let why = why.join("; ");
+    let mut said = format!("{name}: {why}");
+    let event = json!({
+        "event": "round_abandoned",
+        "kill": name,
+        "reason": why,
+        "store": ending.json(),
+        "streams": replies,
+    });
+    if let Err(error) = ledger.event(&event) {
+        said = format!("{said}; not recorded: {error:#}");
+    }
+    if ending.reaped() {
+        if let Err(error) = ledger.snapshot(database, &name) {
+            said = format!("{said}; database not kept: {error:#}");
+        }
+    }
+    anyhow!(said)
+}
+
 /// Four callers write, two tenants times two signals, and the process is killed
 /// at a different point each round. bbolt lets one transaction write at a time,
 /// so this is not evidence about parallel commits.
-async fn under_load(server: &mut BboltServer, tally: &mut Tally, ledger: &Ledger) -> Result<()> {
+async fn under_load<S: Loaded>(server: &mut S, tally: &mut Tally, ledger: &Ledger) -> Result<()> {
     let streams = Stream::all()?;
     let mut next = vec![1_u64; streams.len()];
     let started = Instant::now();
     while tally.kills < KILLS {
         ensure!(started.elapsed() < KILL_BUDGET, "the kill budget ran out");
-        let adapter = Arc::new(server.adapter());
+        let client = Arc::new(server.client());
+        let logs: Vec<Log> = streams.iter().map(|_| Log::default()).collect();
         let mut writers = JoinSet::new();
         for (index, stream) in streams.iter().cloned().enumerate() {
-            let adapter = adapter.clone();
-            let mut n = next[index];
-            writers.spawn(async move {
-                let mut tries: Tries = Vec::new();
-                loop {
-                    let (batch, rows) = stream.batch(n)?;
-                    let written = adapter
-                        .write(Call::new(&stream.tenant), &batch, &rows)
-                        .await;
-                    let stop = written.is_err();
-                    tries.push((n, written));
-                    n += 1;
-                    if stop {
-                        return anyhow::Ok((index, tries));
-                    }
-                }
-            });
+            let writer = S::writer(client.clone(), stream, next[index], logs[index].clone());
+            writers.spawn(async move { (index, writer.await) });
         }
         sleep(Duration::from_millis(
             40 + u64::from(tally.kills) * 37 % 160,
         ))
         .await;
-        // A writer stops only when a write fails, which nothing has caused yet.
-        ensure!(
-            writers.try_join_next().is_none(),
-            "a writer stopped before the kill"
-        );
-        let pid = server.kill()?;
+        let kill = format!("load{:02}", tally.kills + 1);
+        let (ending, wrong) = stop_round(server, &mut writers, &streams, &logs).await;
+        let round: Vec<Tries> = logs
+            .iter()
+            .map(|log| log.lock().expect("tries").clone())
+            .collect();
+        let pid = match ending {
+            Ending::Killed(pid) if wrong.is_empty() => pid,
+            _ => {
+                let replies = replies(&streams, &round);
+                let database = server.database();
+                return Err(abandon(ledger, &database, &kill, &wrong, &ending, replies));
+            }
+        };
         tally.kills += 1;
-        let mut round = vec![Tries::new(); streams.len()];
-        while let Some(done) = writers.join_next().await {
-            let (index, tries) = done??;
-            round[index] = tries;
-        }
         // The process is gone and no writer is left.
-        let kill = format!("load{:02}", tally.kills);
         ledger.event(
             &json!({"event": "replies", "kill": kill, "streams": replies(&streams, &round)}),
         )?;
         let rows = ledger.preserve(server, pid, &kill)?;
         tally.checks_passed += 1;
         server.spawn().await?;
-        recover(&server.adapter(), &streams, &mut next, &round, rows, tally).await?;
+        recover(&server.client(), &streams, &mut next, &round, rows, tally).await?;
         ledger.event(&json!({"event": "load_round_passed", "tally": tally.json()}))?;
     }
 
     // Everything again, then every tenant's rows in the file.
-    let adapter = server.adapter();
+    let adapter = server.client();
     let mut expected = 0;
     for (stream, next) in streams.iter().zip(&next) {
         let all: Vec<(u64, bool)> = (1..*next).map(|n| (n, true)).collect();
         verify(&adapter, stream, &all).await.context("at the end")?;
         expected += all.len() as u64 * ROWS;
     }
-    let pid = server.kill()?;
+    let pid = match server.end() {
+        Ending::Killed(pid) => pid,
+        other => anyhow::bail!("at the end: {other}"),
+    };
     tally.rows_at_end = ledger.preserve(server, pid, "load-end")?;
     tally.checks_passed += 1;
     ensure!(
@@ -883,7 +1058,10 @@ mod tests {
     use crate::memory::Memory;
     use std::collections::BTreeSet;
     use std::os::unix::fs::PermissionsExt;
-    use std::sync::Mutex;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::ExitStatus;
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+    use tokio::sync::watch;
 
     /// [`Memory`] with batch markers that answer a replay, and a log of what
     /// was asked of it, in order.
@@ -1159,6 +1337,368 @@ mod tests {
         let path = PathBuf::from(format!("/tmp/obs-{name}-{}", std::process::id()));
         std::fs::create_dir(&path).unwrap();
         path
+    }
+
+    /// What every client of a [`Fake`] shares.
+    #[derive(Default)]
+    struct Kept {
+        store: Marked,
+        rows: AtomicU64,
+        replays: AtomicU64,
+    }
+
+    /// A stream whose second write is refused, and whether only once the store
+    /// is gone.
+    #[derive(Clone, Copy)]
+    struct Refusal {
+        owner: &'static str,
+        signal: Signal,
+        late: bool,
+    }
+
+    /// Acknowledges the first batch each stream writes through it. The next one
+    /// is refused for `refused`, and for the others gets no reply until the
+    /// store is gone.
+    struct Scripted {
+        kept: Arc<Kept>,
+        refused: Option<Refusal>,
+        gone: watch::Receiver<bool>,
+        written: Mutex<BTreeSet<(String, &'static str)>>,
+    }
+
+    impl Scripted {
+        async fn store(
+            &self,
+            call: Call<'_>,
+            batch: &BatchId,
+            rows: &[Row],
+        ) -> Result<bool, StoreError> {
+            let known = self.kept.store.replay(call, batch, rows).await?;
+            if !known {
+                self.kept
+                    .rows
+                    .fetch_add(rows.len() as u64, Ordering::SeqCst);
+            }
+            Ok(known)
+        }
+    }
+
+    impl Adapter for Scripted {
+        fn declarations(&self) -> Declarations {
+            self.kept.store.declarations()
+        }
+
+        async fn write(
+            &self,
+            call: Call<'_>,
+            batch: &BatchId,
+            rows: &[Row],
+        ) -> Result<(), StoreError> {
+            let tenant = call.tenant.as_str().to_owned();
+            let signal = rows[0].data.signal();
+            let stream = (tenant.clone(), signal_name(signal));
+            if self.written.lock().unwrap().insert(stream) {
+                return self.store(call, batch, rows).await.map(drop);
+            }
+            let refused = self
+                .refused
+                .filter(|r| tenant == format!("load-{}", r.owner) && signal == r.signal);
+            if refused.is_none_or(|r| r.late) {
+                let mut gone = self.gone.clone();
+                let _ = gone.wait_for(|gone| *gone).await;
+            }
+            if refused.is_some() {
+                return Err(StoreError::Refused {
+                    status: 500,
+                    message: "scripted".into(),
+                });
+            }
+            Err(StoreError::Indeterminate("lost".into()))
+        }
+
+        async fn time_range(
+            &self,
+            call: Call<'_>,
+            signal: Signal,
+            window: Window,
+            limit: usize,
+        ) -> Result<Page, StoreError> {
+            let store = &self.kept.store;
+            store.time_range(call, signal, window, limit).await
+        }
+
+        async fn trace(
+            &self,
+            call: Call<'_>,
+            signal: Signal,
+            trace: TraceId,
+            window: Window,
+            limit: usize,
+        ) -> Result<Page, StoreError> {
+            let store = &self.kept.store;
+            store.trace(call, signal, trace, window, limit).await
+        }
+
+        async fn record(
+            &self,
+            call: Call<'_>,
+            signal: Signal,
+            id: &RecordId,
+            window: Window,
+            limit: usize,
+        ) -> Result<Page, StoreError> {
+            let store = &self.kept.store;
+            store.record(call, signal, id, window, limit).await
+        }
+    }
+
+    impl Replay for Scripted {
+        async fn replay(
+            &self,
+            call: Call<'_>,
+            batch: &BatchId,
+            rows: &[Row],
+        ) -> Result<bool, StoreError> {
+            self.kept.replays.fetch_add(1, Ordering::SeqCst);
+            self.store(call, batch, rows).await
+        }
+    }
+
+    /// A server with no process. `ending` is what its kill finds; its process
+    /// ID is only a number to record, and nothing signals it.
+    struct Fake {
+        directory: PathBuf,
+        kept: Arc<Kept>,
+        gone: watch::Sender<bool>,
+        ending: Ending,
+        refused: Option<Refusal>,
+        wait: Duration,
+        checks: AtomicU32,
+        spawns: u32,
+    }
+
+    impl Fake {
+        fn new(name: &str, ending: Ending) -> Fake {
+            let directory = scratch(name);
+            std::fs::write(directory.join("db"), b"as left").unwrap();
+            Fake {
+                directory,
+                kept: Arc::default(),
+                gone: watch::channel(false).0,
+                ending,
+                refused: None,
+                wait: Duration::from_secs(10),
+                checks: AtomicU32::new(0),
+                spawns: 0,
+            }
+        }
+
+        /// The load rounds against this server.
+        async fn run(&mut self) -> (Result<()>, Tally, Ledger) {
+            let ledger = Ledger::new(&self.directory.join("record")).unwrap();
+            let mut tally = Tally::default();
+            let ran = under_load(self, &mut tally, &ledger).await;
+            (ran, tally, ledger)
+        }
+    }
+
+    impl Loaded for Fake {
+        type Client = Scripted;
+        fn client(&self) -> Scripted {
+            Scripted {
+                kept: self.kept.clone(),
+                refused: self.refused,
+                gone: self.gone.subscribe(),
+                written: Mutex::default(),
+            }
+        }
+        fn writer(
+            client: Arc<Scripted>,
+            stream: Stream,
+            from: u64,
+            tries: Log,
+        ) -> impl Future<Output = Result<()>> + Send + 'static {
+            write_until_failure(client, stream, from, tries)
+        }
+        fn end(&mut self) -> Ending {
+            if self.ending.reaped() {
+                self.gone.send_replace(true);
+            }
+            self.ending.clone()
+        }
+        fn database(&self) -> PathBuf {
+            self.directory.join("db")
+        }
+        fn check(&self) -> Result<u64> {
+            self.checks.fetch_add(1, Ordering::SeqCst);
+            Ok(self.kept.rows.load(Ordering::SeqCst))
+        }
+        async fn spawn(&mut self) -> Result<()> {
+            self.spawns += 1;
+            self.gone.send_replace(false);
+            Ok(())
+        }
+        fn writer_wait(&self) -> Duration {
+            self.wait
+        }
+    }
+
+    fn events(ledger: &Ledger) -> Vec<Json> {
+        let log = std::fs::read_to_string(ledger.directory.join("events.jsonl")).unwrap();
+        log.lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    /// What a round that stopped must have left: nothing checked, reopened,
+    /// replayed or counted as a kill, and every stream's tries. Returns the
+    /// record of it.
+    fn abandoned(fake: &Fake, tally: &Tally, ledger: &Ledger) -> Json {
+        assert_eq!(fake.checks.load(Ordering::SeqCst), 0);
+        assert_eq!(fake.spawns, 0);
+        assert_eq!(fake.kept.replays.load(Ordering::SeqCst), 0);
+        assert_eq!(tally.kills, 0);
+        let events = events(ledger);
+        assert!(events.iter().all(|e| e["event"] != "killed"), "{events:?}");
+        let event = events[0].clone();
+        assert_eq!(event["event"], "round_abandoned");
+        assert_eq!(event["kill"], "load01-abandoned");
+        let streams = event["streams"].as_array().unwrap();
+        assert_eq!(streams.len(), 4);
+        for stream in streams {
+            assert_eq!(stream["batches"][0], json!([1, "acknowledged"]), "{stream}");
+            assert_eq!(stream["batches"][1][0], 2, "{stream}");
+        }
+        event
+    }
+
+    /// The database as it was, read-only, with its hash recorded.
+    fn snapshot_is_kept(ledger: &Ledger) {
+        let kept = ledger.directory.join("load01-abandoned.db");
+        assert_eq!(std::fs::read(&kept).unwrap(), b"as left");
+        let mode = std::fs::metadata(&kept).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o400);
+        let events = events(ledger);
+        assert_eq!(events[1]["event"], "kept");
+        assert_eq!(events[1]["sha256"], digest(&kept).unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_writer_that_stops_early_abandons_the_round_with_its_evidence() {
+        let mut fake = Fake::new("early", Ending::Killed(4242));
+        fake.refused = Some(Refusal {
+            owner: "b",
+            signal: Signal::Logs,
+            late: false,
+        });
+        let (ran, tally, ledger) = fake.run().await;
+        let error = format!("{:#}", ran.unwrap_err());
+        assert!(
+            error.starts_with("load01-abandoned: writer b logs stopped before the kill at batch 2"),
+            "{error}"
+        );
+        let event = abandoned(&fake, &tally, &ledger);
+        // The kill itself happened, and is recorded as seen.
+        assert_eq!(event["store"]["outcome"], "sigkill");
+        assert_eq!(event["store"]["pid"], 4242);
+        let refused = event["streams"][1]["batches"][1][1].as_str().unwrap();
+        assert!(refused.contains("scripted"), "{refused}");
+        // The other writers were still joined, with what they were told.
+        for index in [0, 2, 3] {
+            let told = event["streams"][index]["batches"][1][1].as_str().unwrap();
+            assert!(told.contains("lost"), "{told}");
+        }
+        snapshot_is_kept(&ledger);
+        std::fs::remove_dir_all(&fake.directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_refusal_unseen_before_the_kill_still_abandons_the_round() {
+        let mut fake = Fake::new("late", Ending::Killed(4242));
+        fake.refused = Some(Refusal {
+            owner: "a",
+            signal: Signal::Spans,
+            late: true,
+        });
+        let (ran, tally, ledger) = fake.run().await;
+        let error = format!("{:#}", ran.unwrap_err());
+        assert!(error.contains("writer a spans batch 2: Refused"), "{error}");
+        abandoned(&fake, &tally, &ledger);
+        snapshot_is_kept(&ledger);
+        std::fs::remove_dir_all(&fake.directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_store_that_had_exited_is_not_a_kill() {
+        // Writers that had noticed, and writers that had not.
+        for (name, noticed) in [("gone-seen", true), ("gone-unseen", false)] {
+            let status = ExitStatus::from_raw(3 << 8);
+            let mut fake = Fake::new(name, Ending::Exited(4242, status));
+            fake.gone.send_replace(noticed);
+            let (ran, tally, ledger) = fake.run().await;
+            let error = format!("{:#}", ran.unwrap_err());
+            assert!(error.contains("had exited before the kill"), "{error}");
+            assert_eq!(
+                error.contains("stopped before the kill"),
+                noticed,
+                "{error}"
+            );
+            let event = abandoned(&fake, &tally, &ledger);
+            assert_eq!(event["store"]["outcome"], "exited_before_kill");
+            assert_eq!(event["store"]["status"], "exit status: 3");
+            snapshot_is_kept(&ledger);
+            std::fs::remove_dir_all(&fake.directory).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_store_not_known_to_be_gone_has_no_snapshot() {
+        let ending = Ending::Unconfirmed("scripted: not confirmed gone".into());
+        let mut fake = Fake::new("unsure", ending);
+        fake.wait = Duration::from_millis(50);
+        let (ran, tally, ledger) = fake.run().await;
+        let error = format!("{:#}", ran.unwrap_err());
+        assert!(error.contains("not confirmed gone"), "{error}");
+        assert!(error.contains("were stopped"), "{error}");
+        let event = abandoned(&fake, &tally, &ledger);
+        assert_eq!(event["store"]["outcome"], "unconfirmed");
+        // Stopped writers still leave what they had sent.
+        for stream in event["streams"].as_array().unwrap() {
+            let told = stream["batches"][1][1].as_str().unwrap();
+            assert!(told.contains("no reply seen"), "{told}");
+        }
+        assert!(!ledger.directory.join("load01-abandoned.db").exists());
+        assert_eq!(events(&ledger).len(), 1);
+        std::fs::remove_dir_all(&fake.directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_that_fails_does_not_hide_why_the_round_stopped() {
+        let status = ExitStatus::from_raw(3 << 8);
+        let mut fake = Fake::new("nosnap", Ending::Exited(4242, status));
+        std::fs::remove_file(fake.database()).unwrap();
+        let (ran, tally, ledger) = fake.run().await;
+        let error = format!("{:#}", ran.unwrap_err());
+        let why = error.find("had exited before the kill").unwrap();
+        assert!(why < error.find("database not kept").unwrap(), "{error}");
+        abandoned(&fake, &tally, &ledger);
+        std::fs::remove_dir_all(&fake.directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn rounds_that_are_killed_cleanly_recover_to_the_end() {
+        let mut fake = Fake::new("clean", Ending::Killed(4242));
+        let (ran, tally, ledger) = fake.run().await;
+        ran.unwrap();
+        assert_eq!(tally.kills, KILLS);
+        assert_eq!(fake.spawns, KILLS);
+        assert_eq!(fake.checks.load(Ordering::SeqCst), KILLS + 1);
+        let events = events(&ledger);
+        let count = |name: &str| events.iter().filter(|e| e["event"] == name).count();
+        assert_eq!(count("killed"), KILLS as usize + 1);
+        assert_eq!(count("load_round_passed"), KILLS as usize);
+        assert_eq!(count("round_abandoned"), 0);
+        std::fs::remove_dir_all(&fake.directory).unwrap();
     }
 
     #[test]

@@ -129,9 +129,12 @@ python3 check.py ~/acktrace/live/trace.strace ~/acktrace/live/receipt.json \
 ```
 
 `drive.py` takes an optional last argument, `logs` (the default) or `spans`,
-used by both the warm-up and the target, and puts it in the receipt; `check.py`
-does not read it. The argument was added after the trace above, which used logs
-and the driver at `4ca58cf`. No spans trace has been taken. A spans trace needs
-its own parent directory, and the lock is the only thing that limits attempts.
+used by both the warm-up and the target, and puts it in the receipt. `check.py`
+rejects a trace unless the target request's signal and the receipt's are both
+`logs` or `spans` and agree, and reports the request's as `signal`. A receipt
+without the key is read as `logs`: the argument was added after the trace above,
+which used logs and the driver at `4ca58cf`. No spans trace has been taken. A
+spans trace needs its own parent directory, and the lock is the only thing that
+limits attempts.
 
 Neither the tagged build nor these tests are part of CI.

@@ -200,8 +200,15 @@ No run has used any of this. The results above come from the harness at
   made read-only and hashed. The PID and copy are recorded.
 - Under load, every batch every stream has sent is compared, and the offline
   check's row count must equal the rows of the batches read as whole, before the
-  first replay. A failure there writes nothing. A writer that stops before the
-  kill fails the round.
+  first replay. A failure there writes nothing.
+- A load round is abandoned if a writer stops before the kill, the store had
+  already exited, or its end is anything but a confirmed SIGKILL. The writers
+  are joined or stopped, and the reason, what became of the process and every
+  stream's tries of that round are recorded. If the process is known to be gone,
+  the database is copied as `loadNN-abandoned.db` and hashed. Nothing is then
+  checked, reopened or replayed, and no kill is counted.
+- The offline check's standard error is added to `check.log` and its standard
+  output replaces `check.out`, both beside the database.
 - The detector controls, the acknowledged rounds (3 x logs, spans) and the 30
   load rounds run in that order and stop at the first failure.
 - The load budget is 600 s, up from 120 s, because each round reads all earlier
@@ -241,5 +248,8 @@ Limits of a pass:
   `bbolt.log`; they are not evidence of anything here.
 - A database copy is read-only by mode bits only. `restart_ms` of an
   acknowledged round includes the copy and the check.
+- Only the load rounds keep a database when the store is found gone. An
+  acknowledged round and the last kill of the load proof fail there, leaving
+  the working directory without a hashed copy.
 - The harness changes were tested with fakes and disposable child processes, not
   against the store.

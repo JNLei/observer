@@ -141,12 +141,15 @@ class Trace:
         return "".join(row + "\n" for row in (self.rows if rows is None else rows))
 
 
-def post(batch):
-    body = json.dumps({"tenant": "t", "signal": "logs", "batch": batch, "rows": [{"id": "r"}]}).encode()
+def post(batch, signal="logs"):
+    """A write request, without the signal key if `signal` is None."""
+    request = {"tenant": "t", "signal": signal, "batch": batch, "rows": [{"id": "r"}]}
+    body = json.dumps({k: v for k, v in request.items() if v is not None}).encode()
     return b"POST /write HTTP/1.1\r\nHost: localhost\r\nContent-Length: %d\r\n\r\n" % len(body), body
 
 
-def passing(row_leaf=2):
+def passing(row_leaf=2, signal="logs", sent="as the receipt"):
+    sent = signal if sent == "as the receipt" else sent
     t = Trace()
     # As traced: the program's arguments name the database.
     t.call(100, f'execve("{h(b"/home/u/bin")}", ["{h(b"-db")}", "{h(DB)}"], 0x1 /* 1 var */)')
@@ -162,7 +165,7 @@ def passing(row_leaf=2):
     t.serve(101, 200, b"GET /ready HTTP/1.1\r\n\r\n", response(json.dumps(READY).encode()))
 
     # One warm-up write that grows the file.
-    head, body = post("warmup-0")
+    head, body = post("warmup-0", sent)
     t.call(101, f'accept4(6<UNIX-STREAM:[90,"{h(b"s")}"]>, {{sa_family=AF_UNIX}}, 112 => 2, SOCK_NONBLOCK)', fd_sock(300))
     t.call(101, f'read({fd_sock(300)}, "{h(head + body)}", 4096)', str(len(head + body)))
     t.marker(101, "mid-transaction")
@@ -179,7 +182,7 @@ def passing(row_leaf=2):
     t.call(101, f'write({fd_sock(300)}, "{h(response(OK))}", {len(response(OK))})', str(len(response(OK))))
 
     # The target: headers and body in two reads, the first of them split.
-    head, body = post(BATCH)
+    head, body = post(BATCH, sent)
     t.call(100, f'accept4(6<UNIX-STREAM:[90,"{h(b"s")}"]>, {{sa_family=AF_UNIX}}, 112 => 2, SOCK_NONBLOCK)', fd_sock(400), "accept")
     t.add(100, f"read({fd_sock(400)},  <unfinished ...>", "request")
     t.add(101, "futex(0x1, FUTEX_WAIT_PRIVATE, 0, NULL <unfinished ...>", "wait")
@@ -212,7 +215,7 @@ def passing(row_leaf=2):
         "mode": "trace", "filesystem": "ext4", "server_exit": 3, "strace_messages": [], "page_size": PAGE,
         "db_path": DB.decode(), "batch": BATCH, "db_before": state, "db_after": dict(state),
         "db_fds_before": [3], "db_fds_after": [3], "target_status": 200, "target_body": OK.decode(),
-        "warmup_writes": 1, "ready": READY,
+        "warmup_writes": 1, "ready": READY, "signal": signal,
     }
     return t, receipt
 
@@ -252,6 +255,29 @@ class CheckTest(unittest.TestCase):
         self.assertEqual((facts["txid"], facts["meta_offset"], facts["database_fd"], facts["socket_fd"]), (3, PAGE, 3, 4))
         self.assertEqual(facts["previous_txid"], 2)
         self.assertEqual(len(facts["order"][8]["lines"]), 2)
+
+    def test_the_target_signal_must_be_the_receipts(self):
+        for signal in ("logs", "spans"):
+            self.t, self.receipt = passing(signal=signal)
+            self.assertEqual(check.check(self.t.text(), self.receipt)["signal"], signal)
+        # Now a spans trace and receipt.
+        self.rejects("not the receipt's", receipt={**self.receipt, "signal": "logs"})
+        for value in ("metrics", "", None):
+            self.rejects("receipt names no known signal", receipt={**self.receipt, "signal": value})
+        legacy = {k: v for k, v in self.receipt.items() if k != "signal"}
+        self.rejects("not the receipt's", receipt=legacy)
+
+        # A receipt without the key, as PR 82's is, means logs.
+        self.t, self.receipt = passing()
+        legacy = {k: v for k, v in self.receipt.items() if k != "signal"}
+        self.assertEqual(check.check(self.t.text(), legacy)["signal"], "logs")
+        self.rejects("not the receipt's", receipt={**self.receipt, "signal": "spans"})
+
+        for sent in (None, "metrics"):
+            self.t, self.receipt = passing(sent=sent)
+            self.rejects("request names no known signal")
+            legacy = {k: v for k, v in self.receipt.items() if k != "signal"}
+            self.rejects("request names no known signal", receipt=legacy)
 
     def test_every_mutant_of_a_passing_trace_is_rejected(self):
         facts = check.check(self.t.text(), self.receipt)
