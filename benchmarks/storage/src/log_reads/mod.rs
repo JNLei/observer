@@ -14,6 +14,9 @@
 //!
 //! See `docs/implementation/p2-synthetic-log-swap.md`.
 
+pub mod inventory;
+#[cfg(test)]
+mod inventory_tests;
 pub mod run;
 #[cfg(test)]
 mod tests;

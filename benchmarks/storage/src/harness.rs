@@ -9,7 +9,7 @@ use bytes::Bytes;
 use http_body_util::Full;
 use hyper::Request;
 use std::fs::{DirBuilder, OpenOptions};
-use std::net::TcpListener;
+use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -108,8 +108,18 @@ impl LokiHarness {
         self.directory.join("relay")
     }
 
+    /// The socket Loki itself listens on, behind the relay.
+    pub(crate) fn store_socket(&self) -> PathBuf {
+        self.directory.join("loki-http:0")
+    }
+
+    /// Where Loki listens for gRPC.
+    pub(crate) fn grpc(&self) -> SocketAddr {
+        SocketAddr::from((Ipv4Addr::LOCALHOST, self.grpc_port))
+    }
+
     pub(crate) async fn spawn(&mut self) -> Result<()> {
-        let socket = self.directory.join("loki-http:0");
+        let socket = self.store_socket();
         if socket.exists() {
             std::fs::remove_file(&socket)?;
         }

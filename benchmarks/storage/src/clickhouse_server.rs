@@ -157,6 +157,11 @@ impl ClickHouseServer {
         SocketAddr::from((Ipv4Addr::LOCALHOST, self.port))
     }
 
+    /// Where the relay listens, in this process.
+    pub(crate) fn relay(&self) -> SocketAddr {
+        self.relay
+    }
+
     pub(crate) fn directory(&self) -> &Path {
         &self.directory
     }

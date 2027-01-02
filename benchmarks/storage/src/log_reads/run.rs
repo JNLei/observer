@@ -5,6 +5,7 @@
 //! It plays the operator, so it holds everything. It starts no agent and shows nothing
 //! about keeping one away from the sockets and files here.
 
+use super::inventory::{Owner, Role, Stage, Watch};
 use super::{Claim, Refusal, Root, Service, EPOCH_NS};
 use crate::{
     clickhouse_server::ClickHouseServer,
@@ -35,7 +36,7 @@ use std::{
     fs::File,
     net::SocketAddr,
     os::unix::fs::MetadataExt,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::Duration,
 };
@@ -422,7 +423,8 @@ impl<A: Adapter> Adapter for Relabels<A> {
     }
 }
 
-/// The steps of the trial. `stop` ends the store. Any step that goes otherwise is an error,
+/// The steps of the trial. `stop` ends the store, and `look` takes an inventory of what
+/// listens, at each [`Stage`], while the reader and every relay are up. Any step that goes otherwise is an error,
 /// so a report means that all of them held.
 pub(super) async fn trial<A: Adapter>(
     adapter: &'static A,
@@ -430,6 +432,7 @@ pub(super) async fn trial<A: Adapter>(
     operator: &Operator,
     start: u64,
     stop: impl FnOnce() -> Result<()>,
+    mut look: impl AsyncFnMut(Stage) -> Result<()>,
 ) -> Result<Json> {
     let mut callers = Vec::new();
     for name in TENANTS {
@@ -476,6 +479,7 @@ pub(super) async fn trial<A: Adapter>(
 
     // The same answers from every store.
     let service = Service::start(claim.through(adapter), root)?;
+    look(Stage::Started).await?;
     let mut results = Vec::new();
     let mut references = Vec::new();
     for (name, hour, limit, expected) in expected() {
@@ -553,6 +557,7 @@ pub(super) async fn trial<A: Adapter>(
     // The store goes away. Intake does not notice.
     let service = Service::start(claim.through(adapter), root)?;
     operator.sends(caller(ALPHA)).await?;
+    look(Stage::Finished).await?;
     stop()?;
     // Also where the window holds nothing, which is not what the answer says.
     for (what, from) in [("stopped", start), ("stopped, empty", start + 9 * HOUR)] {
@@ -564,6 +569,7 @@ pub(super) async fn trial<A: Adapter>(
     note(what, service.refusal(), Refusal::Store)?;
     operator.sends(caller(ALPHA)).await?;
     ensure!(service.reader.permits.available_permits() == super::READS);
+    look(Stage::Stopped).await?;
 
     Ok(json!({
         "results": results,
@@ -605,30 +611,6 @@ fn serve(binary: &Path, root: &Root) -> Result<(Process, SocketAddr)> {
     Ok((process, at.parse()?))
 }
 
-/// The TCP addresses a process listens on, all of which must be loopback. Every process of
-/// this user can connect to them.
-pub(super) fn listeners(pid: u32) -> Result<Vec<String>> {
-    let out = Command::new("/usr/sbin/lsof")
-        .args([
-            "-nP",
-            "-a",
-            "-p",
-            &pid.to_string(),
-            "-iTCP",
-            "-sTCP:LISTEN",
-            "-Fn",
-        ])
-        .output()
-        .context("lsof")?;
-    let text = String::from_utf8(out.stdout)?;
-    let found: Vec<_> = text.lines().filter_map(|l| l.strip_prefix('n')).collect();
-    for address in &found {
-        ensure!(address.starts_with("127.0.0.1:"), "listening on {address}");
-    }
-    // Random, so only their number is worth reporting.
-    Ok(vec!["127.0.0.1".into(); found.len()])
-}
-
 fn digest(path: &Path) -> Result<String> {
     let mut hash = Sha256::new();
     std::io::copy(&mut File::open(path)?, &mut hash)?;
@@ -661,25 +643,50 @@ async fn run_store(
     operator.served_at(at);
     // The epoch ends now: Loki takes nothing much later, nor anything two days old.
     let start = u64::try_from(observer_observe::now_ns())? - EPOCH_NS;
-    let mut listening = json!({
-        "observe": listeners(process.0.id())?,
-    });
-    let mut report = match store {
+    let observe_owner = Owner::new(Role::Observe, process.0.id(), &[at], &[]);
+    // This process has the reader, and the relay of each harness.
+    let trial_owner = |tcp: &[SocketAddr], unix: &[PathBuf]| {
+        let unix = [&[root.socket()], unix].concat();
+        Owner::new(Role::Trial, std::process::id(), tcp, &unix)
+    };
+    let (mut report, listening) = match store {
         "loki" => {
             let config = config.context("Loki needs its configuration")?;
             let mut server = LokiHarness::start(binary, config, &root.store()).await?;
-            listening["store"] = json!(listeners(server.pid().context("loki")?)?);
-            listening["trial"] = json!(listeners(std::process::id())?);
+            let pid = server.pid().context("loki")?;
+            let http = server.store_socket();
+            let owners = vec![
+                trial_owner(&[], &[server.socket()]),
+                observe_owner,
+                Owner::new(
+                    Role::Store,
+                    pid,
+                    &[server.grpc()],
+                    std::slice::from_ref(&http),
+                ),
+            ];
+            // Killed, it leaves its socket's file.
+            let mut watch = Watch::new(root.path(), owners, vec![http])?;
             let adapter = Box::leak(Box::new(Loki::new(server.socket())));
-            self::trial(adapter, &root, &operator, start, || server.kill()).await?
+            let look = async |stage| watch.check(stage).await;
+            let stop = || server.kill();
+            let report = self::trial(adapter, &root, &operator, start, stop, look).await?;
+            (report, watch.report()?)
         }
         "clickhouse" => {
             let mut server = ClickHouseServer::start(binary, &root.store()).await?;
-            listening["store"] = json!(listeners(server.pid().context("clickhouse")?)?);
-            // This process has the harness's relay, as long as the server is there.
-            listening["trial"] = json!(listeners(std::process::id())?);
+            let pid = server.pid().context("clickhouse")?;
+            let owners = vec![
+                trial_owner(&[server.relay()], &[]),
+                observe_owner,
+                Owner::new(Role::Store, pid, &[server.address()], &[]),
+            ];
+            let mut watch = Watch::new(root.path(), owners, Vec::new())?;
             let adapter = Box::leak(Box::new(server.adapter()));
-            self::trial(adapter, &root, &operator, start, || server.kill()).await?
+            let look = async |stage| watch.check(stage).await;
+            let stop = || server.kill();
+            let report = self::trial(adapter, &root, &operator, start, stop, look).await?;
+            (report, watch.report()?)
         }
         other => bail!("no log reads over {other}"),
     };

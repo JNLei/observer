@@ -2,6 +2,7 @@
 //! real `observe` app, then what only a store that misbehaves on purpose can show. Nothing
 //! here is evidence about a real store.
 
+use super::inventory::Stage;
 use super::run::*;
 use super::*;
 use crate::contract::{Declarations, TraceId};
@@ -13,6 +14,7 @@ use observer_observe::{
 };
 use opentelemetry_proto::tonic::common::v1::KeyValue;
 use std::cell::RefCell;
+use std::net::SocketAddr;
 use std::os::unix::fs::symlink;
 use std::os::unix::net::UnixListener as StdListener;
 use tokio::{net::UnixStream, sync::Notify, task::LocalSet, time::sleep};
@@ -142,6 +144,10 @@ impl Adapter for Switch {
 
 /// `observe` in this process, as its own binary runs it, at the socket of `root`.
 async fn observe(root: &Root, tasks: &mut JoinSet<()>) -> Operator {
+    observe_at(root, tasks).await.0
+}
+
+pub(super) async fn observe_at(root: &Root, tasks: &mut JoinSet<()>) -> (Operator, SocketAddr) {
     let mut operator = Operator::provision(root).unwrap();
     let cfg = Config {
         log_read_socket: Some(root.socket()),
@@ -149,11 +155,12 @@ async fn observe(root: &Root, tasks: &mut JoinSet<()>) -> Operator {
     };
     let app = Arc::new(App::open(&root.authority(), cfg).unwrap());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    operator.served_at(listener.local_addr().unwrap());
+    let at = listener.local_addr().unwrap();
+    operator.served_at(at);
     tasks.spawn(async move {
         let _ = ingest::serve(listener, app).await;
     });
-    operator
+    (operator, at)
 }
 
 /// Ask the reader itself, as `observe` does.
@@ -239,33 +246,40 @@ fn attributes(row: &mut Row) -> &mut Vec<KeyValue> {
     }
 }
 
+/// The trial's steps over the in-memory adapter, with `look` at its stages.
+pub(super) async fn watched(
+    root: &Root,
+    operator: &Operator,
+    look: impl AsyncFnMut(Stage) -> Result<()>,
+) -> Json {
+    let store = Switch::new();
+    let stop = || {
+        store.mode.set(Mode::Down);
+        Ok(())
+    };
+    let report = trial(store, root, operator, START, stop, look).await;
+    report.unwrap()
+}
+
 /// Everything that `bench-storage.sh --log-reads` does to a pinned store.
 #[tokio::test]
 async fn the_trial_holds_over_the_reference_adapter() {
     let steps = async {
         let (scratch, mut tasks) = (Scratch::new(), JoinSet::new());
-        let store = Switch::new();
         let operator = observe(&scratch.0, &mut tasks).await;
-        let stop = || {
-            store.mode.set(Mode::Down);
+        let mut stages = Vec::new();
+        let report = watched(&scratch.0, &operator, async |stage| {
+            assert!(scratch.0.socket().exists(), "a reader is up at {stage:?}");
+            stages.push(stage);
             Ok(())
-        };
-        let report = trial(store, &scratch.0, &operator, START, stop).await;
-        let report = report.unwrap();
+        });
+        let report = report.await;
+        assert_eq!(stages, [Stage::Started, Stage::Finished, Stage::Stopped]);
         assert_eq!(report["results"].as_array().unwrap().len(), 8);
         assert_eq!(report["refusals"].as_array().unwrap().len(), 10);
         assert!(!scratch.0.socket().exists(), "the reader took it away");
     };
     LocalSet::new().run_until(steps).await;
-}
-
-/// What the trial reports as listening, where it can run.
-#[cfg(target_os = "macos")]
-#[test]
-fn a_listening_process_is_noticed() {
-    let _listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let found = listeners(std::process::id()).unwrap();
-    assert!(found.iter().any(|address| address == "127.0.0.1"));
 }
 
 /// A trial's directories are new and this user's alone, and so is the socket. A reader
