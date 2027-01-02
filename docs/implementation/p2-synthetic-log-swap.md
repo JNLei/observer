@@ -37,9 +37,50 @@ start names a store.
 - **One store per authority.** A trial makes a new directory with a new authority and a new
   store, and refuses a path that exists. A store that already holds logs of one of the
   authority's tenants cannot be claimed. So a restored authority starts with an empty one.
+- **Listeners.** The trial takes an [inventory](#listener-inventory) of what listens three
+  times, and ends with an error unless each is exactly what was expected.
 
 Reading three hours for every query, and the limit of 512 logs, are for this trial and no
 design for a product.
+
+### Listener inventory
+
+[`inventory`](../../benchmarks/storage/src/log_reads/inventory.rs) replaces a check that
+took a failed `lsof` for "nothing listens". It looks at this process (the reader and every
+relay), `observe`, the store, and all their descendants.
+
+| Expected, and nothing else | Loki | ClickHouse |
+| --- | --- | --- |
+| Trial | sockets `socket/logs`, `store/relay` | socket `socket/logs`; the relay's TCP address |
+| `observe` | the TCP address it printed | the same |
+| Store | gRPC's TCP address; socket `store/loki-http:0` | the HTTP TCP address |
+
+- **Kinds:** listening TCP and bound UDP, each over IPv4 and IPv6, and bound Unix sockets.
+  The manifest must name every kind for every owner, so "none" is said and not assumed. It
+  allows only `127.0.0.1` and paths under the trial's directory. The socket files there must
+  be the expected ones too.
+- **When:** first with the store, relay and reader up, before the first query through the
+  reader. That is not before every read: by then the setup has read the store, to claim it,
+  and has seeded the logs. Then after the last control, with the same up; and after the last
+  step, with the store killed and the rest up. Processes and endpoints must be the same each
+  time, except that the store's are gone. Loki's socket file stays behind, and is expected
+  to.
+- **Fails on:** `lsof` not starting, exiting nonzero, writing to stderr, saying nothing, or
+  taking over 10 s; any line, file type or state it does not know; a process that is missing,
+  another user's, or changes meanwhile; an endpoint that is missing, extra, elsewhere, or of
+  an undeclared process.
+- **Sentinels:** each inventory opens one socket of each kind, and must find all five. The
+  list of processes must show `lsof` itself. Every process must show its directory and
+  program, which tells "no sockets" from "not read".
+- **Ambiguity:** `lsof` shows an accepted Unix connection under the listener's path. It is
+  told apart by being another socket's peer. Where that cannot be told, as when a connection
+  is closing, it looks at most twice more and then fails.
+- **Reports** hold kinds, counts, `127.0.0.1` and paths from the trial's directory: no port
+  or process number. An error can name them, on the terminal only.
+
+It uses `lsof` for the processes as well, because `ps` is setuid and the script's sandbox
+profile refuses to start it. That list has the number, parent and user of each process of
+this user. Files are listed for the trial's own processes only.
 
 ## Evidence
 
@@ -61,8 +102,17 @@ Each of 20 checks (5 in `observe`, 15 in the reader) was then taken out by hand,
 time, and a test failed each time. The reader's check of who connects survived at first;
 its test now sends a request. This was done once and is not in CI.
 
-**Pinned stores**, once each, one after the other, on 2027-01-01 (Apple M4, 16 GiB, macOS
-15.6), at commit `f92916614d0f4b71ae463175e47c0e73efa361f1`:
+The inventory has its own tests. Invented `lsof` output runs on every system: a sound
+Loki trial, and that with one thing wrong at a time. On macOS, real sockets and a real child
+process are found, missed and refused, and the steps above run with all three inventories,
+with `observe` in the same process and no store. Each of 33 of its checks was taken out
+once, by hand, and a test failed each time. Also once, and not in CI: these tests passed
+under the script's sandbox profile, and there the built `observe` was found listening once
+and on nothing else.
+
+**Pinned stores, before there was an inventory**, once each, one after the other, on
+2027-01-01 (Apple M4, 16 GiB, macOS 15.6), at commit
+`f92916614d0f4b71ae463175e47c0e73efa361f1`:
 
 ```sh
 ./scripts/bench-storage.sh --log-reads
@@ -91,8 +141,40 @@ The causes are the reader's own, not read off the `503`. The answers of both sto
 identical, and so was the `observe` binary (`dd0d85a9…`).
 
 The run ended its processes and removed its directory. The reports' `"trial": []` was
-taken after ClickHouse's relay had closed, so it says nothing. The code now takes it
-earlier; that has not been run against a store.
+taken after ClickHouse's relay had closed, so it says nothing, and the other two would have
+passed had `lsof` failed.
+
+**Pinned stores, with the inventory: both FAILED.** One attempt each, on 2027-01-02 UTC, on
+the same Mac with the command under [Next run](#next-run), at the reviewed commit
+`acae4647bcd3d15e53e71f80088ed66e5614c9b9` and a clean tree. The script exited 1. Neither
+store gave a JSON report, and no set of three inventories was completed, so this is no
+evidence of what either store listens on. The earlier reports and the table above are of the
+earlier commit, and this changes nothing in them.
+
+| Store | Fault | Where |
+| --- | --- | --- |
+| Loki | `StoreLimit` | The query of the tenant with 513 logs. The step expects `TooMany`, which the earlier run got |
+| ClickHouse | `Malformed` | The first inventory: `lsof` gave a file type that the parser does not know, `systm` |
+
+- **Loki:** the cause is not known. The first inventory comes before this step, and a failed
+  one would have ended the run, so it is inferred to have passed. Nothing recorded shows it.
+  The other two were not reached.
+- **ClickHouse:** the fault does not say which process had the file, and there is no
+  evidence of that or of what it was for. The inventory refuses what it does not know, as it
+  should. No query went through the reader.
+
+| SHA-256 | Of |
+| --- | --- |
+| `93a42457a30a682cecc9e6d1bd94b6abe81eb1d176b795791c6a2d811136f597` | Loki, as pinned |
+| `dc713c366a0a25bd8681b4fba41ec4ab4bb5dadf1532e42523f972e326d10100` | ClickHouse, as pinned |
+| `ae973e749132ef38d4a77e17a85711df6ffc6a6d5a01d4540d46fbff06e8a12d` | `storage-bench` |
+| `dd0d85a998be28ab468876dd48d6fcd9fb371c34606b50c8564b38ef9387fa44` | `observe`, as in the earlier run |
+| `c5da50ae5c1ee0aeb7fcacd5f520a64325d34990d6b17107b0a584f2a421dfab` | The run's `binaries.sha256`, which lists the four above and is not in this repository |
+
+Cleanup was completed: no process was left, and the directories of this run and the copied
+executables were removed. What was there before was not touched. The one attempt that was
+authorized is used, and no retry remains. The proof that the listeners are the expected ones
+is open, and so is [confinement](#what-this-does-not-show).
 
 ## What this does not show
 
@@ -107,8 +189,72 @@ earlier; that has not been run against a store.
   user can reach. Loki's gRPC port there has no authentication configured.
 - **Work in the store is counted, not stopped.** Whether Loki or ClickHouse stops reading
   when a caller leaves was not tested. ClickHouse has no limit on rows or bytes read.
+- **No inventory of a real store was completed.** The expected listeners of Loki and
+  ClickHouse are what their configuration says, and not a finding.
+- **The inventory is an observation, not a boundary.** It sees three moments, and not what
+  opens and closes between them. It misses a process that left the trial's tree before the
+  first look, and a descendant of another user. It does not cover Mach services, named pipes
+  or shared memory. A bound Unix socket counts whether it listens or not. Process numbers
+  are compared, not start times. It exists for macOS only, and elsewhere fails.
 - No restart of a store, late or concurrent writes, load or durability.
 
 **Before any agent runs:** a separate proof that it cannot reach the stores' ports, the
 socket or the files, which needs answers on Loki's gRPC port and on what the macOS sandbox
 can confine.
+
+## Next run
+
+**None is authorized.** These steps are how the run of 2027-01-02 was made, and are for
+another only if it gets an authorization of its own. Both faults above need a reviewed answer
+first: unchanged, the same run can fail the same way. Nothing is downloaded. If an
+executable, a tool or a cached crate is missing, the result is NOT RUN.
+
+1. **Before**, in a clean worktree at the reviewed commit. The first two must print nothing.
+   If the second prints anything, stop, and end none of it. Save what the third lists: those
+   directories are from earlier runs and stay, whatever happens:
+
+   ```sh
+   git status --porcelain
+   pgrep -fl 'ingest/bin/(loki|clickhouse)|observer-observe serve|storage-bench --store'
+   find "$TMPDIR" -maxdepth 1 -name 'obs-st-*'
+   git rev-parse HEAD
+   ```
+
+2. **Copy the pins** from the worktree that has them (`FROM`). The script compares both
+   digests before it starts either, and stops if one differs:
+
+   ```sh
+   mkdir -p benchmarks/ingest/bin
+   cp -n "$FROM"/benchmarks/ingest/bin/{loki,clickhouse} benchmarks/ingest/bin/
+   ```
+
+3. **Run once.** A failure is a result: keep it, and do not change the manifest to fit.
+
+   ```sh
+   CARGO_NET_OFFLINE=true ./scripts/bench-storage.sh --log-reads
+   ```
+
+4. **Check.** Exit 0 and "the stores agree". In both reports `listening` must have
+   `started` equal to `finished`, `stopped` equal to them without `store`, all five
+   sentinels, and the endpoints of the table above. For ClickHouse, `trial` must show one
+   TCP listener in all three: its relay.
+5. **Hand over** `loki.json`, `clickhouse.json` and `binaries.sha256` from the directory of
+   the run under `benchmarks/ingest/results/`, their own SHA-256, and the commit. This must
+   find nothing in them:
+
+   ```sh
+   grep -nE '127\.0\.0\.1:[0-9]|/Users/|/var/folders/|Bearer|token|password' *.json
+   ```
+
+6. **Clean up** only what this run made. One that passes ends its processes and removes its
+   directory: the second command of step 1 prints nothing again, and the third what it did
+   before.
+   - A failed one names the directory that it keeps, which holds the trial's credentials:
+     read it there, and share none of it. Remove it only if the error names it, it is not in
+     the list saved in step 1, and it is this user's and was made during the run.
+   - A directory in that list is never removed, **also if the error names it**. Names come
+     from process numbers, which are used again. The trial refuses a directory that exists,
+     and the error then names one that is not its own.
+   - End a process that is left only by its number, and only if its command line names this
+     worktree or the directory of this run.
+   - Remove the two copies, and nothing in `FROM`.
