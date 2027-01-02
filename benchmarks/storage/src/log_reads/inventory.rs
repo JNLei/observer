@@ -10,6 +10,7 @@
 //! It is an observation at three moments and keeps nobody out. See
 //! `docs/implementation/p2-synthetic-log-swap.md` for what it cannot see.
 
+use crate::children::{self, Children};
 use anyhow::{ensure, Result};
 use serde_json::{json, Value as Json};
 use std::{
@@ -737,15 +738,15 @@ pub fn collect(
     })
 }
 
-/// This Mac.
-pub struct Macos;
+/// This Mac, with its tools in the account of the trial's children.
+pub struct Macos(pub Children);
 
 impl Host for Macos {
     fn lsof(&mut self, arguments: &[String]) -> io::Result<Output> {
         if !cfg!(target_os = "macos") {
             return Err(io::Error::new(ErrorKind::Unsupported, "macOS only"));
         }
-        run_tool(Path::new(TOOL), arguments, TOOL_TIME)
+        run_tool(Path::new(TOOL), arguments, TOOL_TIME, &self.0)
     }
 
     fn nodes(&mut self, root: &Path) -> Result<BTreeMap<PathBuf, u32>, Fault> {
@@ -753,17 +754,24 @@ impl Host for Macos {
     }
 }
 
-/// Run a tool with no input and no environment, for at most `time`.
-pub(super) fn run_tool(tool: &Path, arguments: &[String], time: Duration) -> io::Result<Output> {
+/// Run a tool with no input and no environment, for at most `time` or until the account is
+/// closed. It is gone when this returns, and so are the readers of what it says.
+pub(super) fn run_tool(
+    tool: &Path,
+    arguments: &[String],
+    time: Duration,
+    children: &Children,
+) -> io::Result<Output> {
     let end = Instant::now() + time;
-    let mut child = Command::new(tool)
+    let mut command = Command::new(tool);
+    command
         .args(arguments)
         .env_clear()
         .env("LC_ALL", "C")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+        .stderr(Stdio::piped());
+    let mut child = children.spawn(children::Kind::Tool, &mut command)?;
     // Beyond the limit the pipe closes, which ends the tool with a failure.
     fn all(pipe: Option<impl Read>) -> io::Result<Vec<u8>> {
         let mut bytes = Vec::new();
@@ -772,7 +780,7 @@ pub(super) fn run_tool(tool: &Path, arguments: &[String], time: Duration) -> io:
         }
         Ok(bytes)
     }
-    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+    let (stdout, stderr) = (child.stdout(), child.stderr());
     let (stdout, stderr) = (
         std::thread::spawn(move || all(stdout)),
         std::thread::spawn(move || all(stderr)),
@@ -780,23 +788,23 @@ pub(super) fn run_tool(tool: &Path, arguments: &[String], time: Duration) -> io:
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Ok(status),
+            Ok(None) if children.is_closed() => break Err(io::Error::other("cancelled")),
             Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(5)),
-            other => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break Err(other
-                    .err()
-                    .unwrap_or_else(|| io::Error::new(ErrorKind::TimedOut, "took too long")));
-            }
+            Ok(None) => break Err(io::Error::new(ErrorKind::TimedOut, "took too long")),
+            Err(error) => break Err(error),
         }
     };
-    let status = status?;
+    if status.is_err() {
+        // The account has what came of it. The tool has failed either way.
+        let _ = child.end();
+    }
     let join = |reader: std::thread::JoinHandle<io::Result<Vec<u8>>>| {
         reader
             .join()
             .map_err(|_| io::Error::other("reading it failed"))?
     };
-    let (stdout, stderr) = (join(stdout)?, join(stderr)?);
+    let (stdout, stderr) = (join(stdout), join(stderr));
+    let (status, stdout, stderr) = (status?, stdout?, stderr?);
     if stdout.len() as u64 > TOOL_BYTES || stderr.len() as u64 > TOOL_BYTES {
         return Err(io::Error::other("said too much"));
     }
@@ -886,15 +894,15 @@ impl Drop for Sentinels {
 
 /// An inventory of this Mac. It looks again only for [`Fault::Unsettled`], and off this
 /// thread, so that closing connections can finish meanwhile.
-pub(super) async fn take(manifest: &Manifest) -> Result<Inventory, Fault> {
+pub(super) async fn take(manifest: &Manifest, children: &Children) -> Result<Inventory, Fault> {
     let mut look = 1;
     loop {
-        let manifest = manifest.clone();
+        let (manifest, children) = (manifest.clone(), children.clone());
         let once = tokio::task::spawn_blocking(move || {
             let failed = |error: io::Error| Fault::Tool(format!("sentinels: {error}"));
             let sentinels = Sentinels::open(&manifest.root).map_err(failed)?;
             let open = sentinels.endpoints().map_err(failed)?;
-            collect(&mut Macos, &manifest, &open)
+            collect(&mut Macos(children), &manifest, &open)
         });
         let found = once.await;
         match found.unwrap_or_else(|_| Err(Fault::Tool("did not finish".into()))) {
@@ -919,6 +927,7 @@ pub enum Stage {
 /// The inventories of one trial, each compared with the one before.
 pub struct Watch {
     manifest: Manifest,
+    children: Children,
     stale: Vec<PathBuf>,
     before: Option<Inventory>,
     report: Vec<(Stage, Json)>,
@@ -926,8 +935,13 @@ pub struct Watch {
 
 impl Watch {
     /// `owners` are what runs at [`Stage::Started`], the trial first. `stale` is what the
-    /// store leaves behind when it is killed.
-    pub fn new(root: &Path, owners: Vec<Owner>, stale: Vec<PathBuf>) -> Result<Self> {
+    /// store leaves behind when it is killed. The tools go into the account of `children`.
+    pub fn new(
+        root: &Path,
+        owners: Vec<Owner>,
+        stale: Vec<PathBuf>,
+        children: &Children,
+    ) -> Result<Self> {
         let manifest = Manifest {
             root: root.to_owned(),
             uid: std::fs::symlink_metadata(root)?.uid(),
@@ -938,6 +952,7 @@ impl Watch {
         manifest.validate()?;
         Ok(Watch {
             manifest,
+            children: children.clone(),
             stale,
             before: None,
             report: Vec::new(),
@@ -958,7 +973,7 @@ impl Watch {
             self.manifest.owners.retain(|o| o.role != Role::Store);
             self.manifest.stale = std::mem::take(&mut self.stale);
         }
-        let now = take(&self.manifest).await?;
+        let now = take(&self.manifest, &self.children).await?;
         if let Some(before) = &self.before {
             now.unchanged(before)?;
         }
@@ -966,6 +981,21 @@ impl Watch {
         self.report.push((stage, redacted));
         self.before = Some(now);
         Ok(())
+    }
+
+    /// As if all three inventories had been made, and this was the last.
+    #[cfg(test)]
+    pub(super) fn ending_with(mut self, last: Inventory) -> Self {
+        let stages = [Stage::Started, Stage::Finished, Stage::Stopped];
+        self.report = stages.map(|stage| (stage, Json::Null)).into();
+        self.before = Some(last);
+        self
+    }
+
+    /// Whether the last inventory, with the store ended, showed no process but the owners.
+    pub fn alone(&self) -> bool {
+        let last = self.before.as_ref().filter(|_| self.report.len() == 3);
+        last.is_some_and(|last| last.processes.len() == self.manifest.owners.len())
     }
 
     /// What was found, if every inventory was made.

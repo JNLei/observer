@@ -5,9 +5,10 @@
 //! control that applies is caught by the check written for it, and every proof
 //! holds.
 
-use anyhow::{anyhow, bail, ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value as Json};
 use std::path::PathBuf;
+use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use storage_bench::bbolt_proofs;
 use storage_bench::bbolt_server::BboltServer;
@@ -16,11 +17,12 @@ use storage_bench::clickhouse_server::ClickHouseServer;
 use storage_bench::contract::Adapter;
 use storage_bench::controls::{Broken, Fault, SpansOnly};
 use storage_bench::harness::LokiHarness;
+use storage_bench::log_reads::attempt::attempt;
 use storage_bench::loki::Loki;
 use storage_bench::suite::{self, Config, Harness, Report, Verdict};
 use storage_bench::victoriatraces_proofs;
 use storage_bench::victoriatraces_server::VictoriaTracesServer;
-use tokio::signal::unix::{signal, SignalKind};
+use tokio::runtime::Runtime;
 
 const USAGE: &str =
     "usage: storage-bench --store loki|clickhouse|victoriatraces|bbolt --bin <server> \
@@ -28,7 +30,7 @@ const USAGE: &str =
                      [--recovery | --retrieval [--time-base-ns <ns>]] --out <report.json>\n\
        storage-bench --store bbolt --bin <server> --proofs-only <new directory>\n\
        storage-bench --store loki|clickhouse --bin <server> [--config <loki.yaml>] \
-                     --log-reads <observe> --out <report.json>";
+                     --log-reads <observe> --cleanup <new receipt.json> --out <report.json>";
 
 struct Arguments {
     store: String,
@@ -42,12 +44,14 @@ struct Arguments {
     proofs_only: Option<PathBuf>,
     /// The `observe` binary of the draft log reads.
     log_reads: Option<PathBuf>,
+    /// Where the account of their processes goes.
+    cleanup: Option<PathBuf>,
 }
 
 fn arguments() -> Result<Arguments> {
     let (mut store, mut binary, mut config, mut out) = (None, None, None, None);
     let (mut recovery, mut retrieval, mut time_base_ns) = (false, false, None);
-    let (mut proofs_only, mut log_reads) = (None, None);
+    let (mut proofs_only, mut log_reads, mut cleanup) = (None, None, None);
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
         if flag == "--recovery" {
@@ -67,6 +71,7 @@ fn arguments() -> Result<Arguments> {
             "--time-base-ns" => time_base_ns = Some(value.parse().context(USAGE)?),
             "--proofs-only" => proofs_only = Some(PathBuf::from(value)),
             "--log-reads" => log_reads = Some(PathBuf::from(value)),
+            "--cleanup" => cleanup = Some(PathBuf::from(value)),
             _ => bail!("unknown argument {flag}; {USAGE}"),
         }
     }
@@ -93,6 +98,7 @@ fn arguments() -> Result<Arguments> {
         log_reads.is_none() || !(recovery || retrieval || proofs_only.is_some()),
         USAGE
     );
+    ensure!(log_reads.is_some() == cleanup.is_some(), USAGE);
     Ok(Arguments {
         store,
         binary,
@@ -103,6 +109,7 @@ fn arguments() -> Result<Arguments> {
         time_base_ns,
         proofs_only,
         log_reads,
+        cleanup,
     })
 }
 
@@ -161,9 +168,35 @@ async fn trial<A: Adapter, H: Harness>(
     (ok, report, controls)
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+/// Short, because a Unix socket path has to fit in about 100 bytes.
+fn directory() -> PathBuf {
+    std::env::temp_dir().join(format!("obs-st-{}", std::process::id()))
+}
+
+fn main() -> Result<ExitCode> {
     let arguments = arguments()?;
+    let (Some(observe), Some(receipt)) = (&arguments.log_reads, &arguments.cleanup) else {
+        Runtime::new()?.block_on(run(arguments))?;
+        return Ok(ExitCode::SUCCESS);
+    };
+    let in_time = attempt(
+        &arguments.store,
+        &arguments.binary,
+        arguments.config.as_deref(),
+        observe,
+        &directory(),
+        &arguments.out,
+        receipt,
+    )?;
+    if !in_time {
+        // Neither 0 nor 1, so that it agrees with no receipt.
+        return Ok(ExitCode::from(2));
+    }
+    println!("log reads passed; report in {}", arguments.out.display());
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn run(arguments: Arguments) -> Result<()> {
     if let Some(location) = &arguments.proofs_only {
         let passed = bbolt_proofs::proofs_only(&arguments.binary, location).await?;
         ensure!(passed, "proofs failed; see {}", location.display());
@@ -171,8 +204,7 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
-    // Short, because a Unix socket path has to fit in about 100 bytes.
-    let directory = std::env::temp_dir().join(format!("obs-st-{}", std::process::id()));
+    let directory = directory();
     if arguments.recovery {
         let document = storage_bench::recovery::run(
             &arguments.store,
@@ -190,28 +222,6 @@ async fn main() -> Result<()> {
         );
         std::fs::remove_dir_all(&directory)?;
         println!("recovery passed; report in {}", arguments.out.display());
-        return Ok(());
-    }
-    if let Some(observe) = &arguments.log_reads {
-        // Cancelled from outside, drop the run, which ends the processes it started.
-        let mut terminate = signal(SignalKind::terminate())?;
-        let mut interrupt = signal(SignalKind::interrupt())?;
-        let trial = storage_bench::log_reads::run::run(
-            &arguments.store,
-            &arguments.binary,
-            arguments.config.as_deref(),
-            observe,
-            &directory,
-        );
-        let document = tokio::select! {
-            document = trial => document,
-            _ = terminate.recv() => Err(anyhow!("cancelled by SIGTERM")),
-            _ = interrupt.recv() => Err(anyhow!("cancelled by SIGINT")),
-        }
-        .with_context(|| format!("what there was is in {}", directory.display()))?;
-        std::fs::write(&arguments.out, format!("{document:#}\n"))?;
-        std::fs::remove_dir_all(&directory)?;
-        println!("log reads passed; report in {}", arguments.out.display());
         return Ok(());
     }
     let mut spans_only = Json::Null;

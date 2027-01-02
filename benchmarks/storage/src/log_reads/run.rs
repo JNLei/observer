@@ -8,7 +8,8 @@
 use super::inventory::{Owner, Role, Stage, Watch};
 use super::{Claim, Refusal, Root, Service, EPOCH_NS};
 use crate::{
-    clickhouse_server::ClickHouseServer,
+    children::{Children, Closes, Kind, Owned},
+    clickhouse_server::{ClickHouseServer, MEMORY_LIMIT},
     contract::*,
     controls::{Broken, Fault},
     harness::LokiHarness,
@@ -34,19 +35,23 @@ use serde_json::{json, Value as Json};
 use sha2::{Digest, Sha256};
 use std::{
     fs::File,
+    future::Future,
     net::SocketAddr,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Command, Stdio},
     time::Duration,
 };
 use tokio::{
-    net::TcpStream,
+    io::{AsyncBufReadExt, AsyncReadExt, BufReader},
+    net::{unix::pipe, TcpStream},
     task::{JoinSet, LocalSet},
     time::timeout,
 };
 
 const TRIAL_TIME: Duration = Duration::from_secs(180);
+/// Most of the line in which `observe` says where it listens.
+const LINE_BYTES: u64 = 64;
 const MINUTE: u64 = 60_000_000_000;
 const HOUR: u64 = 60 * MINUTE;
 
@@ -583,20 +588,15 @@ pub(super) async fn trial<A: Adapter>(
     }))
 }
 
-/// A child of this process, ended with it.
-struct Process(Child);
-
-impl Drop for Process {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-/// The same binary with the same settings for every store.
-fn serve(binary: &Path, root: &Root) -> Result<(Process, SocketAddr)> {
-    use std::io::{BufRead, BufReader};
-    let child = Command::new(binary)
+/// The same binary with the same settings for every store. Waiting for its first line holds
+/// no thread: dropped, it closes the pipe and ends the process.
+pub(super) async fn serve(
+    binary: &Path,
+    root: &Root,
+    children: &Children,
+) -> Result<(Owned, SocketAddr)> {
+    let mut command = Command::new(binary);
+    command
         .arg("serve")
         .arg(root.authority())
         .env_clear()
@@ -604,15 +604,19 @@ fn serve(binary: &Path, root: &Root) -> Result<(Process, SocketAddr)> {
         .env("OBSERVE_LOG_READ_SOCKET", root.socket())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(File::create(root.path().join("observe.log"))?)
-        .spawn()
-        .context("starting observe")?;
-    let mut process = Process(child);
+        .stderr(File::create(root.path().join("observe.log"))?);
+    let child = children.spawn(Kind::Observe, &mut command);
+    let mut child = child.context("starting observe")?;
+    let stdout = child.stdout().context("stdout")?;
+    let stdout = pipe::Receiver::from_owned_fd(stdout.into())?;
     let mut line = String::new();
-    let stdout = process.0.stdout.take().context("stdout")?;
-    BufReader::new(stdout).read_line(&mut line)?;
-    let at = line.trim().strip_prefix("LISTENING ").context("observe")?;
-    Ok((process, at.parse()?))
+    let mut stdout = BufReader::new(stdout.take(LINE_BYTES));
+    stdout.read_line(&mut line).await?;
+    // A line without its end was cut off, or is too long.
+    let at = line.strip_suffix('\n');
+    let at = at.and_then(|line| line.strip_prefix("LISTENING "));
+    let at = at.context("observe did not say where it listens")?;
+    Ok((child, at.parse()?))
 }
 
 fn digest(path: &Path) -> Result<String> {
@@ -621,33 +625,79 @@ fn digest(path: &Path) -> Result<String> {
     Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// One pinned store in a new `directory`, which the caller removes.
+/// The trial did not end in time.
+#[derive(Debug)]
+pub struct Deadline;
+
+impl std::fmt::Display for Deadline {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "trial deadline")
+    }
+}
+
+impl std::error::Error for Deadline {}
+
+/// One pinned store in a new `directory`, which the caller removes. However this ends, every
+/// process it started itself is in the account of `children`, which is closed then.
 pub async fn run(
     store: &str,
     binary: &Path,
     config: Option<&Path>,
     observe: &Path,
     directory: &Path,
+    children: &Children,
 ) -> Result<Json> {
-    let trial = LocalSet::new();
-    let trial = trial.run_until(run_store(store, binary, config, observe, directory));
-    timeout(TRIAL_TIME, trial).await.context("trial deadline")?
+    let trial = run_store(store, binary, config, observe, directory, children);
+    within(TRIAL_TIME, children, trial).await
 }
 
-async fn run_store(
+/// Run `trial` for at most `limit`. The account closes before an unfinished trial is dropped,
+/// so that no helper starts a process while the others are ended.
+pub(super) async fn within<T>(
+    limit: Duration,
+    children: &Children,
+    trial: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    let local = LocalSet::new();
+    let trial = local.run_until(trial);
+    tokio::pin!(trial);
+    // Declared last, so dropped first, also when this future is dropped itself.
+    let _closes = Closes(children);
+    match timeout(limit, trial.as_mut()).await {
+        Ok(done) => done,
+        Err(_) => Err(Deadline.into()),
+    }
+}
+
+/// What a trial that held has to report, and what its inventories say of descendants. After a
+/// failed step nothing is said of them, whatever was seen before: nobody saw the end.
+pub(super) fn settle(
+    done: Result<Json>,
+    watch: Watch,
+    children: &Children,
+) -> Result<(Json, Json)> {
+    let report = done?;
+    if watch.alone() {
+        children.no_descendants();
+    }
+    Ok((report, watch.report()?))
+}
+
+pub(super) async fn run_store(
     store: &str,
     binary: &Path,
     config: Option<&Path>,
     observe: &Path,
     directory: &Path,
+    children: &Children,
 ) -> Result<Json> {
     let root = Root::create(directory)?;
     let mut operator = Operator::provision(&root)?;
-    let (process, at) = serve(observe, &root)?;
+    let (mut process, at) = serve(observe, &root, children).await?;
     operator.served_at(at);
     // The epoch ends now: Loki takes nothing much later, nor anything two days old.
     let start = u64::try_from(observer_observe::now_ns())? - EPOCH_NS;
-    let observe_owner = Owner::new(Role::Observe, process.0.id(), &[at], &[]);
+    let observe_owner = Owner::new(Role::Observe, process.id(), &[at], &[]);
     // This process has the reader, and the relay of each harness.
     let trial_owner = |tcp: &[SocketAddr], unix: &[PathBuf]| {
         let unix = [&[root.socket()], unix].concat();
@@ -656,7 +706,9 @@ async fn run_store(
     let (mut report, listening) = match store {
         "loki" => {
             let config = config.context("Loki needs its configuration")?;
-            let mut server = LokiHarness::start(binary, config, &root.store()).await?;
+            let place = root.store();
+            let server = LokiHarness::start_counted(binary, config, &place, children);
+            let mut server = server.await?;
             let pid = server.pid().context("loki")?;
             let http = server.store_socket();
             let owners = vec![
@@ -670,27 +722,29 @@ async fn run_store(
                 ),
             ];
             // Killed, it leaves its socket's file.
-            let mut watch = Watch::new(root.path(), owners, vec![http])?;
+            let mut watch = Watch::new(root.path(), owners, vec![http], children)?;
             let adapter = Box::leak(Box::new(Loki::new(server.socket())));
             let look = async |stage| watch.check(stage).await;
             let stop = || server.kill();
-            let report = self::trial(adapter, &root, &operator, start, stop, look).await?;
-            (report, watch.report()?)
+            let done = self::trial(adapter, &root, &operator, start, stop, look).await;
+            settle(done, watch, children)?
         }
         "clickhouse" => {
-            let mut server = ClickHouseServer::start(binary, &root.store()).await?;
+            let place = root.store();
+            let server = ClickHouseServer::start_counted(binary, &place, MEMORY_LIMIT, children);
+            let mut server = server.await?;
             let pid = server.pid().context("clickhouse")?;
             let owners = vec![
                 trial_owner(&[server.relay()], &[]),
                 observe_owner,
                 Owner::new(Role::Store, pid, &[server.address()], &[]),
             ];
-            let mut watch = Watch::new(root.path(), owners, Vec::new())?;
+            let mut watch = Watch::new(root.path(), owners, Vec::new(), children)?;
             let adapter = Box::leak(Box::new(server.adapter()));
             let look = async |stage| watch.check(stage).await;
             let stop = || server.kill();
-            let report = self::trial(adapter, &root, &operator, start, stop, look).await?;
-            (report, watch.report()?)
+            let done = self::trial(adapter, &root, &operator, start, stop, look).await;
+            settle(done, watch, children)?
         }
         other => bail!("no log reads over {other}"),
     };
@@ -698,6 +752,7 @@ async fn run_store(
         let mode = std::fs::symlink_metadata(private)?.mode();
         ensure!(mode & 0o077 == 0, "{} is not private", private.display());
     }
+    process.end().context("ending observe")?;
     report["store"] = json!(store);
     report["listening"] = listening;
     report["observe_sha256"] = json!(digest(observe)?);

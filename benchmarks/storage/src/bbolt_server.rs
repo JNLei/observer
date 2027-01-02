@@ -299,7 +299,7 @@ fn kill_live(owned: &mut Option<Child>) -> Result<u32> {
 
 /// What waiting for a check needs of its process, so that the time limit can be
 /// tested without one.
-trait Awaited {
+pub(crate) trait Awaited {
     fn try_wait(&mut self) -> io::Result<Option<ExitStatus>>;
     fn kill(&mut self) -> io::Result<()>;
     fn wait(&mut self) -> io::Result<ExitStatus>;

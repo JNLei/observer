@@ -3,6 +3,8 @@
 //! must fail for that.
 
 use super::inventory::*;
+use super::run::settle;
+use crate::children::Children;
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
@@ -736,7 +738,8 @@ impl Drop for Scratch {
 fn a_tool_runs_within_limits() {
     let run = |tool: &str, arguments: &[&str], time| {
         let arguments: Vec<String> = arguments.iter().map(|a| a.to_string()).collect();
-        run_tool(Path::new(tool), &arguments, Duration::from_millis(time))
+        let time = Duration::from_millis(time);
+        run_tool(Path::new(tool), &arguments, time, &Children::default())
     };
     let kind = |result: io::Result<Output>| result.unwrap_err().kind();
     assert_eq!(
@@ -785,7 +788,7 @@ fn elsewhere_there_is_no_inventory() {
     let root = Scratch::new();
     let pid = std::process::id();
     let owners = vec![Owner::new(Role::Trial, pid, &[], &[])];
-    let mut watch = Watch::new(&root.0, owners, Vec::new()).unwrap();
+    let mut watch = Watch::new(&root.0, owners, Vec::new(), &Children::default()).unwrap();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build();
@@ -799,7 +802,7 @@ fn elsewhere_there_is_no_inventory() {
 #[cfg(target_os = "macos")]
 mod real {
     use super::*;
-    use crate::log_reads::{tests, Root};
+    use crate::log_reads::{attempt::Listener, tests, Root};
     use std::{
         io::{BufRead, BufReader},
         net::{SocketAddr, TcpListener, UdpSocket},
@@ -853,6 +856,10 @@ mod real {
             let _ = self.0.kill();
             let _ = self.0.wait();
         }
+    }
+
+    async fn take(manifest: &Manifest) -> Result<Inventory, Fault> {
+        super::take(manifest, &Children::default()).await
     }
 
     fn within(root: &Path, owners: Vec<Owner>) -> Manifest {
@@ -949,15 +956,44 @@ mod real {
         if alone("the_trial_is_watched_at_every_stage").is_some() {
             return;
         }
-        let steps = async {
+        let steps = async |holds: bool| {
             let scratch = Scratch::new();
             let root = Root::create(&scratch.0.join("t")).unwrap();
             let mut tasks = tokio::task::JoinSet::new();
             let (operator, at) = tests::observe_at(&root, &mut tasks).await;
             let owner = Owner::new(Role::Trial, std::process::id(), &[at], &[root.socket()]);
-            let mut watch = Watch::new(root.path(), vec![owner], Vec::new()).unwrap();
+            let children = Children::default();
+            // It waits for signals all the time, and has files open for it.
+            let (_listener, _told) = Listener::start(&children).unwrap();
+            let mut watch = Watch::new(root.path(), vec![owner], Vec::new(), &children).unwrap();
+            assert!(!watch.alone(), "nothing was looked at");
             tests::watched(&root, &operator, async |stage| watch.check(stage).await).await;
-            let report = watch.report().unwrap();
+            assert!(watch.alone());
+            let tools = &children.receipt("loki", "passed")["children"]["tool"];
+            assert!(
+                (9..=27).contains(&tools["reaped"].as_u64().unwrap()),
+                "{tools}"
+            );
+            // A store, which has ended. Even after all three inventories, a step that failed
+            // leaves it open whether it had descendants.
+            let kind = crate::children::Kind::Store;
+            drop(children.spawn(kind, &mut Command::new("/usr/bin/true")));
+            let done = match holds {
+                true => Ok(serde_json::Value::Null),
+                false => Err(anyhow::anyhow!("a test")),
+            };
+            let settled = settle(done, watch, &children);
+            children.close();
+            assert_eq!(children.clean(), holds);
+            if !holds {
+                assert_eq!(settled.unwrap_err().to_string(), "a test");
+                assert_eq!(
+                    children.receipt("loki", "failed")["descendants"],
+                    "unverified"
+                );
+                return;
+            }
+            let report = settled.unwrap().1;
             let expected = serde_json::json!({"trial": {"descendants": 0,
                 "tcp4_listening": ["127.0.0.1"], "tcp6_listening": [], "udp4_bound": [],
                 "udp6_bound": [], "unix_bound": ["socket/logs"]}});
@@ -965,7 +1001,55 @@ mod real {
                 assert_eq!(report[stage], expected, "{stage}");
             }
         };
-        tokio::task::LocalSet::new().run_until(steps).await;
+        let both = async {
+            steps(true).await;
+            steps(false).await;
+        };
+        tokio::task::LocalSet::new().run_until(both).await;
+    }
+}
+
+/// Only a trial that held, and whose last inventory showed nobody else, says that no
+/// descendant is left.
+#[test]
+fn what_did_not_hold_leaves_descendants_open() {
+    let last = |mut fake: Fake| {
+        let mut stopped = manifest();
+        stopped.owners.pop();
+        fake.processes.retain(|p| p.0 != STORE);
+        fake.nodes
+            .remove(&Path::new(ROOT).join("store/loki-http:0"));
+        collect(&mut fake, &stopped, &sentinels()).unwrap()
+    };
+    let mut other = Fake::new();
+    other.processes.push((104, OBSERVE, USER));
+    let files = ["fcwd|tDIR|n/|", "ftxt|tREG|n/bin/y|"];
+    other.files.insert(104, files.map(String::from).into());
+    for (holds, last, clean) in [
+        (true, Some(last(Fake::new())), true),
+        (false, Some(last(Fake::new())), false),
+        (true, Some(last(other)), false),
+        (true, None, false),
+        (false, None, false),
+    ] {
+        let (root, children) = (Scratch::new(), Children::default());
+        let kind = crate::children::Kind::Store;
+        let store = children.spawn(kind, &mut std::process::Command::new("/usr/bin/true"));
+        drop(store.unwrap());
+        let owners = [(Role::Trial, TRIAL), (Role::Observe, OBSERVE)];
+        let owners = owners.map(|(role, pid)| Owner::new(role, pid, &[], &[]));
+        let mut watch = Watch::new(&root.0, owners.into(), Vec::new(), &children).unwrap();
+        let all = last.is_some();
+        if let Some(last) = last {
+            watch = watch.ending_with(last);
+        }
+        let done = match holds {
+            true => Ok(serde_json::Value::Null),
+            false => Err(anyhow::anyhow!("a test")),
+        };
+        assert_eq!(settle(done, watch, &children).is_ok(), holds && all);
+        children.close();
+        assert_eq!(children.clean(), clean, "{holds} {all}");
     }
 }
 
@@ -975,7 +1059,7 @@ async fn no_inventory_can_be_left_out() {
     let root = Scratch::new();
     let owners = || vec![Owner::new(Role::Trial, std::process::id(), &[], &[])];
     for stage in [Stage::Finished, Stage::Stopped] {
-        let mut watch = Watch::new(&root.0, owners(), Vec::new()).unwrap();
+        let mut watch = Watch::new(&root.0, owners(), Vec::new(), &Children::default()).unwrap();
         let error = watch.check(stage).await.unwrap_err();
         assert!(error.to_string().contains("out of order"), "{error}");
         assert!(watch.report().is_err());

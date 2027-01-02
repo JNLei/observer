@@ -14,12 +14,15 @@
 //!
 //! See `docs/implementation/p2-synthetic-log-swap.md`.
 
+pub mod attempt;
 #[cfg(test)]
 mod diagnosis_tests;
 pub mod inventory;
 #[cfg(test)]
 mod inventory_tests;
 pub mod run;
+#[cfg(test)]
+mod start_tests;
 #[cfg(test)]
 mod tests;
 

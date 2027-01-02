@@ -8,6 +8,7 @@
 pub mod bbolt;
 pub mod bbolt_proofs;
 pub mod bbolt_server;
+pub mod children;
 pub mod clickhouse;
 pub mod clickhouse_proofs;
 pub mod clickhouse_server;
