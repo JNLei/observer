@@ -159,10 +159,13 @@ reference fetch of log metadata in `backend/observe`, on the authority above and
 
 - It adds no right, no credential and no way to issue one.
 - The backend has no authentication, so it is reached only through a Unix socket in a
-  directory private to the operator. Processes of the same user are trusted.
+  directory private to the operator, and only if that socket and its listener are the
+  operator's. Processes of the same user are trusted.
 - It names tenants to the backend by name, unlike choice 2, because the synthetic consumer
   stamps names. They are unique and are not changed, but only within one authority, so a
   store must not be used with another one. A production path needs the immutable key.
+- Its second part, a [trial](../implementation/p2-synthetic-log-swap.md), put a bounded
+  reader over pinned Loki and ClickHouse behind it, with seeded logs and no agent.
 - It is not the investigation API of [ADR-021](ADR-021-investigation-api.md), freezes no
   interface and selects no engine. G2, G6, TEST-006 and TEST-011 stay open.
 

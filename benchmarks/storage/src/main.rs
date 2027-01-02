@@ -5,7 +5,7 @@
 //! control that applies is caught by the check written for it, and every proof
 //! holds.
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde_json::{json, Value as Json};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -20,12 +20,15 @@ use storage_bench::loki::Loki;
 use storage_bench::suite::{self, Config, Harness, Report, Verdict};
 use storage_bench::victoriatraces_proofs;
 use storage_bench::victoriatraces_server::VictoriaTracesServer;
+use tokio::signal::unix::{signal, SignalKind};
 
 const USAGE: &str =
     "usage: storage-bench --store loki|clickhouse|victoriatraces|bbolt --bin <server> \
                      [--config <loki.yaml>] \
                      [--recovery | --retrieval [--time-base-ns <ns>]] --out <report.json>\n\
-       storage-bench --store bbolt --bin <server> --proofs-only <new directory>";
+       storage-bench --store bbolt --bin <server> --proofs-only <new directory>\n\
+       storage-bench --store loki|clickhouse --bin <server> [--config <loki.yaml>] \
+                     --log-reads <observe> --out <report.json>";
 
 struct Arguments {
     store: String,
@@ -37,12 +40,14 @@ struct Arguments {
     time_base_ns: Option<u64>,
     /// The attempt location of the bbolt proofs alone.
     proofs_only: Option<PathBuf>,
+    /// The `observe` binary of the draft log reads.
+    log_reads: Option<PathBuf>,
 }
 
 fn arguments() -> Result<Arguments> {
     let (mut store, mut binary, mut config, mut out) = (None, None, None, None);
     let (mut recovery, mut retrieval, mut time_base_ns) = (false, false, None);
-    let mut proofs_only = None;
+    let (mut proofs_only, mut log_reads) = (None, None);
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
         if flag == "--recovery" {
@@ -61,6 +66,7 @@ fn arguments() -> Result<Arguments> {
             "--out" => out = Some(PathBuf::from(value)),
             "--time-base-ns" => time_base_ns = Some(value.parse().context(USAGE)?),
             "--proofs-only" => proofs_only = Some(PathBuf::from(value)),
+            "--log-reads" => log_reads = Some(PathBuf::from(value)),
             _ => bail!("unknown argument {flag}; {USAGE}"),
         }
     }
@@ -83,6 +89,10 @@ fn arguments() -> Result<Arguments> {
         !(recovery && retrieval) && (retrieval || time_base_ns.is_none()),
         USAGE
     );
+    ensure!(
+        log_reads.is_none() || !(recovery || retrieval || proofs_only.is_some()),
+        USAGE
+    );
     Ok(Arguments {
         store,
         binary,
@@ -92,6 +102,7 @@ fn arguments() -> Result<Arguments> {
         retrieval,
         time_base_ns,
         proofs_only,
+        log_reads,
     })
 }
 
@@ -179,6 +190,28 @@ async fn main() -> Result<()> {
         );
         std::fs::remove_dir_all(&directory)?;
         println!("recovery passed; report in {}", arguments.out.display());
+        return Ok(());
+    }
+    if let Some(observe) = &arguments.log_reads {
+        // Cancelled from outside, drop the run, which ends the processes it started.
+        let mut terminate = signal(SignalKind::terminate())?;
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        let trial = storage_bench::log_reads::run::run(
+            &arguments.store,
+            &arguments.binary,
+            arguments.config.as_deref(),
+            observe,
+            &directory,
+        );
+        let document = tokio::select! {
+            document = trial => document,
+            _ = terminate.recv() => Err(anyhow!("cancelled by SIGTERM")),
+            _ = interrupt.recv() => Err(anyhow!("cancelled by SIGINT")),
+        }
+        .with_context(|| format!("what there was is in {}", directory.display()))?;
+        std::fs::write(&arguments.out, format!("{document:#}\n"))?;
+        std::fs::remove_dir_all(&directory)?;
+        println!("log reads passed; report in {}", arguments.out.display());
         return Ok(());
     }
     let mut spans_only = Json::Null;

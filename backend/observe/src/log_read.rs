@@ -6,7 +6,8 @@
 //! event times and severity numbers. The tenant comes from the authority, never from the
 //! request. The logs come from a backend behind a Unix socket in a directory that only the
 //! operator can enter. It has no authentication of its own, so nothing but this process
-//! may reach it: no TCP port, no redirect, no proxy.
+//! may reach it: no TCP port, no redirect, no proxy. Nor is anything sent to it unless the
+//! socket and the process that listens there are the operator's too.
 //!
 //! A reply of the backend that breaks the contract anywhere is refused whole. That cannot
 //! show that a store kept tenants apart, only that the backend says so for each row.
@@ -26,7 +27,10 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    fs,
+    io::ErrorKind,
     ops::Range,
+    os::unix::fs::{FileTypeExt, MetadataExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
@@ -205,14 +209,23 @@ impl References {
 /// The draft reads, if they are switched on.
 pub(crate) struct LogReads {
     socket: PathBuf,
+    /// Who must own the socket and listen there: the user of this process.
+    owner: u32,
     ttl: Duration,
     lane: Arc<Lane>,
     references: Mutex<References>,
 }
 
-/// Whether only the operator can reach `socket`. It need not exist yet.
-fn private_socket(socket: &Path) -> Result<()> {
-    check_private(socket.parent().ok_or(Error::Invalid)?, true)
+/// Whether only the operator can reach `socket`, and whether what is there is a socket of
+/// `owner`: no link, which could lead out of the directory, and no second name for one.
+/// Its own mode does not matter in such a directory. `false` if nothing is there.
+fn private_socket(socket: &Path, owner: u32) -> Result<bool> {
+    check_private(socket.parent().ok_or(Error::Invalid)?, true)?;
+    match fs::symlink_metadata(socket) {
+        Ok(m) if m.file_type().is_socket() && m.uid() == owner && m.nlink() == 1 => Ok(true),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        _ => Err(Error::Internal),
+    }
 }
 
 /// Run `f` off the async workers, because it waits for the authority.
@@ -223,14 +236,18 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'sta
 }
 
 impl LogReads {
-    /// Refuses a path that is no socket address or whose directory others can enter.
+    /// Refuses a path that is no socket address, whose directory others can enter, or where
+    /// there is anything but a socket of this user. It need not exist yet.
     pub(crate) fn new(socket: &Path, ttl: Duration) -> Result<Self> {
         if !socket.is_absolute() || std::os::unix::net::SocketAddr::from_pathname(socket).is_err() {
             return Err(Error::Invalid);
         }
-        private_socket(socket)?;
+        // SAFETY: geteuid takes no arguments and has no failure mode.
+        let owner = unsafe { libc::geteuid() };
+        private_socket(socket, owner)?;
         Ok(Self {
             socket: socket.to_owned(),
+            owner,
             ttl,
             lane: Lane::new(READS, 0, TENANT_READS, 0),
             references: Mutex::default(),
@@ -266,12 +283,16 @@ impl LogReads {
         limit: usize,
     ) -> Result<Page> {
         let (authority, access) = (authority.clone(), access.clone());
-        let socket = self.socket.clone();
+        let (socket, owner) = (self.socket.clone(), self.owner);
         let tenant = blocking(move || {
+            if private_socket(&socket, owner) != Ok(true) {
+                eprintln!("observe log read: the backend's socket is missing or not private");
+                return Err(Error::Unavailable);
+            }
             // The name is what the consumer stamps on each log. It is unique, and nothing
             // renames a tenant.
-            let tenant = private_socket(&socket)
-                .and_then(|()| authority.tenant_name(access.tenant_id()))
+            let tenant = authority
+                .tenant_name(access.tenant_id())
                 .map_err(|_| Error::Unavailable)?;
             authority.recheck_log_metadata(&access)?;
             Ok(tenant)
@@ -293,6 +314,10 @@ impl LogReads {
         let stream = UnixStream::connect(&self.socket)
             .await
             .map_err(|_| "cannot be reached")?;
+        // What is connected to, also if the socket was replaced since it was looked at.
+        if !stream.peer_cred().is_ok_and(|p| p.uid() == self.owner) {
+            return Err("belongs to another user");
+        }
         let (mut sender, connection) = http1::Builder::new()
             .max_buf_size(8192)
             .max_headers(32)
@@ -472,6 +497,48 @@ mod tests {
         held.add(reader(READERS), some(0..1), now + TTL, TTL)
             .unwrap();
         assert_eq!(held.0.len(), 1);
+    }
+
+    /// The owner decides, of the socket's node and of whoever listens. Changing a real owner
+    /// takes root, so the same socket is held against another user.
+    #[test]
+    fn a_socket_of_another_user_gets_nothing() {
+        use std::{io::Read, os::unix::net::UnixListener};
+        let name = format!("obs-lr-{}", random_hex::<4>().unwrap());
+        let dir = std::env::temp_dir().join(name);
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        let socket = dir.join("b.sock");
+        let mut reads = LogReads::new(&socket, TTL).unwrap();
+        let me = reads.owner;
+        assert_eq!(private_socket(&socket, me), Ok(false));
+        let listener = UnixListener::bind(&socket).unwrap();
+        assert_eq!(private_socket(&socket, me), Ok(true));
+        assert_eq!(private_socket(&socket, me + 1), Err(Error::Internal));
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        // What arrives if the backend hangs up after the first bytes, or at the end.
+        let mut ask = |owner| {
+            reads.owner = owner;
+            let listener = listener.try_clone().unwrap();
+            let heard = std::thread::spawn(move || {
+                let mut bytes = [0; 64];
+                let n = listener.accept().unwrap().0.read(&mut bytes).unwrap();
+                bytes[..n].to_vec()
+            });
+            let fault = runtime
+                .block_on(reads.exchange("/x", "{}".into()))
+                .unwrap_err();
+            (fault, heard.join().unwrap())
+        };
+        assert_eq!(ask(me + 1), ("belongs to another user", vec![]));
+        let (fault, heard) = ask(me);
+        assert_eq!(fault, "did not answer");
+        assert!(heard.starts_with(b"POST /x"), "control");
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

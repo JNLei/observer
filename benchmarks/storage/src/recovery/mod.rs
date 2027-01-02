@@ -4,6 +4,8 @@
 mod reply_loss;
 mod shim;
 
+pub(crate) use shim::stamp;
+
 use crate::{
     clickhouse_server::ClickHouseServer, contract::*, harness::LokiHarness, suite::Harness,
     victoriatraces_server::VictoriaTracesServer,

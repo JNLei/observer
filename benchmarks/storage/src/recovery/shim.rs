@@ -83,7 +83,8 @@ impl Batch {
     }
 }
 
-fn stamp<'a>(attrs: &'a [KeyValue], key: &str) -> Result<&'a str> {
+/// The one value of a stamp. Missing and repeated ones are errors.
+pub(crate) fn stamp<'a>(attrs: &'a [KeyValue], key: &str) -> Result<&'a str> {
     let mut matching = attrs.iter().filter(|attr| attr.key == key);
     let value = matching.next().and_then(|attr| attr.value.as_ref());
     ensure!(matching.next().is_none(), "repeated {key} stamp");
