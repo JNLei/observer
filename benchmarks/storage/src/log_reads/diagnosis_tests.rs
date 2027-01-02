@@ -293,6 +293,137 @@ async fn a_refused_lookup_says_which_read_failed() {
     LocalSet::new().run_until(steps).await;
 }
 
+const NOTHING_SENT: &str = "sent=false status=- code=- local=- body_bytes=- says=-";
+
+/// A failed first reply with a status, a phrase and a length, then a success: either is
+/// what a second exchange in the same watch must not inherit.
+fn earlier() -> [(Answer, &'static str); 2] {
+    [
+        (reply(504, "request timed out"), "says=request-timed-out"),
+        (reply(200, EMPTY), "status=200"),
+    ]
+}
+
+/// One watch may hold several exchanges, as when a control asks the store for every tenant.
+/// What is told is the latest one's alone.
+#[tokio::test]
+async fn a_second_exchange_inherits_nothing_from_the_first() {
+    let steps = async {
+        let request = || {
+            Request::builder()
+                .uri("/x")
+                .header("host", "localhost")
+                .body(Full::<Bytes>::default())
+                .unwrap()
+        };
+        for (first, said) in earlier() {
+            for (second, expected) in [
+                (
+                    Some(Answer::Stall(Vec::new())),
+                    "sent=true status=- code=- local=- body_bytes=- says=-",
+                ),
+                (
+                    Some(Answer::Say(Vec::new())),
+                    "sent=true status=- code=- local=Transport body_bytes=- says=-",
+                ),
+                (
+                    None,
+                    "sent=false status=- code=- local=Connect body_bytes=- says=-",
+                ),
+            ] {
+                let (one, two) = (Scratch::new(), Scratch::new());
+                let (first_at, _) = store(one.0.path(), vec![first.clone()]);
+                let second_at = match second {
+                    Some(answer) => store(two.0.path(), vec![answer]).0,
+                    None => two.0.path().join("nobody"),
+                };
+                let slot = Rc::new(Cell::new(Exchange::default()));
+                watch(slot.clone(), async {
+                    exchange(&first_at, request()).await.unwrap();
+                    assert!(slot.get().to_string().contains(said));
+                    let second = exchange(&second_at, request());
+                    let _ = timeout(Duration::from_millis(200), second).await;
+                })
+                .await;
+                assert_eq!(slot.get().to_string(), expected);
+            }
+        }
+    };
+    LocalSet::new().run_until(steps).await;
+}
+
+/// A pool for an invented server that answers one request.
+async fn invented(answer: Answer) -> Pool {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = listener.local_addr().unwrap();
+    spawn_local(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        serve(stream, answer, Rc::default()).await;
+    });
+    Pool::new(at, "reader".into(), SECRET.into()).sibling(Duration::from_millis(200))
+}
+
+/// The same for ClickHouse, also while a call still waits for a connection slot.
+#[tokio::test]
+async fn a_second_clickhouse_exchange_inherits_nothing_either() {
+    let steps = async {
+        for (first, said) in earlier() {
+            for (second, held, expected) in [
+                (
+                    Answer::Stall(Vec::new()),
+                    false,
+                    "sent=true status=- code=- local=Deadline body_bytes=- says=-",
+                ),
+                (
+                    Answer::Say(Vec::new()),
+                    false,
+                    "sent=true status=- code=- local=Transport body_bytes=- says=-",
+                ),
+                (Answer::Say(Vec::new()), true, NOTHING_SENT),
+            ] {
+                let one = invented(first.clone()).await;
+                let two = invented(second).await;
+                let _slots = match held {
+                    true => two.hold().await,
+                    false => None,
+                };
+                let slot = Rc::new(Cell::new(Exchange::default()));
+                watch(slot.clone(), async {
+                    assert!(one.send(&[], Vec::new()).await.is_ok());
+                    assert!(slot.get().to_string().contains(said));
+                    let second = two.send(&[], Vec::new());
+                    let _ = timeout(Duration::from_millis(500), second).await;
+                })
+                .await;
+                assert_eq!(slot.get().to_string(), expected);
+            }
+        }
+    };
+    LocalSet::new().run_until(steps).await;
+}
+
+/// The Loki adapter's own timer, waited out at its real length: before and after a status.
+#[tokio::test]
+async fn the_loki_adapters_timer_is_told() {
+    let steps = async {
+        let (one, two) = (Scratch::new(), Scratch::new());
+        let (silent, _) = store(one.0.path(), vec![Answer::Stall(Vec::new())]);
+        let (stalled, _) = store(two.0.path(), vec![Answer::Stall(head(504, "", 9))]);
+        let began = Instant::now();
+        let (silent, stalled) = tokio::join!(watched(&silent), watched(&stalled));
+        assert!(began.elapsed() >= Duration::from_secs(10));
+        assert_eq!(
+            silent.to_string(),
+            "sent=true status=- code=- local=Deadline body_bytes=- says=-"
+        );
+        assert_eq!(
+            stalled.to_string(),
+            "sent=true status=504 code=- local=Deadline body_bytes=- says=-"
+        );
+    };
+    LocalSet::new().run_until(steps).await;
+}
+
 /// Outside [`watch`] nothing is kept, and an adapter works as it did.
 #[tokio::test]
 async fn an_unwatched_call_keeps_nothing() {

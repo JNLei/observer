@@ -102,10 +102,17 @@ tokio::task_local! {
     static SLOT: Rc<Cell<Exchange>>;
 }
 
-/// Run `work`, and leave in `slot` what its exchange got to, also if it is not finished.
+/// Run `work`, and leave in `slot` what its latest exchange got to, also if it is not
+/// finished.
 pub(crate) async fn watch<F: Future>(slot: Rc<Cell<Exchange>>, work: F) -> F::Output {
     slot.set(Exchange::default());
     SLOT.scope(slot, work).await
+}
+
+/// A new exchange starts: nothing of an earlier one in the same watch is its own. An
+/// adapter calls this before it waits for anything.
+pub(crate) fn begin() {
+    note(|exchange| *exchange = Exchange::default());
 }
 
 /// Add to the exchange that is being watched, if one is.

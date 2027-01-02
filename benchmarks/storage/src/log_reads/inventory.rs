@@ -36,6 +36,8 @@ const WALKS: usize = 5;
 /// How often to look again when a closing connection cannot be told from a listener.
 const LOOKS: usize = 3;
 const SETTLE: Duration = Duration::from_millis(200);
+/// Most of a refused name's length that is told.
+const NAME_BYTES: usize = 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Kind {
@@ -516,8 +518,8 @@ fn socket(fields: &Fields<'_>) -> Result<Socket, Fault> {
 }
 
 /// What may be said of a refused record: numbers, and words from fixed lists. Of its name
-/// only the form and the length, except for a kernel control of Apple's. Nothing here says
-/// what the socket is for or whether it may be there.
+/// only what [`form_of`] gives. Nothing here says what the socket is for or whether it may
+/// be there.
 fn context(role: Role, descendant: bool, pid: u32, fields: &Fields<'_>) -> String {
     const DESCRIPTORS: [&str; 6] = ["cwd", "rtd", "twd", "txt", "err", "NOFD"];
     const TYPES: [&str; 19] = [
@@ -545,27 +547,29 @@ fn context(role: Role, descendant: bool, pid: u32, fields: &Fields<'_>) -> Strin
     )
 }
 
-/// The form of a name. The bracketed forms are as `lsof`'s source writes them upstream; the
-/// installed tool was not checked.
+/// The form of a name, and never any of its text: a fixed word, the numbers of a kernel
+/// control, and the length up to [`NAME_BYTES`]. The bracketed forms are as `lsof`'s source
+/// writes them upstream; the installed tool was not checked.
 fn form_of(name: Option<&str>) -> String {
     let Some(name) = name else {
         return "-".into();
     };
-    // `[ctl NAME id N unit N]`, with nothing else.
+    let length = match name.len() {
+        length if length > NAME_BYTES => format!("{NAME_BYTES}+"),
+        length => length.to_string(),
+    };
+    // `[ctl NAME id N unit N]`, with nothing else. The name is passed over.
     let control = || {
         let inner = name.strip_prefix("[ctl ")?.strip_suffix(']')?;
         let mut words = inner.split(' ');
-        let control = words.next().filter(|word| {
-            let plain = |b: u8| b.is_ascii_alphanumeric() || b"._-".contains(&b);
-            word.len() <= 64 && word.starts_with("com.apple.") && word.bytes().all(plain)
-        })?;
+        words.next()?;
         let mut number = |label| {
             (words.next() == Some(label)).then_some(())?;
             words.next()?.parse::<u32>().ok()
         };
         let (id, unit) = (number("id")?, number("unit")?);
         words.next().is_none().then_some(())?;
-        Some(format!("control({control} id={id} unit={unit})"))
+        Some(format!("control(id={id} unit={unit} bytes={length})"))
     };
     if let Some(control) = control() {
         return control;
@@ -578,7 +582,7 @@ fn form_of(name: Option<&str>) -> String {
         _ if name.starts_with('/') => "path",
         _ => "other",
     };
-    format!("{form}(bytes={})", name.len())
+    format!("{form}(bytes={length})")
 }
 
 /// Every endpoint of `tree`. A process that shows no directory or program was not read.

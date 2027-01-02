@@ -333,7 +333,13 @@ fn a_refused_record_is_described_and_still_refused() {
         (
             "f9|tsystm|d0x1|n[ctl com.apple.netsrc id 6 unit 1]|".into(),
             judged,
-            "fd=9 type=systm protocol=- name=control(com.apple.netsrc id=6 unit=1)".into(),
+            "fd=9 type=systm protocol=- name=control(id=6 unit=1 bytes=34)".into(),
+        ),
+        // A name that looks like one of Apple's is no more to be repeated.
+        (
+            format!("f9|tsystm|n[ctl com.apple.{secret} id 6 unit 1]|"),
+            judged,
+            "fd=9 type=systm protocol=- name=control(id=6 unit=1 bytes=45)".into(),
         ),
         (
             "f12|tsystm|".into(),
@@ -343,7 +349,7 @@ fn a_refused_record_is_described_and_still_refused() {
         (
             format!("f9|tsystm|n[ctl {secret} id 6 unit 1]|"),
             judged,
-            "fd=9 type=systm protocol=- name=control(bytes=35)".into(),
+            "fd=9 type=systm protocol=- name=control(id=6 unit=1 bytes=35)".into(),
         ),
         (
             format!("f9|tsystm|n[ctl com.apple.x id 6 unit 1 {secret}]|"),
@@ -363,7 +369,7 @@ fn a_refused_record_is_described_and_still_refused() {
         (
             format!("f9|t{long}|n{long}|"),
             judged,
-            "fd=9 type=other protocol=- name=other(bytes=100000)".into(),
+            "fd=9 type=other protocol=- name=other(bytes=1024+)".into(),
         ),
         (
             format!("f{secret}|tREG|n|"),

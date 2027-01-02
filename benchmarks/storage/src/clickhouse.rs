@@ -22,7 +22,7 @@ use crate::contract::{
     Declarations, LogData, Page, RecordId, Row, Signal, SpanData, StoreError, StoredRow, TenantId,
     TraceId, Window,
 };
-use crate::diagnosis::{note, Local};
+use crate::diagnosis::{begin, note, Local};
 use crate::promote::{promote, Field, Promoted, Value, LOG_FIELDS, SPAN_FIELDS, VERSION};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
@@ -208,6 +208,7 @@ impl Pool {
         params: &[(&str, String)],
         body: Vec<u8>,
     ) -> Result<Reply, StoreError> {
+        begin();
         let lost = |e: &dyn std::fmt::Display| StoreError::Indeterminate(e.to_string());
         let mut path = String::from("/?wait_end_of_query=1");
         for (name, value) in params {

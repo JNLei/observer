@@ -19,7 +19,7 @@ use crate::contract::{
     Adapter, BatchId, Call, Capability, Data, Declarations, LogData, Page, RecordId, Row, Signal,
     StoreError, StoredRow, TenantId, TraceId, Window,
 };
-use crate::diagnosis::{note, Local};
+use crate::diagnosis::{begin, note, Local};
 use crate::promote::{promote, Field, Promoted, Value, LOG_FIELDS, VERSION};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use bytes::Bytes;
@@ -81,6 +81,7 @@ pub(crate) async fn exchange(
 ) -> Result<(u16, Bytes), StoreError> {
     let unavailable = |e: &dyn std::fmt::Display| StoreError::Unavailable(e.to_string());
     let lost = |e: &dyn std::fmt::Display| StoreError::Indeterminate(e.to_string());
+    begin();
     let failed = |local| note(|x| x.local = Some(local));
     let stream = UnixStream::connect(socket)
         .await
