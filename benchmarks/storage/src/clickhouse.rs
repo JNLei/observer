@@ -22,6 +22,7 @@ use crate::contract::{
     Declarations, LogData, Page, RecordId, Row, Signal, SpanData, StoreError, StoredRow, TenantId,
     TraceId, Window,
 };
+use crate::diagnosis::{note, Local};
 use crate::promote::{promote, Field, Promoted, Value, LOG_FIELDS, SPAN_FIELDS, VERSION};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
@@ -182,14 +183,21 @@ impl Pool {
                 return Ok(sender);
             }
         }
+        let failed = || note(|x| x.local = Some(Local::Connect));
         let stream = TcpStream::connect(self.address)
             .await
+            .inspect_err(|_| failed())
             .map_err(|e| unavailable(&e))?;
         let (mut sender, connection) = http1::handshake(TokioIo::new(stream))
             .await
+            .inspect_err(|_| failed())
             .map_err(|e| unavailable(&e))?;
         tokio::spawn(connection);
-        sender.ready().await.map_err(|e| unavailable(&e))?;
+        sender
+            .ready()
+            .await
+            .inspect_err(|_| failed())
+            .map_err(|e| unavailable(&e))?;
         Ok(sender)
     }
 
@@ -216,21 +224,33 @@ impl Pool {
             .map_err(|_| StoreError::Invalid("request"))?;
         let _slot = self.permits.acquire().await.map_err(|e| lost(&e))?;
         let mut sender = self.connection().await?;
+        let failed = |local| note(|x| x.local = Some(local));
         let reply = async {
-            let response = sender.send_request(request).await.map_err(|e| lost(&e))?;
+            note(|x| x.sent = true);
+            let response = sender
+                .send_request(request)
+                .await
+                .inspect_err(|_| failed(Local::Transport))
+                .map_err(|e| lost(&e))?;
             let status = response.status().as_u16();
             let code = response
                 .headers()
                 .get("X-ClickHouse-Exception-Code")
                 .and_then(|v| v.to_str().ok()?.parse().ok());
+            note(|x| (x.status, x.code) = (Some(status), code));
             let body = Limited::new(response.into_body(), MAX_REPLY_BYTES)
                 .collect()
                 .await
+                .inspect_err(|e| failed(Local::of_body(&**e)))
                 .map_err(|e| lost(&e))?
                 .to_bytes();
+            note(|x| x.body(status == 200 && code.is_none(), &body));
             Ok::<_, StoreError>(Reply { status, code, body })
         };
-        let reply = timeout(self.wait, reply).await.map_err(|e| lost(&e))??;
+        let reply = timeout(self.wait, reply)
+            .await
+            .inspect_err(|_| failed(Local::Deadline))
+            .map_err(|e| lost(&e))??;
         self.idle.lock().expect("pool").push(sender);
         Ok(reply)
     }

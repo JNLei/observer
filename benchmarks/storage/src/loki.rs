@@ -19,6 +19,7 @@ use crate::contract::{
     Adapter, BatchId, Call, Capability, Data, Declarations, LogData, Page, RecordId, Row, Signal,
     StoreError, StoredRow, TenantId, TraceId, Window,
 };
+use crate::diagnosis::{note, Local};
 use crate::promote::{promote, Field, Promoted, Value, LOG_FIELDS, VERSION};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use bytes::Bytes;
@@ -80,25 +81,38 @@ pub(crate) async fn exchange(
 ) -> Result<(u16, Bytes), StoreError> {
     let unavailable = |e: &dyn std::fmt::Display| StoreError::Unavailable(e.to_string());
     let lost = |e: &dyn std::fmt::Display| StoreError::Indeterminate(e.to_string());
+    let failed = |local| note(|x| x.local = Some(local));
     let stream = UnixStream::connect(socket)
         .await
+        .inspect_err(|_| failed(Local::Connect))
         .map_err(|e| unavailable(&e))?;
     let (mut sender, connection) = http1::handshake(TokioIo::new(stream))
         .await
+        .inspect_err(|_| failed(Local::Connect))
         .map_err(|e| unavailable(&e))?;
     let mut transport = JoinSet::new();
     transport.spawn(connection);
     let reply = async {
-        let response = sender.send_request(request).await.map_err(|e| lost(&e))?;
+        note(|x| x.sent = true);
+        let response = sender
+            .send_request(request)
+            .await
+            .inspect_err(|_| failed(Local::Transport))
+            .map_err(|e| lost(&e))?;
         let status = response.status().as_u16();
+        note(|x| x.status = Some(status));
         let body = Limited::new(response.into_body(), MAX_REPLY_BYTES)
             .collect()
             .await
-            .map_err(|e| lost(&e))?;
-        Ok((status, body.to_bytes()))
+            .inspect_err(|e| failed(Local::of_body(&**e)))
+            .map_err(|e| lost(&e))?
+            .to_bytes();
+        note(|x| x.body(status < 300, &body));
+        Ok((status, body))
     };
     timeout(TRANSPORT_TIMEOUT, reply)
         .await
+        .inspect_err(|_| failed(Local::Deadline))
         .map_err(|e| lost(&e))?
 }
 

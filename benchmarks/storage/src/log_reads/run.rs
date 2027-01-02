@@ -500,8 +500,12 @@ pub(super) async fn trial<A: Adapter>(
         results.push(json!({"tenant": name, "hour": hour, "limit": limit, "answer": seen}));
     }
     let mut refusals = Vec::new();
-    let mut note = |what: &str, refusal: Option<Refusal>, expected: Refusal| {
-        ensure!(refusal == Some(expected), "{what}: refused by {refusal:?}");
+    let mut note = |what: &str, service: (Option<Refusal>, Option<String>), expected: Refusal| {
+        let (refusal, read) = service;
+        ensure!(
+            refusal == Some(expected),
+            "{what}: refused by {refusal:?}, not {expected:?}; {read:?}"
+        );
         refusals.push(json!({"case": what, "refusal": format!("{expected:?}")}));
         Ok(())
     };
@@ -510,7 +514,7 @@ pub(super) async fn trial<A: Adapter>(
         (MISFILED, Refusal::ForeignTenant),
     ] {
         refused(operator.query(caller(name), start, 1).await?, name)?;
-        note(name, service.refusal(), why)?;
+        note(name, service.why(), why)?;
     }
     drop(service);
 
@@ -518,7 +522,7 @@ pub(super) async fn trial<A: Adapter>(
     let short = Duration::from_millis(1);
     let service = Service::start_within(claim.through(adapter), root, short)?;
     refused(operator.query(caller(CROWD), start, 100).await?, "1 ms")?;
-    note("1 ms limit", service.refusal(), Refusal::StoreLimit)?;
+    note("1 ms limit", service.why(), Refusal::StoreLimit)?;
     drop(service);
 
     // Negative controls. A store that answers for every tenant is refused whole, for that.
@@ -533,12 +537,12 @@ pub(super) async fn trial<A: Adapter>(
     for name in [ALPHA, BRAVO] {
         let what = format!("dropped filter, query of {name}");
         refused(operator.query(caller(name), start, 100).await?, &what)?;
-        note(&what, service.refusal(), Refusal::ForeignTenant)?;
+        note(&what, service.why(), Refusal::ForeignTenant)?;
         let mut own = references.iter().filter(|r| r.0 == name);
         let reference = &own.next().context("a reference")?.1;
         let what = format!("dropped filter, fetch of {name}");
         refused(operator.fetch(caller(name), reference).await?, &what)?;
-        note(&what, service.refusal(), Refusal::ForeignTenant)?;
+        note(&what, service.why(), Refusal::ForeignTenant)?;
     }
     drop(service);
 
@@ -562,11 +566,11 @@ pub(super) async fn trial<A: Adapter>(
     // Also where the window holds nothing, which is not what the answer says.
     for (what, from) in [("stopped", start), ("stopped, empty", start + 9 * HOUR)] {
         refused(operator.query(caller(ALPHA), from, 1).await?, what)?;
-        note(what, service.refusal(), Refusal::Store)?;
+        note(what, service.why(), Refusal::Store)?;
     }
     let what = "stopped, fetch";
     refused(operator.fetch(caller(ALPHA), &references[0].1).await?, what)?;
-    note(what, service.refusal(), Refusal::Store)?;
+    note(what, service.why(), Refusal::Store)?;
     operator.sends(caller(ALPHA)).await?;
     ensure!(service.reader.permits.available_permits() == super::READS);
     look(Stage::Stopped).await?;

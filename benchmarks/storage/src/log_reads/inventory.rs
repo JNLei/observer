@@ -223,6 +223,17 @@ impl Manifest {
     fn owner(&self, pid: u32) -> Option<&Owner> {
         self.owners.iter().find(|owner| owner.pid == pid)
     }
+
+    /// The nearest declared owner of `pid` or above it. Every process of `tree` but the
+    /// trial has its parent there.
+    fn role_of(&self, mut pid: u32, tree: &BTreeMap<u32, Process>) -> Role {
+        loop {
+            match self.owner(pid) {
+                Some(owner) => return owner.role,
+                None => pid = tree[&pid].parent,
+            }
+        }
+    }
 }
 
 /// What a tool did.
@@ -440,7 +451,7 @@ fn socket(fields: &Fields<'_>) -> Result<Socket, Fault> {
     let place = ["cwd", "rtd", "twd", "txt"].contains(&descriptor);
     let number = !descriptor.is_empty() && descriptor.bytes().all(|b| b.is_ascii_digit());
     if !(place || number) {
-        return malformed(format!("descriptor {descriptor:?}"));
+        return malformed("an unknown descriptor");
     }
     let Some(form) = only(fields, 't')? else {
         return malformed("a file without a type");
@@ -452,7 +463,7 @@ fn socket(fields: &Fields<'_>) -> Result<Socket, Fault> {
         "IPv4" | "unix" => false,
         "IPv6" => true,
         // Among them sockets of other families, and ones that could not be read.
-        _ => return malformed(format!("a file of type {form:?}")),
+        _ => return malformed("a file of a type that is not judged"),
     };
     let Some(name) = only(fields, 'n')? else {
         return malformed("a socket without a name");
@@ -504,8 +515,78 @@ fn socket(fields: &Fields<'_>) -> Result<Socket, Fault> {
     }
 }
 
+/// What may be said of a refused record: numbers, and words from fixed lists. Of its name
+/// only the form and the length, except for a kernel control of Apple's. Nothing here says
+/// what the socket is for or whether it may be there.
+fn context(role: Role, descendant: bool, pid: u32, fields: &Fields<'_>) -> String {
+    const DESCRIPTORS: [&str; 6] = ["cwd", "rtd", "twd", "txt", "err", "NOFD"];
+    const TYPES: [&str; 19] = [
+        "DIR", "REG", "CHR", "FIFO", "LINK", "PIPE", "KQUEUE", "PSXSHM", "PSXSEM", "IPv4", "IPv6",
+        "unix", "systm", "vsock", "sock", "key", "rte", "ndrv", "unknown",
+    ];
+    const PROTOCOLS: [&str; 5] = ["TCP", "UDP", "ICMP", "ICMPV6", "IP"];
+    // The first of each. `-` is none, `other` is one that is not on the list.
+    let first = |tag| fields.iter().find(|f| f.0 == tag).map(|f| f.1);
+    let listed = |value: Option<&str>, list: &[&'static str]| match value {
+        None => "-",
+        Some(value) => list.iter().find(|w| **w == value).map_or("other", |w| w),
+    };
+    let descriptor = first('f');
+    let descriptor = match descriptor.and_then(|d| d.parse::<u32>().ok()) {
+        Some(number) => number.to_string(),
+        None => listed(descriptor, &DESCRIPTORS).into(),
+    };
+    format!(
+        "role={} descendant={descendant} pid={pid} fd={descriptor} type={} protocol={} name={}",
+        role.name(),
+        listed(first('t'), &TYPES),
+        listed(first('P'), &PROTOCOLS),
+        form_of(first('n')),
+    )
+}
+
+/// The form of a name. The bracketed forms are as `lsof`'s source writes them upstream; the
+/// installed tool was not checked.
+fn form_of(name: Option<&str>) -> String {
+    let Some(name) = name else {
+        return "-".into();
+    };
+    // `[ctl NAME id N unit N]`, with nothing else.
+    let control = || {
+        let inner = name.strip_prefix("[ctl ")?.strip_suffix(']')?;
+        let mut words = inner.split(' ');
+        let control = words.next().filter(|word| {
+            let plain = |b: u8| b.is_ascii_alphanumeric() || b"._-".contains(&b);
+            word.len() <= 64 && word.starts_with("com.apple.") && word.bytes().all(plain)
+        })?;
+        let mut number = |label| {
+            (words.next() == Some(label)).then_some(())?;
+            words.next()?.parse::<u32>().ok()
+        };
+        let (id, unit) = (number("id")?, number("unit")?);
+        words.next().is_none().then_some(())?;
+        Some(format!("control({control} id={id} unit={unit})"))
+    };
+    if let Some(control) = control() {
+        return control;
+    }
+    let form = match name {
+        "" => "empty",
+        _ if name.starts_with("[ctl ") => "control",
+        _ if name.starts_with("[evt ") => "event",
+        _ if name.starts_with("->") => "peer",
+        _ if name.starts_with('/') => "path",
+        _ => "other",
+    };
+    format!("{form}(bytes={})", name.len())
+}
+
 /// Every endpoint of `tree`. A process that shows no directory or program was not read.
-fn endpoints(text: &str, tree: &BTreeMap<u32, Process>) -> Result<Vec<Endpoint>, Fault> {
+fn endpoints(
+    text: &str,
+    tree: &BTreeMap<u32, Process>,
+    manifest: &Manifest,
+) -> Result<Vec<Endpoint>, Fault> {
     let processes = parse(text)?;
     if !processes.keys().eq(tree.keys()) {
         return malformed("other processes than were asked for");
@@ -520,7 +601,16 @@ fn endpoints(text: &str, tree: &BTreeMap<u32, Process>) -> Result<Vec<Endpoint>,
             return malformed("a process that could not be read");
         }
         for fields in files {
-            let (kind, address) = match socket(fields)? {
+            // Says which record was refused. The refusal itself stays as it is.
+            let refused = |fault| match fault {
+                Fault::Malformed(what) => {
+                    let role = manifest.role_of(*pid, tree);
+                    let record = context(role, manifest.owner(*pid).is_none(), *pid, fields);
+                    Fault::Malformed(format!("{what}; {record}"))
+                }
+                other => other,
+            };
+            let (kind, address) = match socket(fields).map_err(refused)? {
                 Socket::None => continue,
                 Socket::Peer(peer) => {
                     peers.insert(peer);
@@ -528,14 +618,15 @@ fn endpoints(text: &str, tree: &BTreeMap<u32, Process>) -> Result<Vec<Endpoint>,
                 }
                 Socket::Bound(kind, address) => (kind, address),
             };
-            let Some(device) = only(fields, 'd')?.filter(|d| d.starts_with("0x")) else {
-                return malformed("a socket without an identity");
+            let device = only(fields, 'd').map_err(refused)?;
+            let Some(device) = device.filter(|d| d.starts_with("0x")) else {
+                return malformed("a socket without an identity").map_err(refused);
             };
             // One socket may have several descriptors.
             let same = (kind, address.clone());
             let old = bound.insert((*pid, device.to_owned()), same.clone());
             if old.is_some_and(|old| old != same) {
-                return malformed("a socket with two addresses");
+                return malformed("a socket with two addresses").map_err(refused);
             }
         }
     }
@@ -575,7 +666,7 @@ pub fn collect(
     let pids: Vec<String> = before.keys().map(u32::to_string).collect();
     let files = ["-nP", "-p", &pids.join(","), "-F0pRuftPTnd"].map(String::from);
     let (_, text) = said(host.lsof(&files))?;
-    let mut found = endpoints(&text, &before)?;
+    let mut found = endpoints(&text, &before, manifest)?;
     let nodes = host.nodes(&manifest.root)?;
     if tree(host.lsof(&list), manifest)? != before {
         return Err(Fault::Drift("the processes, during an inventory".into()));
@@ -633,17 +724,10 @@ pub fn collect(
         return Err(Fault::Node("one belongs to another user".into()));
     }
 
-    let role = |mut pid: u32| loop {
-        // Every process but the trial has its parent here.
-        match manifest.owner(pid) {
-            Some(owner) => return owner.role,
-            None => pid = before[&pid].parent,
-        }
-    };
     Ok(Inventory {
         processes: before
             .iter()
-            .map(|(pid, process)| (*pid, (role(*pid), process.clone())))
+            .map(|(pid, process)| (*pid, (manifest.role_of(*pid, &before), process.clone())))
             .collect(),
         endpoints: seen,
     })
