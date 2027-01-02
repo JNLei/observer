@@ -10,9 +10,9 @@
 use crate::bbolt_server::Awaited;
 use serde_json::{json, Value as Json};
 use std::{
-    io,
+    io::{self, Write},
     os::unix::process::ExitStatusExt,
-    process::{Child, ChildStderr, ChildStdout, Command, ExitStatus},
+    process::{ChildStderr, ChildStdout, Command, ExitStatus},
     sync::{
         mpsc::{channel, RecvTimeoutError},
         Arc, Mutex, MutexGuard, PoisonError,
@@ -42,15 +42,26 @@ struct State {
     flagged: bool,
     /// An inventory found no descendant left.
     no_descendants: bool,
+    /// See [`Children::shared`].
+    shared: bool,
 }
 
-/// The only place where an attempt starts a process. Clones are the same account.
+/// The only place where an attempt starts a process. Clones are the same account. What is said
+/// here of ending a child is not so for a [`Children::shared`] one.
 #[derive(Clone, Default)]
 pub struct Children(Arc<Mutex<State>>);
 
 impl Children {
     fn state(&self) -> MutexGuard<'_, State> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// For a store outside the log reads, where nobody reads an account: [`Owned::end`] is one
+    /// signal and one wait, the first error ends it, and dropping the child does nothing.
+    pub(crate) fn shared() -> Self {
+        let children = Children::default();
+        children.state().shared = true;
+        children
     }
 
     /// Start a child, unless the account is closed. Both happen under one lock, so that none
@@ -60,13 +71,17 @@ impl Children {
         if state.closed {
             return Err(io::Error::other("the attempt is ending: nothing starts"));
         }
-        let child = command.spawn()?;
+        let mut child = command.spawn()?;
         state.made.push((kind, None));
         if kind != Kind::Tool {
             state.no_descendants = false;
         }
         Ok(Owned {
-            child,
+            id: child.id(),
+            stdout: child.stdout.take(),
+            stderr: child.stderr.take(),
+            child: Box::new(child),
+            shared: state.shared,
             index: state.made.len() - 1,
             children: self.clone(),
         })
@@ -81,15 +96,16 @@ impl Children {
         self.state().closed
     }
 
-    /// An inventory showed that the store's descendants are gone and nobody else has any.
+    /// The inventories of a trial that held saw the store's descendants gone and no other.
     pub fn no_descendants(&self) {
         self.state().no_descendants = true;
     }
 
-    /// The cleanup failed, whatever comes after.
+    /// The cleanup failed, whatever comes after. It must not panic, also when nobody reads the
+    /// terminal any more, because a child may be waited for right now.
     fn flag(&self, what: &str) {
         self.state().flagged = true;
-        eprintln!("cleanup: {what}");
+        let _ = writeln!(io::stderr(), "cleanup: {what}");
     }
 
     /// Close, and then end `runtime` with all its helper threads, however long they take.
@@ -175,22 +191,26 @@ impl Drop for Closes<'_> {
 
 /// One child. Dropping it ends it and waits for it.
 pub struct Owned {
-    child: Child,
+    child: Box<dyn Awaited + Send + Sync>,
+    id: u32,
+    stdout: Option<ChildStdout>,
+    stderr: Option<ChildStderr>,
+    shared: bool,
     index: usize,
     children: Children,
 }
 
 impl Owned {
     pub fn id(&self) -> u32 {
-        self.child.id()
+        self.id
     }
 
     pub fn stdout(&mut self) -> Option<ChildStdout> {
-        self.child.stdout.take()
+        self.stdout.take()
     }
 
     pub fn stderr(&mut self) -> Option<ChildStderr> {
-        self.child.stderr.take()
+        self.stderr.take()
     }
 
     fn reaped(&self, status: ExitStatus) {
@@ -208,7 +228,11 @@ impl Owned {
     /// Kill it if it runs, and wait until it is reaped. Returns how it ended, or the first
     /// error on the way there, also if it is gone in the end. Afterwards it does nothing.
     pub fn end(&mut self) -> io::Result<ExitStatus> {
-        let (status, error) = end(&mut self.child, REAP_TIME, |what| self.children.flag(what));
+        if self.shared {
+            self.child.kill()?;
+            return self.child.wait();
+        }
+        let (status, error) = end(&mut *self.child, REAP_TIME, |what| self.children.flag(what));
         if let Some(status) = status {
             self.reaped(status);
         }
@@ -222,14 +246,16 @@ impl Owned {
 impl Drop for Owned {
     /// An error is in the account already, where it cannot be overlooked.
     fn drop(&mut self) {
-        let _ = self.end();
+        if !self.shared {
+            let _ = self.end();
+        }
     }
 }
 
 /// Returns without a status only if the system says that there is no such child, so that there
 /// is nothing left to own. Every other error is told once and tried again.
 fn end(
-    child: &mut impl Awaited,
+    child: &mut dyn Awaited,
     limit: Duration,
     flag: impl Fn(&str),
 ) -> (Option<ExitStatus>, Option<io::Error>) {
@@ -267,15 +293,55 @@ fn end(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use std::{cell::RefCell, collections::VecDeque, process::Stdio};
+    use std::{
+        cell::RefCell,
+        collections::VecDeque,
+        process::Stdio,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    /// Run this test again in a process of its own, with this standard error. False here, and
+    /// true there.
+    pub(crate) fn alone(test: &str, stderr: Stdio) -> bool {
+        const ALONE: &str = "OBS_CHILDREN_ALONE";
+        if std::env::var_os(ALONE).is_some() {
+            return true;
+        }
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture", "--test-threads=1"])
+            .env(ALONE, "1")
+            .stdin(Stdio::null())
+            .stderr(stderr)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        let passed = output.status.success() && text.contains("1 passed");
+        assert!(passed, "{}: {text}", output.status);
+        false
+    }
+
+    /// Make `path` a program that is this script. Another process writes it, so that no child
+    /// of a test beside this one holds it open for writing while it is started.
+    pub(crate) fn program(path: &std::path::Path, script: &str) {
+        let mut writer = Command::new("/bin/sh")
+            .args(["-c", "cat > \"$1\" && chmod 700 \"$1\"", "sh"])
+            .arg(path)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = writer.stdin.take().unwrap();
+        stdin.write_all(script.as_bytes()).unwrap();
+        drop(stdin);
+        assert!(writer.wait().unwrap().success());
+    }
 
     /// A child of fixed answers. After the last one it has exited.
     struct Fake {
         waits: VecDeque<io::Result<Option<ExitStatus>>>,
         kills: VecDeque<io::Result<()>>,
-        killed: usize,
+        killed: Arc<AtomicUsize>,
     }
 
     impl Awaited for Fake {
@@ -284,12 +350,103 @@ mod tests {
             self.waits.pop_front().unwrap_or(gone)
         }
         fn kill(&mut self) -> io::Result<()> {
-            self.killed += 1;
+            self.killed.fetch_add(1, Ordering::SeqCst);
             self.kills.pop_front().unwrap_or(Ok(()))
         }
+        /// Only a shared child is waited for like this, without a limit.
         fn wait(&mut self) -> io::Result<ExitStatus> {
-            unreachable!("it would have no limit")
+            self.try_wait().map(|status| status.expect("an exit"))
         }
+    }
+
+    fn denied() -> io::Error {
+        io::ErrorKind::PermissionDenied.into()
+    }
+
+    fn own(children: &Children, fake: Fake) -> Owned {
+        let mut state = children.state();
+        state.made.push((Kind::Store, None));
+        Owned {
+            child: Box::new(fake),
+            id: 1,
+            stdout: None,
+            stderr: None,
+            shared: state.shared,
+            index: state.made.len() - 1,
+            children: children.clone(),
+        }
+    }
+
+    /// Runs on, and two signals to it fail. With it, how many were sent.
+    pub(crate) fn stubborn(children: &Children) -> (Owned, Arc<AtomicUsize>) {
+        let killed = Arc::new(AtomicUsize::new(0));
+        let fake = Fake {
+            waits: (0..4).map(|_| Ok(None)).collect(),
+            kills: [Err(denied()), Err(denied())].into(),
+            killed: killed.clone(),
+        };
+        (own(children, fake), killed)
+    }
+
+    pub(crate) fn is_shared(children: &Children) -> bool {
+        children.state().shared
+    }
+
+    /// Outside the log reads: one signal, one wait, and the first error of either. In them: on
+    /// until it is reaped.
+    #[test]
+    fn only_a_shared_child_is_let_go_at_an_error() {
+        let children = Children::shared();
+        let (mut child, killed) = stubborn(&children);
+        let error = child.end().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        drop(child);
+        assert_eq!(killed.load(Ordering::SeqCst), 1);
+        let fake = Fake {
+            waits: [Err(denied()), Ok(None)].into(),
+            kills: VecDeque::new(),
+            killed: killed.clone(),
+        };
+        let mut child = own(&children, fake);
+        assert!(child.end().is_err());
+        drop(child);
+        assert_eq!(killed.load(Ordering::SeqCst), 2);
+        assert!(!children.state().flagged);
+
+        let children = Children::default();
+        let (mut child, killed) = stubborn(&children);
+        let error = child.end().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(killed.load(Ordering::SeqCst), 3);
+        let state = children.state();
+        assert!(state.flagged && state.made[0].1.is_some());
+    }
+
+    /// Nobody reads the terminal: what is told is lost, and the child is not.
+    #[test]
+    fn a_broken_terminal_does_not_end_the_waiting() {
+        let name = "children::tests::a_broken_terminal_does_not_end_the_waiting";
+        let (reader, writer) = io::pipe().unwrap();
+        drop(reader);
+        if !alone(name, writer.into()) {
+            return;
+        }
+        assert!(
+            writeln!(io::stderr(), "a test").is_err(),
+            "it is not broken"
+        );
+        let children = Children::default();
+        drop(stubborn(&children).0);
+        let mut child = shell(&children, Kind::Store, "trap '' TERM; exec sleep 20");
+        let limit = Duration::ZERO;
+        let (status, error) = end(&mut *child.child, limit, |what| children.flag(what));
+        assert!(status.is_some() && error.is_none());
+        drop(child);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.spawn_blocking(|| std::thread::sleep(Duration::from_millis(200)));
+        children.shut_down(runtime, Duration::from_millis(20));
+        let state = children.state();
+        assert!(state.flagged && state.made.iter().all(|made| made.1.is_some()));
     }
 
     fn ended(
@@ -297,21 +454,21 @@ mod tests {
         kills: Vec<io::Result<()>>,
         limit: Duration,
     ) -> (Option<ExitStatus>, Option<io::Error>, usize, usize) {
-        let flags = RefCell::new(0);
+        let (flags, killed) = (RefCell::new(0), Arc::new(AtomicUsize::new(0)));
         let mut fake = Fake {
             waits: waits.into(),
             kills: kills.into(),
-            killed: 0,
+            killed: killed.clone(),
         };
         let (status, error) = end(&mut fake, limit, |_| *flags.borrow_mut() += 1);
-        (status, error, fake.killed, flags.into_inner())
+        let killed = killed.load(Ordering::SeqCst);
+        (status, error, killed, flags.into_inner())
     }
 
     const LONG: Duration = Duration::from_secs(60);
 
     #[test]
     fn a_signal_is_no_end_and_an_error_is_never_forgotten() {
-        let denied = || io::Error::from(io::ErrorKind::PermissionDenied);
         // Killed once, and waited for until it is gone.
         let (status, error, kills, flags) = ended(vec![Ok(None), Ok(None), Ok(None)], vec![], LONG);
         assert!(status.is_some() && error.is_none());

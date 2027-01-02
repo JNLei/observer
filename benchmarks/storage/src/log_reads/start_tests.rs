@@ -10,9 +10,9 @@ use crate::children::{Children, Kind};
 use anyhow::{bail, Result};
 use serde_json::{json, Value as Json};
 use std::{
-    io::{Read, Write},
+    io::Read,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
     sync::mpsc::{channel, Receiver},
     time::{Duration, Instant},
 };
@@ -35,21 +35,10 @@ fn bounded(test: impl FnOnce() + Send + 'static) {
     running.join().unwrap();
 }
 
-/// A program in `root` that is this shell script. Another process writes it, so that no
-/// child of a test beside this one holds it open for writing while it is started.
+/// A program in `root` that is this shell script.
 fn program(root: &Root, name: &str, script: &str) -> PathBuf {
     let path = root.path().join(name);
-    let mut writer = Command::new("/bin/sh")
-        .args(["-c", "cat > \"$1\" && chmod 700 \"$1\"", "sh"])
-        .arg(&path)
-        .stdin(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let text = format!("#!/bin/sh\n{script}\n");
-    let mut stdin = writer.stdin.take().unwrap();
-    stdin.write_all(text.as_bytes()).unwrap();
-    drop(stdin);
-    assert!(writer.wait().unwrap().success());
+    crate::children::tests::program(&path, &format!("#!/bin/sh\n{script}\n"));
     path
 }
 
@@ -186,14 +175,12 @@ fn a_line_in_two_parts_is_one_line() {
     });
 }
 
-/// `observe` is up, and the store ends, or is never ready. Both are reaped.
+/// `observe` is up, and the store ends, or is never ready and the trial is cancelled. Both are
+/// reaped.
 #[test]
 fn a_store_that_does_not_start_is_reaped_with_observe() {
     for store in ["loki", "clickhouse"] {
-        for (script, ended, limit) in [
-            ("exit 3", "exit 3", WAIT),
-            (LIVE, "signal 9", Duration::from_millis(2000)),
-        ] {
+        for (script, ended) in [("exit 3", "exit 3"), (LIVE, "signal 9")] {
             bounded(move || {
                 let (scratch, children) = (Scratch::new(), Children::default());
                 let observe = format!("echo LISTENING 127.0.0.1:9\n{LIVE}");
@@ -202,11 +189,20 @@ fn a_store_that_does_not_start_is_reaped_with_observe() {
                 // Any file: the stub does not read it.
                 let (config, place) = (binary.clone(), scratch.0.path().join("t"));
                 let trial = run_store(store, &binary, Some(&config), &observe, &place, &children);
-                let end = Runtime::new()
-                    .unwrap()
-                    .block_on(within(limit, &children, trial));
-                let error = end.unwrap_err();
-                assert_eq!(error.is::<Deadline>(), limit < WAIT, "{error:#}");
+                Runtime::new().unwrap().block_on(async {
+                    let started = async {
+                        while script != LIVE || account(&children, "store") == none() {
+                            sleep(Duration::from_millis(5)).await;
+                        }
+                    };
+                    tokio::select! {
+                        end = within(WAIT, &children, trial) => {
+                            let error = end.unwrap_err();
+                            assert!(!error.is::<Deadline>() && script != LIVE, "{error:#}");
+                        }
+                        _ = started => {}
+                    }
+                });
                 assert_eq!(account(&children, "observe"), one("signal 9"));
                 assert_eq!(account(&children, "store"), one(ended), "{store}");
                 let receipt = children.receipt(store, "failed");

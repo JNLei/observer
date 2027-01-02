@@ -669,29 +669,18 @@ pub(super) async fn within<T>(
     }
 }
 
-/// What a trial came to. On the way it makes sure of what became of the store's descendants,
-/// for a failed one by ending the store and looking once more.
-pub(super) async fn settle(
+/// What a trial that held has to report, and what its inventories say of descendants. After a
+/// failed step nothing is said of them, whatever was seen before: nobody saw the end.
+pub(super) fn settle(
     done: Result<Json>,
-    watch: &mut Watch,
+    watch: Watch,
     children: &Children,
-    running: bool,
-    stop: impl FnOnce() -> Result<()>,
-) -> Result<Json> {
-    let gone = match &done {
-        Ok(_) => watch.alone(),
-        Err(_) => match watch.cleared(running, stop).await {
-            Ok(()) => true,
-            Err(why) => {
-                eprintln!("log reads: not known whether the store left a process: {why:#}");
-                false
-            }
-        },
-    };
-    if gone {
+) -> Result<(Json, Json)> {
+    let report = done?;
+    if watch.alone() {
         children.no_descendants();
     }
-    done
+    Ok((report, watch.report()?))
 }
 
 pub(super) async fn run_store(
@@ -738,9 +727,7 @@ pub(super) async fn run_store(
             let look = async |stage| watch.check(stage).await;
             let stop = || server.kill();
             let done = self::trial(adapter, &root, &operator, start, stop, look).await;
-            let running = server.pid().is_some();
-            let done = settle(done, &mut watch, children, running, || server.kill()).await;
-            (done?, watch.report()?)
+            settle(done, watch, children)?
         }
         "clickhouse" => {
             let place = root.store();
@@ -757,9 +744,7 @@ pub(super) async fn run_store(
             let look = async |stage| watch.check(stage).await;
             let stop = || server.kill();
             let done = self::trial(adapter, &root, &operator, start, stop, look).await;
-            let running = server.pid().is_some();
-            let done = settle(done, &mut watch, children, running, || server.kill()).await;
-            (done?, watch.report()?)
+            settle(done, watch, children)?
         }
         other => bail!("no log reads over {other}"),
     };

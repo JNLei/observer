@@ -3,6 +3,7 @@
 //! must fail for that.
 
 use super::inventory::*;
+use super::run::settle;
 use crate::children::Children;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -654,46 +655,6 @@ fn a_stopped_store_is_gone() {
     refused!(judge(clean, &stopped), Fault::Node(_));
 }
 
-/// What a failed step leaves to look at: processes, and no listener.
-#[test]
-fn only_a_whole_look_shows_that_nothing_is_left() {
-    let family = store_family(&mut Fake::new().child(), &manifest());
-    assert_eq!(family.unwrap(), [STORE, 103].into());
-    let mut dead = Fake::new();
-    dead.processes.retain(|p| p.0 != STORE);
-    refused!(store_family(&mut dead, &manifest()), Fault::Process(_));
-
-    let mut ended = manifest();
-    ended.owners.pop();
-    ended.gone = [STORE, 103].into();
-    let without = || {
-        let mut fake = Fake::new();
-        fake.processes.retain(|p| p.0 != STORE);
-        fake
-    };
-    assert_eq!(nothing_left(&mut without(), &ended), Ok(()));
-    let with = |process| {
-        let mut fake = without();
-        fake.processes.push(process);
-        nothing_left(&mut fake, &ended)
-    };
-    // The store; a descendant of it, with another parent now; children nobody declared.
-    refused!(with((STORE, TRIAL, USER)), Fault::Process(_));
-    refused!(with((103, 1, USER)), Fault::Process(_));
-    refused!(with((104, OBSERVE, USER)), Fault::Process(_));
-    refused!(with((104, TRIAL, USER)), Fault::Process(_));
-    let mut fake = without();
-    fake.processes.retain(|p| p.0 != OBSERVE);
-    refused!(nothing_left(&mut fake, &ended), Fault::Process(_));
-    // A tool that fails, or that hears of nothing to look for, shows nothing.
-    let mut fails = without().spoil(0, |o| o.as_mut().unwrap().success = false);
-    refused!(nothing_left(&mut fails, &ended), Fault::Tool(_));
-    let mut late = without().spoil(0, |o| *o = Err(io::ErrorKind::TimedOut.into()));
-    refused!(nothing_left(&mut late, &ended), Fault::Tool(_));
-    ended.gone.clear();
-    refused!(nothing_left(&mut without(), &ended), Fault::Manifest(_));
-}
-
 #[test]
 fn a_change_between_inventories_is_refused() {
     let before = judge(Fake::new()).unwrap();
@@ -841,7 +802,7 @@ fn elsewhere_there_is_no_inventory() {
 #[cfg(target_os = "macos")]
 mod real {
     use super::*;
-    use crate::log_reads::{run::settle, tests, Root};
+    use crate::log_reads::{attempt::Listener, tests, Root};
     use std::{
         io::{BufRead, BufReader},
         net::{SocketAddr, TcpListener, UdpSocket},
@@ -988,48 +949,6 @@ mod real {
         assert_eq!(take(&gone).await.unwrap().unchanged(&before), Ok(()));
     }
 
-    /// After a failed step the store is ended and what it left is looked for.
-    #[tokio::test]
-    async fn a_failed_step_is_settled_by_looking() {
-        if alone("a_failed_step_is_settled_by_looking").is_some() {
-            return;
-        }
-        // Alone; with a child that ends with it; with one that outlives it for a while; and
-        // one that is not ended at all.
-        for (script, ends, gone) in [
-            ("echo; exec sleep 20", true, true),
-            ("sleep 3 & echo; wait", true, false),
-            ("echo; exec sleep 3", false, false),
-        ] {
-            let root = Scratch::new();
-            let children = Children::default();
-            let mut command = Command::new("/bin/sh");
-            command.args(["-c", script]).stdout(Stdio::piped());
-            let kind = crate::children::Kind::Store;
-            let mut store = children.spawn(kind, &mut command).unwrap();
-            let mut line = String::new();
-            let stdout = store.stdout().unwrap();
-            BufReader::new(stdout).read_line(&mut line).unwrap();
-            let owners = vec![
-                Owner::new(Role::Trial, std::process::id(), &[], &[]),
-                Owner::new(Role::Store, store.id(), &[], &[]),
-            ];
-            let mut watch = Watch::new(&root.0, owners, Vec::new(), &children).unwrap();
-            let failed = Err(anyhow::anyhow!("a test"));
-            let stop = || {
-                if ends {
-                    store.end()?;
-                }
-                Ok(())
-            };
-            let done = settle(failed, &mut watch, &children, true, stop).await;
-            assert_eq!(done.unwrap_err().to_string(), "a test");
-            drop(store);
-            children.close();
-            assert_eq!(children.clean(), gone, "{script}");
-        }
-    }
-
     /// The trial's own steps and its three inventories, over the in-memory adapter and with
     /// `observe` in this process. No store runs.
     #[tokio::test]
@@ -1037,25 +956,44 @@ mod real {
         if alone("the_trial_is_watched_at_every_stage").is_some() {
             return;
         }
-        let steps = async {
+        let steps = async |holds: bool| {
             let scratch = Scratch::new();
             let root = Root::create(&scratch.0.join("t")).unwrap();
             let mut tasks = tokio::task::JoinSet::new();
             let (operator, at) = tests::observe_at(&root, &mut tasks).await;
             let owner = Owner::new(Role::Trial, std::process::id(), &[at], &[root.socket()]);
             let children = Children::default();
+            // It waits for signals all the time, and has files open for it.
+            let (_listener, _told) = Listener::start(&children).unwrap();
             let mut watch = Watch::new(root.path(), vec![owner], Vec::new(), &children).unwrap();
             assert!(!watch.alone(), "nothing was looked at");
             tests::watched(&root, &operator, async |stage| watch.check(stage).await).await;
             assert!(watch.alone());
-            children.close();
-            assert!(children.clean());
             let tools = &children.receipt("loki", "passed")["children"]["tool"];
             assert!(
                 (9..=27).contains(&tools["reaped"].as_u64().unwrap()),
                 "{tools}"
             );
-            let report = watch.report().unwrap();
+            // A store, which has ended. Even after all three inventories, a step that failed
+            // leaves it open whether it had descendants.
+            let kind = crate::children::Kind::Store;
+            drop(children.spawn(kind, &mut Command::new("/usr/bin/true")));
+            let done = match holds {
+                true => Ok(serde_json::Value::Null),
+                false => Err(anyhow::anyhow!("a test")),
+            };
+            let settled = settle(done, watch, &children);
+            children.close();
+            assert_eq!(children.clean(), holds);
+            if !holds {
+                assert_eq!(settled.unwrap_err().to_string(), "a test");
+                assert_eq!(
+                    children.receipt("loki", "failed")["descendants"],
+                    "unverified"
+                );
+                return;
+            }
+            let report = settled.unwrap().1;
             let expected = serde_json::json!({"trial": {"descendants": 0,
                 "tcp4_listening": ["127.0.0.1"], "tcp6_listening": [], "udp4_bound": [],
                 "udp6_bound": [], "unix_bound": ["socket/logs"]}});
@@ -1063,7 +1001,55 @@ mod real {
                 assert_eq!(report[stage], expected, "{stage}");
             }
         };
-        tokio::task::LocalSet::new().run_until(steps).await;
+        let both = async {
+            steps(true).await;
+            steps(false).await;
+        };
+        tokio::task::LocalSet::new().run_until(both).await;
+    }
+}
+
+/// Only a trial that held, and whose last inventory showed nobody else, says that no
+/// descendant is left.
+#[test]
+fn what_did_not_hold_leaves_descendants_open() {
+    let last = |mut fake: Fake| {
+        let mut stopped = manifest();
+        stopped.owners.pop();
+        fake.processes.retain(|p| p.0 != STORE);
+        fake.nodes
+            .remove(&Path::new(ROOT).join("store/loki-http:0"));
+        collect(&mut fake, &stopped, &sentinels()).unwrap()
+    };
+    let mut other = Fake::new();
+    other.processes.push((104, OBSERVE, USER));
+    let files = ["fcwd|tDIR|n/|", "ftxt|tREG|n/bin/y|"];
+    other.files.insert(104, files.map(String::from).into());
+    for (holds, last, clean) in [
+        (true, Some(last(Fake::new())), true),
+        (false, Some(last(Fake::new())), false),
+        (true, Some(last(other)), false),
+        (true, None, false),
+        (false, None, false),
+    ] {
+        let (root, children) = (Scratch::new(), Children::default());
+        let kind = crate::children::Kind::Store;
+        let store = children.spawn(kind, &mut std::process::Command::new("/usr/bin/true"));
+        drop(store.unwrap());
+        let owners = [(Role::Trial, TRIAL), (Role::Observe, OBSERVE)];
+        let owners = owners.map(|(role, pid)| Owner::new(role, pid, &[], &[]));
+        let mut watch = Watch::new(&root.0, owners.into(), Vec::new(), &children).unwrap();
+        let all = last.is_some();
+        if let Some(last) = last {
+            watch = watch.ending_with(last);
+        }
+        let done = match holds {
+            true => Ok(serde_json::Value::Null),
+            false => Err(anyhow::anyhow!("a test")),
+        };
+        assert_eq!(settle(done, watch, &children).is_ok(), holds && all);
+        children.close();
+        assert_eq!(children.clean(), clean, "{holds} {all}");
     }
 }
 

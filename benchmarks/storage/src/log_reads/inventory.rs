@@ -28,8 +28,6 @@ use std::{
 };
 
 const TOOL: &str = "/usr/sbin/lsof";
-/// Asks for every process with its parent and user.
-const LIST: [&str; 4] = ["-nP", "-d", "cwd", "-F0pRu"];
 const TOOL_TIME: Duration = Duration::from_secs(10);
 const TOOL_BYTES: u64 = 16 << 20;
 /// Most entries under the root, and how often a walk starts again when a directory goes
@@ -668,7 +666,7 @@ pub fn collect(
             return Err(Fault::Manifest("not one sentinel of each kind"));
         }
     }
-    let list = LIST.map(String::from);
+    let list = ["-nP", "-d", "cwd", "-F0pRu"].map(String::from);
     let before = tree(host.lsof(&list), manifest)?;
     let pids: Vec<String> = before.keys().map(u32::to_string).collect();
     let files = ["-nP", "-p", &pids.join(","), "-F0pRuftPTnd"].map(String::from);
@@ -738,29 +736,6 @@ pub fn collect(
             .collect(),
         endpoints: seen,
     })
-}
-
-/// The store and its descendants as they are now.
-pub(super) fn store_family(
-    host: &mut impl Host,
-    manifest: &Manifest,
-) -> Result<BTreeSet<u32>, Fault> {
-    let now = tree(host.lsof(&LIST.map(String::from)), manifest)?;
-    let store = |pid: &u32| manifest.role_of(*pid, &now) == Role::Store;
-    Ok(now.keys().copied().filter(store).collect())
-}
-
-/// That all of `gone` has ended, and that the owners are there and have no other process.
-/// It looks at processes alone, and judges no listener.
-pub(super) fn nothing_left(host: &mut impl Host, manifest: &Manifest) -> Result<(), Fault> {
-    if manifest.gone.is_empty() {
-        return Err(Fault::Manifest("nothing is known to be gone"));
-    }
-    let now = tree(host.lsof(&LIST.map(String::from)), manifest)?;
-    if now.len() != manifest.owners.len() {
-        return Err(Fault::Process("one is there that nobody declared".into()));
-    }
-    Ok(())
 }
 
 /// This Mac, with its tools in the account of the trial's children.
@@ -991,7 +966,12 @@ impl Watch {
             "an inventory out of order"
         );
         if stage == Stage::Stopped {
-            self.store_ended();
+            if let Some(before) = self.before.take() {
+                self.manifest.gone = before.pids(Role::Store);
+                self.before = Some(before.without(Role::Store));
+            }
+            self.manifest.owners.retain(|o| o.role != Role::Store);
+            self.manifest.stale = std::mem::take(&mut self.stale);
         }
         let now = take(&self.manifest, &self.children).await?;
         if let Some(before) = &self.before {
@@ -1003,48 +983,19 @@ impl Watch {
         Ok(())
     }
 
-    /// From now on its processes must be gone.
-    fn store_ended(&mut self) {
-        if let Some(before) = self.before.take() {
-            self.manifest.gone.extend(before.pids(Role::Store));
-            self.before = Some(before.without(Role::Store));
-        }
-        self.manifest.owners.retain(|o| o.role != Role::Store);
-        self.manifest.stale.append(&mut self.stale);
+    /// As if all three inventories had been made, and this was the last.
+    #[cfg(test)]
+    pub(super) fn ending_with(mut self, last: Inventory) -> Self {
+        let stages = [Stage::Started, Stage::Finished, Stage::Stopped];
+        self.report = stages.map(|stage| (stage, Json::Null)).into();
+        self.before = Some(last);
+        self
     }
 
     /// Whether the last inventory, with the store ended, showed no process but the owners.
     pub fn alone(&self) -> bool {
         let last = self.before.as_ref().filter(|_| self.report.len() == 3);
         last.is_some_and(|last| last.processes.len() == self.manifest.owners.len())
-    }
-
-    /// The same after a failed step, when there is no such inventory: look at the store's
-    /// processes if it is still `running`, end it with `stop`, and look that they are gone.
-    /// An error means that it is not known.
-    pub async fn cleared(
-        &mut self,
-        running: bool,
-        stop: impl FnOnce() -> Result<()>,
-    ) -> Result<()> {
-        let mut family = BTreeSet::new();
-        if running {
-            family = self.ask(store_family).await?;
-        }
-        stop()?;
-        self.store_ended();
-        self.manifest.gone.extend(family);
-        Ok(self.ask(nothing_left).await?)
-    }
-
-    /// Ask about the processes, off this thread as in [`take`].
-    async fn ask<T: Send + 'static>(
-        &self,
-        what: fn(&mut Macos, &Manifest) -> Result<T, Fault>,
-    ) -> Result<T, Fault> {
-        let (mut host, manifest) = (Macos(self.children.clone()), self.manifest.clone());
-        let asked = tokio::task::spawn_blocking(move || what(&mut host, &manifest)).await;
-        asked.unwrap_or_else(|_| Err(Fault::Tool("did not finish".into())))
     }
 
     /// What was found, if every inventory was made.

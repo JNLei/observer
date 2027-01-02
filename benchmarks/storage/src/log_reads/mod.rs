@@ -14,6 +14,7 @@
 //!
 //! See `docs/implementation/p2-synthetic-log-swap.md`.
 
+pub mod attempt;
 #[cfg(test)]
 mod diagnosis_tests;
 pub mod inventory;

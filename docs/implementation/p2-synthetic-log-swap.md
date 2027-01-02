@@ -92,14 +92,21 @@ before, that wait blocked them. There is no other limit on that start.
   store and every `lsof`, and is the only place that does. Each has one owner until its parent
   has waited for it. No process is signalled by its number, and no group and no orphan is.
 - **Cancellation** first refuses every further start, also by an inventory that is under way on
-  another thread, and then ends what runs.
+  another thread, and then ends what runs. It counts until the receipt is written. A signal
+  that comes while it is written makes the exit status 2, which agrees with no receipt. Only in
+  the instant between that and the exit is one lost.
+- **SIGHUP is not handled.** Closing the terminal ends the harness without any cleanup, as
+  SIGKILL does. There is no receipt then, so no other store starts, and processes may be left.
 - **Limits of the cleanup:** 10 s for each process and 25 s for helper threads. Passing one is
-  told on the terminal and fails the attempt. It **does not end the waiting**: a process that
-  cannot be killed keeps the harness running, and no other store starts.
-- **Descendants** are not the harness's own children. Of an attempt that passed, the last
-  inventory must show none. After a failed step, the harness lists the store's processes, ends
-  the store, and lists again: all of them must be gone, and only it and `observe` be left. That
-  is one look each. It was not tried with a real store.
+  told on the terminal, if anybody reads it, and fails the attempt. It **does not end the
+  waiting**: a process that cannot be killed keeps the harness running, and no other store
+  starts.
+- **Descendants** are not the harness's own children, and it has no proof of their end. For an
+  attempt that passed, `gone` in the receipt means that **none was seen**: those of the
+  inventories were gone in the last one, which showed no process but the harness and `observe`.
+  A list of processes is a moment. One that the store starts between the last list and its end,
+  or that left the harness's tree before the first, is not seen, and neither is another user's.
+  After a failure nothing is said of descendants, whatever was seen before: `unverified`.
 - **The receipt** (`loki.cleanup.json`, `clickhouse.cleanup.json`) is written last, and never
   over another: the outcome, and for each kind how many were started and reaped and how each
   ended. It has no process number, port, path or error text. A panic or a SIGKILL leaves none.
@@ -110,15 +117,15 @@ confirmed. ClickHouse starts only after one of these, with a receipt that was no
 
 | Exit | Receipt | Also |
 | --- | --- | --- |
-| 0 | `passed`, all reaped, descendants gone | The report is there |
-| 1 | `failed`, the same, or nothing was started at all | There is no report |
+| 0 | `passed`, all reaped, descendants `gone` | The report is there |
+| 1 | `failed`, and no process was started at all: `none_started` | There is no report |
 
-Everything else stops the run, and ClickHouse is recorded as `NOT RUN`: a cancellation, the
-deadline, a cleanup over its limit, any other status such as 101 or 137 whatever the receipt
-says, and a receipt that is missing, cut, or does not agree. So does a failure in which nobody
-could look for descendants, as when `observe` or the store does not start. The script exits 1
-after any failure, and ends no process itself. A signal to the script alone waits for the
-attempt to end.
+Everything else stops the run, and ClickHouse is recorded as `NOT RUN`. That is **any failure
+after a process was started**, also an ordinary one such as both of
+[2027-01-02](#evidence), and a refused inventory; a cancellation; the deadline; a cleanup over
+its limit; any other status such as 101 or 137, whatever the receipt says; and a receipt that is
+missing, cut, or does not agree. The script exits 1 after any failure, also if ClickHouse then
+passes, and ends no process itself. A signal to the script alone waits for the attempt to end.
 
 ### What a failure says
 
@@ -151,6 +158,7 @@ cargo test --locked -p observer-observe --lib log_read::
 cargo test --locked -p observer-observe --test log_query
 cargo test --locked -p storage-bench --lib log_reads::
 cargo test --locked -p storage-bench --lib children::
+cargo test --locked -p storage-bench --lib an_error_of_the_kill
 cargo test --locked -p storage-bench --test log_reads_cancel --test log_reads_gate
 ```
 
@@ -173,9 +181,9 @@ under the script's sandbox profile, and there the built `observe` was found list
 and on nothing else.
 
 **Start and cleanup** have tests with inert shells in the place of `observe`, the store and the
-harness, each of which ends by itself. Each of 33 checks was taken out once, and a test
-failed each time; this is not in CI. No real `observe` or store was started for this, so how
-long a real store takes to end was not observed.
+harness, each of which ends by itself. Checks were taken out one at a time, and a test failed
+each time; this is not in CI. No real `observe` or store was started for this, so how long a
+real store takes to end was not observed.
 
 **Pinned stores, before there was an inventory**, once each, one after the other, on
 2027-01-01 (Apple M4, 16 GiB, macOS 15.6), at commit
@@ -274,8 +282,9 @@ can confine.
 **None is authorized.** These steps are how the run of 2027-01-02 was made, and are for
 another only if it gets an authorization of its own. Both faults above need a reviewed answer
 first: unchanged, the same run can fail the same way. The
-[cleanup](#start-end-and-cleanup) makes such a failure safe to stop at, and no less likely. Nothing is downloaded. If an
-executable, a tool or a cached crate is missing, the result is NOT RUN.
+[cleanup](#start-end-and-cleanup) makes no failure less likely, and if Loki fails, ClickHouse
+is not run. Nothing is downloaded. If an executable, a tool or a cached crate is missing, the
+result is NOT RUN.
 
 1. **Before**, in a clean worktree at the reviewed commit. The first two must print nothing.
    If the second prints anything, stop, and end none of it. Save what the third lists: those

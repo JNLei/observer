@@ -31,6 +31,10 @@ echo "$store $config" >> "$case/ran"
 [ ! -e "$case/$store.report" ] || cp "$case/$store.report" "$report"
 . "$case/$store.end"
 "#;
+const AS_USUAL: &str = "import os, signal, sys
+for name in ('SIGINT', 'SIGTERM', 'SIGPIPE'):
+    signal.signal(getattr(signal, name), signal.SIG_DFL)
+os.execvp(sys.argv[1], sys.argv[1:])";
 const LOKI: &str = "loki benchmarks/storage/loki.yaml";
 const CLICKHOUSE: &str = "clickhouse none";
 
@@ -122,7 +126,10 @@ impl Case {
 
     fn run(self) -> Ran {
         let results = self.directory.join("results");
-        let output = Command::new(self.shell)
+        // A shell cannot trap what was ignored when it started, as SIGINT is for a job in the
+        // background. So that no case depends on how the tests are run, it is not ignored.
+        let output = Command::new("/usr/bin/python3")
+            .args(["-I", "-c", AS_USUAL, self.shell])
             .current_dir(repository())
             .arg("scripts/log-reads-gate.sh")
             .arg(&results)
@@ -184,37 +191,48 @@ fn both_stores_run_when_each_cleanup_is_confirmed() {
     }
 }
 
-/// An ordinary failure of a clean attempt does not keep the other store from its own.
+/// Only a failure before anything was started goes on, and the script still fails.
 #[test]
-fn an_ordinary_failure_goes_on_only_with_all_the_evidence() {
-    let nothing = receipt("loki", "failed", [0, 0, 0]);
-    assert_eq!(nothing["descendants"], "none_started");
-    for receipt in [failed("loki"), nothing] {
-        let case = Case::new();
-        case.ends("loki", "exit 1", Some(&receipt), false);
-        let ran = case.run();
-        assert_eq!(ran.stores, [LOKI, CLICKHOUSE], "{}", ran.output);
-        assert_eq!(
-            ran.attempts[1..3],
-            ["loki exit 1", "loki cleanup confirmed"]
-        );
-        assert_eq!(ran.code, Some(1));
-        assert!(!ran.output.contains("agree"));
+fn a_failure_goes_on_only_if_nothing_was_started() {
+    let nothing = || receipt("loki", "failed", [0, 0, 0]);
+    assert_eq!(nothing()["descendants"], "none_started");
+    let case = Case::new();
+    case.ends("loki", "exit 1", Some(&nothing()), false);
+    let ran = case.run();
+    assert_eq!(ran.stores, [LOKI, CLICKHOUSE], "{}", ran.output);
+    assert_eq!(
+        ran.attempts[1..3],
+        ["loki exit 1", "loki cleanup confirmed"]
+    );
+    assert_eq!(ran.code, Some(1));
+    assert!(!ran.output.contains("agree"));
+    // Each of these is reaped and clean, and says that no descendant is left.
+    for started in [
+        [1, 0, 0],
+        [0, 1, 0],
+        [0, 0, 1],
+        [1, 1, 0],
+        [1, 1, 5],
+        [1, 1, 9],
+    ] {
+        for descendants in [None, Some("none_started"), Some("unverified")] {
+            let (case, mut receipt) = (Case::new(), receipt("loki", "failed", started));
+            if let Some(descendants) = descendants {
+                receipt["descendants"] = json!(descendants);
+            }
+            case.ends("loki", "exit 1", Some(&receipt), false);
+            case.stops(&format!("{started:?} {descendants:?}"), "1");
+        }
     }
-    let edits: [Edit; 6] = [
-        ("descendants", |r| r["descendants"] = json!("unverified")),
-        ("none started", |r| r["descendants"] = json!("none_started")),
-        ("only observe", |r| {
-            *r = receipt("loki", "failed", [1, 0, 0])
-        }),
-        ("only the store", |r| {
-            *r = receipt("loki", "failed", [0, 1, 3])
-        }),
-        ("no tool", |r| *r = receipt("loki", "failed", [1, 1, 0])),
-        ("two stores", |r| *r = receipt("loki", "failed", [1, 2, 3])),
+    let edits: [Edit; 5] = [
+        ("gone", |r| r["descendants"] = json!("gone")),
+        ("unverified", |r| r["descendants"] = json!("unverified")),
+        ("cancelled", |r| r["outcome"] = json!("cancelled")),
+        ("deadline", |r| r["outcome"] = json!("deadline")),
+        ("flagged", |r| r["flagged"] = json!(true)),
     ];
     for (what, edit) in edits {
-        let (case, mut receipt) = (Case::new(), failed("loki"));
+        let (case, mut receipt) = (Case::new(), nothing());
         edit(&mut receipt);
         case.ends("loki", "exit 1", Some(&receipt), false);
         case.stops(what, "1");
@@ -231,7 +249,13 @@ fn a_status_that_is_not_ordinary_stops_whatever_the_receipt_says() {
         ("kill -KILL $$", "137"),
         ("kill -TERM $$", "143"),
     ] {
-        for receipt in [None, Some(passed("loki")), Some(failed("loki"))] {
+        let nothing = receipt("loki", "failed", [0, 0, 0]);
+        for receipt in [
+            None,
+            Some(passed("loki")),
+            Some(failed("loki")),
+            Some(nothing),
+        ] {
             let case = Case::new();
             let report = receipt.as_ref().is_some_and(|r| r["outcome"] == "passed");
             case.ends("loki", end, receipt.as_ref(), report);
@@ -354,15 +378,7 @@ fn evidence_is_of_this_attempt() {
 #[test]
 fn a_cancelled_script_starts_no_other_store() {
     for shell in shells() {
-        // A shell cannot trap what was ignored when it started, as SIGINT is for a job in the
-        // background. Then it does not cancel the script either.
-        let trapped = |signal: &&str| {
-            let script = format!("trap 'exit 7' {signal}; kill -{signal} $$; exit 0");
-            let run = Command::new(shell).args(["-c", &script]).status();
-            run.unwrap().code() == Some(7)
-        };
-        assert!(trapped(&"TERM"));
-        for signal in ["TERM", "INT"].into_iter().filter(trapped) {
+        for signal in ["TERM", "INT"] {
             let mut case = Case::new();
             case.shell = shell;
             let end = format!("kill -{signal} $PPID; sleep 0.1; exit 0");

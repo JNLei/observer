@@ -6,10 +6,11 @@
 #
 # The launcher runs storage-bench with the arguments added here. Each store's start
 # is recorded before it is launched, and its exact exit status after. The next store
-# starts only if this one passed or failed in an ordinary way, AND its own receipt,
-# which was not there before, says that every process it started is gone. Anything
-# else, also a cancellation, a deadline, a panic (101) or a kill (137), ends the run:
-# what is left is recorded as NOT RUN. This ends no process and looks for none.
+# starts only if this one passed, or failed before it started any process, AND its own
+# receipt, which was not there before, says so and that nothing it started was seen to
+# be left. Anything else, also a cancellation, a deadline, a panic (101) or a kill
+# (137), ends the run: what is left is recorded as NOT RUN. This ends no process and
+# looks for none.
 set -eu
 
 [ "$#" -ge 2 ] || { printf 'usage: %s <result directory> <launcher>...\n' "$0" >&2; exit 2; }
@@ -26,7 +27,7 @@ say() { printf '%s\n' "$1" | tee -a "$attempts"; }
 present() { [ -e "$1" ] || [ -L "$1" ]; }
 
 # Whether exit status $1 of store $2 and the receipt $3 agree, with the report $4, that
-# it passed or failed in an ordinary way and left nothing.
+# it passed and nothing was seen to be left, or that it failed and never started any.
 confirmed() {
     python3 -I - "$@" <<'PY'
 import json
@@ -100,11 +101,9 @@ if outcome == "passed":
     # Three inventories, each of three runs of the tool and at most three looks.
     sound = started[:2] == (1, 1) and 9 <= started[2] <= 27
     sound = sound and got["descendants"] == "gone"
-elif started == (0, 0, 0):
-    sound = got["descendants"] == "none_started"
 else:
-    # Whether observe and the store left descendants takes both, and the tool.
-    sound = started[:2] == (1, 1) and started[2] >= 1 and got["descendants"] == "gone"
+    # Whether a child of a failed attempt left descendants is not known.
+    sound = started == (0, 0, 0) and got["descendants"] == "none_started"
 if not sound:
     refuse("the receipt does not show that nothing is left")
 there = os.path.lexists(report)

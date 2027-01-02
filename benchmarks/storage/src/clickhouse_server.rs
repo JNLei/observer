@@ -108,7 +108,7 @@ impl ClickHouseServer {
 
     /// [`Self::start`] with `memory` bytes as the server's limit.
     pub async fn start_limited(binary: &Path, directory: &Path, memory: u64) -> Result<Self> {
-        Self::start_counted(binary, directory, memory, &Children::default()).await
+        Self::start_counted(binary, directory, memory, &Children::shared()).await
     }
 
     /// [`Self::start_limited`] with the server in the account of `children`.
@@ -283,9 +283,8 @@ impl ClickHouseServer {
     }
 
     pub(crate) fn kill(&mut self) -> Result<()> {
-        if let Some(child) = &mut self.child {
+        if let Some(mut child) = self.child.take() {
             child.end()?;
-            self.child = None;
         }
         Ok(())
     }
@@ -395,5 +394,72 @@ impl Harness for ClickHouseServer {
 impl Drop for ClickHouseServer {
     fn drop(&mut self) {
         let _ = self.kill();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::children::tests::{is_shared, program, stubborn};
+    use std::io::ErrorKind;
+
+    /// Answers 1 to every statement, and is no ClickHouse. It ends by itself.
+    const STUB: &str = r#"#!/usr/bin/python3 -I
+import http.server, os, re, threading
+
+class Answer(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get('Content-Length', 0)))
+        self.send_response(200)
+        self.send_header('Content-Length', '2')
+        self.end_headers()
+        self.wfile.write(b'1\n')
+
+    do_GET = do_POST
+
+threading.Timer(20, os._exit, [1]).start()
+port = re.search('<http_port>([0-9]+)<', open('config.xml').read()).group(1)
+http.server.HTTPServer(('127.0.0.1', int(port)), Answer).serve_forever()
+"#;
+
+    fn kind(error: &anyhow::Error) -> Option<ErrorKind> {
+        error.downcast_ref::<std::io::Error>().map(|e| e.kind())
+    }
+
+    /// As every caller but the log reads starts it, with the stub ended again.
+    async fn with_child() -> ClickHouseServer {
+        let name = observer_observe::authority::random_hex::<6>().unwrap();
+        let root = std::env::temp_dir().join(format!("obs-sh-{name}"));
+        std::fs::create_dir(&root).unwrap();
+        let stub = root.join("stub");
+        program(&stub, STUB);
+        let place = root.join("t");
+        let server = ClickHouseServer::start(&stub, &place);
+        let mut server = server.await.unwrap();
+        assert!(is_shared(&server.children));
+        assert!(server.pid().is_some());
+        server.kill().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        server
+    }
+
+    /// An error is the caller's at once, the process is not tried again, and a restart does
+    /// not start another.
+    #[tokio::test]
+    async fn an_error_of_the_kill_is_returned_at_once() {
+        let mut server = with_child().await;
+        let (child, killed) = stubborn(&server.children);
+        server.child = Some(child);
+        let error = server.restart().await.unwrap_err();
+        assert_eq!(kind(&error), Some(ErrorKind::PermissionDenied));
+        assert!(server.pid().is_none() && server.kill().is_ok());
+        drop(server);
+        assert_eq!(killed.load(Ordering::SeqCst), 1);
+        // Nobody to return it to.
+        let mut server = with_child().await;
+        let (child, killed) = stubborn(&server.children);
+        server.child = Some(child);
+        drop(server);
+        assert_eq!(killed.load(Ordering::SeqCst), 1);
     }
 }

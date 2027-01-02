@@ -5,30 +5,24 @@
 //! control that applies is caught by the check written for it, and every proof
 //! holds.
 
-use anyhow::{anyhow, bail, ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value as Json};
-use std::fs::OpenOptions;
-use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::path::PathBuf;
+use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use storage_bench::bbolt_proofs;
 use storage_bench::bbolt_server::BboltServer;
-use storage_bench::children::Children;
 use storage_bench::clickhouse_proofs;
 use storage_bench::clickhouse_server::ClickHouseServer;
 use storage_bench::contract::Adapter;
 use storage_bench::controls::{Broken, Fault, SpansOnly};
 use storage_bench::harness::LokiHarness;
-use storage_bench::log_reads::run::{self as log_reads_run, Deadline};
+use storage_bench::log_reads::attempt::attempt;
 use storage_bench::loki::Loki;
 use storage_bench::suite::{self, Config, Harness, Report, Verdict};
 use storage_bench::victoriatraces_proofs;
 use storage_bench::victoriatraces_server::VictoriaTracesServer;
 use tokio::runtime::Runtime;
-use tokio::signal::unix::{signal, SignalKind};
-use tokio::sync::oneshot;
 
 const USAGE: &str =
     "usage: storage-bench --store loki|clickhouse|victoriatraces|bbolt --bin <server> \
@@ -37,9 +31,6 @@ const USAGE: &str =
        storage-bench --store bbolt --bin <server> --proofs-only <new directory>\n\
        storage-bench --store loki|clickhouse --bin <server> [--config <loki.yaml>] \
                      --log-reads <observe> --cleanup <new receipt.json> --out <report.json>";
-
-/// How long the helpers of cancelled log reads may take before the cleanup counts as failed.
-const HELPER_TIME: Duration = Duration::from_secs(25);
 
 struct Arguments {
     store: String,
@@ -182,91 +173,27 @@ fn directory() -> PathBuf {
     std::env::temp_dir().join(format!("obs-st-{}", std::process::id()))
 }
 
-fn main() -> Result<()> {
+fn main() -> Result<ExitCode> {
     let arguments = arguments()?;
-    let runtime = Runtime::new()?;
-    match (&arguments.log_reads, &arguments.cleanup) {
-        (Some(observe), Some(receipt)) => log_reads(runtime, &arguments, observe, receipt),
-        _ => runtime.block_on(run(arguments)),
-    }
-}
-
-/// The draft log reads over one store. Nothing it started is left when this returns, or it has
-/// not returned: a limit that passes makes it fail, and not stop waiting. The receipt says so,
-/// and is written last, so there is none after a panic or a SIGKILL.
-fn log_reads(
-    runtime: Runtime,
-    arguments: &Arguments,
-    observe: &Path,
-    receipt: &Path,
-) -> Result<()> {
-    let (directory, children) = (directory(), Children::default());
-    let cancelled = Arc::new(OnceLock::new());
-    let trial = runtime.block_on(async {
-        let mut terminate = signal(SignalKind::terminate())?;
-        let mut interrupt = signal(SignalKind::interrupt())?;
-        let (tell, told) = oneshot::channel::<()>();
-        let (by, closes) = (cancelled.clone(), children.clone());
-        // On a thread of its own, so that nothing starts any more even while the trial's
-        // thread is busy.
-        tokio::spawn(async move {
-            let name = tokio::select! {
-                _ = terminate.recv() => "SIGTERM",
-                _ = interrupt.recv() => "SIGINT",
-            };
-            let _ = by.set(name);
-            closes.close();
-            let _ = tell.send(());
-        });
-        let trial = log_reads_run::run(
-            &arguments.store,
-            &arguments.binary,
-            arguments.config.as_deref(),
-            observe,
-            &directory,
-            &children,
-        );
-        // Cancelled from outside, drop the run, which ends the processes it started.
-        tokio::select! {
-            biased;
-            _ = told => Err(anyhow!("cancelled")),
-            document = trial => document,
-        }
-    });
-    children.shut_down(runtime, HELPER_TIME);
-    let cancelled = cancelled.get();
-    let done = trial
-        .and_then(|document| {
-            ensure!(cancelled.is_none(), "cancelled");
-            ensure!(children.clean(), "the cleanup was not confirmed");
-            Ok(document)
-        })
-        .with_context(|| format!("what there was is in {}", directory.display()))
-        .and_then(|document| {
-            std::fs::write(&arguments.out, format!("{document:#}\n"))?;
-            Ok(std::fs::remove_dir_all(&directory)?)
-        });
-    let outcome = match &done {
-        _ if cancelled.is_some() => "cancelled",
-        Ok(()) => "passed",
-        Err(error) if error.is::<Deadline>() => "deadline",
-        Err(_) => "failed",
+    let (Some(observe), Some(receipt)) = (&arguments.log_reads, &arguments.cleanup) else {
+        Runtime::new()?.block_on(run(arguments))?;
+        return Ok(ExitCode::SUCCESS);
     };
-    let account = children.receipt(&arguments.store, outcome);
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(receipt)
-        .context("the cleanup receipt")?;
-    writeln!(file, "{account}")?;
-    file.sync_all()?;
-    if let Some(name) = cancelled {
-        return done.with_context(|| format!("cancelled by {name}"));
+    let in_time = attempt(
+        &arguments.store,
+        &arguments.binary,
+        arguments.config.as_deref(),
+        observe,
+        &directory(),
+        &arguments.out,
+        receipt,
+    )?;
+    if !in_time {
+        // Neither 0 nor 1, so that it agrees with no receipt.
+        return Ok(ExitCode::from(2));
     }
-    done?;
     println!("log reads passed; report in {}", arguments.out.display());
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
 async fn run(arguments: Arguments) -> Result<()> {
