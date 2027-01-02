@@ -82,6 +82,28 @@ It uses `lsof` for the processes as well, because `ps` is setuid and the script'
 profile refuses to start it. That list has the number, parent and user of each process of
 this user. Files are listed for the trial's own processes only.
 
+### What a failure says
+
+For the terminal only, and in no report. None of it changes what is refused or accepted,
+any error, or any time limit. It was added after failed runs of issue #86 and has run over
+invented replies and `lsof` output only, so it says nothing yet about the cause of any
+failure.
+
+- **A refused lookup:** its latest read (`Page`, the asked window; `Epoch`; or `Record`),
+  monotonic times of the lookup and of that read, and how it ended (`pending` if the answer
+  was late). Then of that read's latest exchange with the store: whether the request was
+  sent, the HTTP status if one arrived, ClickHouse's exception code, and any failure on
+  this side (connect, transport, body, body over the adapter's limit, the adapter's timer). Of a body that arrived: its length, and for a
+  failed reply one word for a known phrase in its first 1,024 bytes. The phrases were not
+  checked against the pinned binaries; `unrecognized` rules nothing out.
+- **A refused `lsof` record:** only where a file of a known process and owner is refused as
+  malformed: the owner's role, whether it is a descendant, process and descriptor numbers,
+  type and protocol if on a fixed list, and of the name its form and its length up to
+  1,024 bytes, with the id and unit of `[ctl NAME id N unit N]`. No text of a name is
+  repeated. Output that fails to parse, a wrong process list and an unsettled socket have no
+  such description; their messages are as before and can name addresses and paths. `systm`
+  is still refused, and nothing here says what such a socket is or whose it is.
+
 ## Evidence
 
 **Offline**, in CI, over the in-memory adapter (so no evidence about a store):

@@ -14,6 +14,8 @@
 //!
 //! See `docs/implementation/p2-synthetic-log-swap.md`.
 
+#[cfg(test)]
+mod diagnosis_tests;
 pub mod inventory;
 #[cfg(test)]
 mod inventory_tests;
@@ -26,6 +28,7 @@ use crate::contract::{
     Adapter, BatchId, Call, Data, Page, RecordId, Row, Signal, StoreError, StoredRow, TenantId,
     Window,
 };
+use crate::diagnosis::{watch, Exchange};
 use crate::recovery::stamp;
 use anyhow::{ensure, Context, Result};
 use bytes::Bytes;
@@ -225,6 +228,55 @@ pub enum Refusal {
     TooLong,
 }
 
+/// Which read of a lookup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Read {
+    /// The logs of the window that was asked for.
+    Page,
+    /// All of the tenant's epoch, for other versions.
+    Epoch,
+    /// One log by its ID, in the epoch.
+    Record,
+}
+
+/// The latest read of one lookup, as far as it got.
+#[derive(Default)]
+struct Progress {
+    /// Which, since when, and how long it took and how it failed, once it has ended.
+    read: Cell<Option<(Read, Instant)>>,
+    ended: Cell<Option<(Duration, Option<&'static str>)>>,
+    exchange: Rc<Cell<Exchange>>,
+}
+
+impl Progress {
+    /// For the operator's terminal when a lookup is refused: fixed words and numbers only.
+    fn describe(&self, started: Instant) -> Option<String> {
+        let (read, since) = self.read.get()?;
+        let (took, result) = match self.ended.get() {
+            Some((took, error)) => (took, error.unwrap_or("Ok")),
+            None => (since.elapsed(), "pending"),
+        };
+        Some(format!(
+            "lookup_ms={} read={read:?} read_ms={} result={result} {}",
+            started.elapsed().as_millis(),
+            took.as_millis(),
+            self.exchange.get(),
+        ))
+    }
+}
+
+fn kind(error: &StoreError) -> &'static str {
+    match error {
+        StoreError::Unsupported(_) => "Unsupported",
+        StoreError::Invalid(_) => "Invalid",
+        StoreError::Unavailable(_) => "Unavailable",
+        StoreError::Refused { .. } => "Refused",
+        StoreError::TimedOut => "TimedOut",
+        StoreError::Indeterminate(_) => "Indeterminate",
+        StoreError::Corrupt(_) => "Corrupt",
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RangeRequest {
@@ -282,6 +334,8 @@ struct Reader<A: 'static> {
     read_time: Duration,
     permits: Arc<Semaphore>,
     refusal: Cell<Option<Refusal>>,
+    /// What the refused lookup last read, if it read.
+    diagnosis: Cell<Option<String>>,
     /// Who may connect: the user that owns the socket, so this one.
     peer: Cell<u32>,
 }
@@ -294,6 +348,8 @@ impl<A: Adapter> Reader<A> {
         id: Option<&RecordId>,
         window: &Range<u64>,
         limit: usize,
+        progress: &Progress,
+        read: Read,
     ) -> Result<Page, Refusal> {
         let call = Call::within(tenant, self.read_time);
         let span = Window {
@@ -301,10 +357,18 @@ impl<A: Adapter> Reader<A> {
             end_ns: window.end,
         };
         let (adapter, logs) = (self.claim.adapter, Signal::Logs);
-        let page = match id {
-            None => adapter.time_range(call, logs, span, limit).await,
-            Some(id) => adapter.record(call, logs, id, span, limit).await,
-        };
+        let began = Instant::now();
+        progress.read.set(Some((read, began)));
+        progress.ended.set(None);
+        let page = watch(progress.exchange.clone(), async {
+            match id {
+                None => adapter.time_range(call, logs, span, limit).await,
+                Some(id) => adapter.record(call, logs, id, span, limit).await,
+            }
+        })
+        .await;
+        let error = page.as_ref().err().map(kind);
+        progress.ended.set(Some((began.elapsed(), error)));
         let page = page.map_err(|error| match error {
             StoreError::TimedOut => Refusal::StoreLimit,
             _ => Refusal::Store,
@@ -332,6 +396,7 @@ impl<A: Adapter> Reader<A> {
         tenant: &TenantId,
         wanted: Wanted,
         started: Instant,
+        progress: &Progress,
     ) -> Result<Found, Refusal> {
         let epoch = &self.claim.epoch;
         match wanted {
@@ -340,14 +405,19 @@ impl<A: Adapter> Reader<A> {
                 let window = window.start.max(epoch.start)..window.end.min(epoch.end);
                 let page = match window.is_empty() {
                     true => Page::default(),
-                    false => self.read(tenant, None, &window, limit).await?,
+                    false => {
+                        self.read(tenant, None, &window, limit, progress, Read::Page)
+                            .await?
+                    }
                 };
                 if started.elapsed() >= ANSWER_TIME {
                     return Err(Refusal::Late);
                 }
                 // Also for an empty window, so that a store that is down is not an empty
                 // answer. And last, so that it has what was written meanwhile.
-                let all = self.read(tenant, None, epoch, EPOCH_ROWS).await?;
+                let all = self
+                    .read(tenant, None, epoch, EPOCH_ROWS, progress, Read::Epoch)
+                    .await?;
                 if all.truncated {
                     return Err(Refusal::TooMany);
                 }
@@ -371,7 +441,9 @@ impl<A: Adapter> Reader<A> {
                 Ok(found)
             }
             Wanted::Record { id, time_ns } => {
-                let page = self.read(tenant, Some(&id), epoch, VERSIONS).await?;
+                let page = self
+                    .read(tenant, Some(&id), epoch, VERSIONS, progress, Read::Record)
+                    .await?;
                 let versions: BTreeSet<String> = page.rows.iter().map(version).collect();
                 let log = page.rows.first().and_then(describe);
                 let sound = versions.len() == 1 && !page.truncated && log.is_some();
@@ -420,8 +492,12 @@ impl<A: Adapter> Reader<A> {
         Ok((tenant.ok_or(Refusal::UnknownTenant)?.clone(), wanted))
     }
 
-    async fn answer(self: &Rc<Self>, request: Request<Incoming>) -> Result<String, Refusal> {
-        let started = Instant::now();
+    async fn answer(
+        self: &Rc<Self>,
+        request: Request<Incoming>,
+        started: Instant,
+        progress: &Rc<Progress>,
+    ) -> Result<String, Refusal> {
         let (tenant, wanted) = self.parse(request).await?;
         let permit = self.permits.clone().try_acquire_owned();
         let permit = permit.map_err(|_| Refusal::Busy)?;
@@ -429,8 +505,9 @@ impl<A: Adapter> Reader<A> {
         // somebody waits for it. The adapter ends it: it bounds each exchange.
         let (to, found) = oneshot::channel();
         let (reader, of) = (self.clone(), tenant.clone());
+        let progress = progress.clone();
         spawn_local(async move {
-            let found = reader.look_up(&of, wanted, started).await;
+            let found = reader.look_up(&of, wanted, started, &progress).await;
             drop(permit);
             let _ = to.send(found);
         });
@@ -450,11 +527,15 @@ impl<A: Adapter> Reader<A> {
         self: Rc<Self>,
         request: Request<Incoming>,
     ) -> Result<Response<Full<Bytes>>, Infallible> {
-        let (status, body) = match self.answer(request).await {
+        let (started, progress) = (Instant::now(), Rc::default());
+        let (status, body) = match self.answer(request, started, &progress).await {
             Ok(body) => (200, body),
             Err(refusal) => {
-                eprintln!("log reads: refused: {refusal:?}");
+                let diagnosis = progress.describe(started);
+                let read = diagnosis.as_deref().unwrap_or("no read");
+                eprintln!("log reads: refused: {refusal:?}; {read}");
                 self.refusal.set(Some(refusal));
+                self.diagnosis.set(diagnosis);
                 (
                     if refusal == Refusal::Request {
                         400
@@ -509,6 +590,7 @@ impl<A: Adapter> Service<A> {
             read_time,
             permits: Arc::new(Semaphore::new(READS)),
             refusal: Cell::new(None),
+            diagnosis: Cell::new(None),
             peer: Cell::new(owner),
         });
         let shared = reader.clone();
@@ -547,6 +629,11 @@ impl<A: Adapter> Service<A> {
     /// The last refusal since this was asked.
     fn refusal(&self) -> Option<Refusal> {
         self.reader.refusal.take()
+    }
+
+    /// The last refusal and what it last read.
+    fn why(&self) -> (Option<Refusal>, Option<String>) {
+        (self.refusal(), self.reader.diagnosis.take())
     }
 }
 

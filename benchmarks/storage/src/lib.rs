@@ -13,6 +13,7 @@ pub mod clickhouse_proofs;
 pub mod clickhouse_server;
 pub mod contract;
 pub mod controls;
+mod diagnosis;
 pub mod harness;
 pub mod layout;
 pub mod layout_data;

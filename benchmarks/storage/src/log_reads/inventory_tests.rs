@@ -322,6 +322,99 @@ fn a_file_that_cannot_be_judged_is_refused() {
     refused!(judge(Fake::new().add(OBSERVE, twice)), Fault::Malformed(_));
 }
 
+/// A refused record is described by numbers and listed words, never by what it holds. The
+/// bracketed names are invented after `lsof`'s upstream source. `systm` stays refused.
+#[test]
+fn a_refused_record_is_described_and_still_refused() {
+    let secret = "SECRET-token-9f2c";
+    let long = "s".repeat(100_000);
+    let judged = "a file of a type that is not judged";
+    let cases: Vec<(String, &str, String)> = vec![
+        (
+            "f9|tsystm|d0x1|n[ctl com.apple.netsrc id 6 unit 1]|".into(),
+            judged,
+            "fd=9 type=systm protocol=- name=control(id=6 unit=1 bytes=34)".into(),
+        ),
+        // A name that looks like one of Apple's is no more to be repeated.
+        (
+            format!("f9|tsystm|n[ctl com.apple.{secret} id 6 unit 1]|"),
+            judged,
+            "fd=9 type=systm protocol=- name=control(id=6 unit=1 bytes=45)".into(),
+        ),
+        (
+            "f12|tsystm|".into(),
+            judged,
+            "fd=12 type=systm protocol=- name=-".into(),
+        ),
+        (
+            format!("f9|tsystm|n[ctl {secret} id 6 unit 1]|"),
+            judged,
+            "fd=9 type=systm protocol=- name=control(id=6 unit=1 bytes=35)".into(),
+        ),
+        (
+            format!("f9|tsystm|n[ctl com.apple.x id 6 unit 1 {secret}]|"),
+            judged,
+            "fd=9 type=systm protocol=- name=control(bytes=47)".into(),
+        ),
+        (
+            format!("f9|tsystm|n[evt {secret}]|"),
+            judged,
+            "fd=9 type=systm protocol=- name=event(bytes=23)".into(),
+        ),
+        (
+            format!("f9|tsystm|P{secret}|n/Users/{secret}|"),
+            judged,
+            "fd=9 type=systm protocol=other name=path(bytes=24)".into(),
+        ),
+        (
+            format!("f9|t{long}|n{long}|"),
+            judged,
+            "fd=9 type=other protocol=- name=other(bytes=1024+)".into(),
+        ),
+        (
+            format!("f{secret}|tREG|n|"),
+            "an unknown descriptor",
+            "fd=other type=REG protocol=- name=empty(bytes=0)".into(),
+        ),
+        (
+            format!("f9|n{secret}|"),
+            "a file without a type",
+            "fd=9 type=- protocol=- name=other(bytes=17)".into(),
+        ),
+        (
+            "ferr|tREG|nFD info error|".into(),
+            "an unknown descriptor",
+            "fd=err type=REG protocol=- name=other(bytes=13)".into(),
+        ),
+        (
+            format!("f9|tunix|d0x1|n->{secret}|"),
+            "a Unix socket's peer",
+            "fd=9 type=unix protocol=- name=peer(bytes=19)".into(),
+        ),
+        (
+            "f9|tunix|n/trial/socket/logs|".into(),
+            "a socket without an identity",
+            "fd=9 type=unix protocol=- name=path(bytes=18)".into(),
+        ),
+    ];
+    for (file, what, record) in cases {
+        for (pid, role) in [(TRIAL, "trial"), (OBSERVE, "observe"), (STORE, "store")] {
+            let fault = judge(Fake::new().add(pid, file.clone())).expect_err("refused");
+            let Fault::Malformed(said) = fault else {
+                panic!("{fault:?}");
+            };
+            assert!(!said.contains(secret) && said.len() < 256, "{said}");
+            let expected = format!("{what}; role={role} descendant=false pid={pid} {record}");
+            assert_eq!(said, expected);
+        }
+    }
+    // A descendant bears its owner's role and its own number.
+    let fake = Fake::new().child().add(103, "f9|tsystm|");
+    let said =
+        format!("{judged}; role=store descendant=true pid=103 fd=9 type=systm protocol=- name=-");
+    assert_eq!(judge(fake).expect_err("refused"), Fault::Malformed(said));
+}
+
 /// No sockets is a finding only for a process whose other files were read.
 #[test]
 fn no_sockets_is_told_from_not_looking() {

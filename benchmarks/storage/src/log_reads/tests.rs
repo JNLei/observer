@@ -19,15 +19,15 @@ use std::os::unix::fs::symlink;
 use std::os::unix::net::UnixListener as StdListener;
 use tokio::{net::UnixStream, sync::Notify, task::LocalSet, time::sleep};
 
-const START: u64 = 1_800_000_000_000_000_001;
+pub(super) const START: u64 = 1_800_000_000_000_000_001;
 const MINUTE: u64 = 60_000_000_000;
 const HOUR: u64 = 60 * MINUTE;
 
 /// A trial directory that goes with the test.
-struct Scratch(Root);
+pub(super) struct Scratch(pub(super) Root);
 
 impl Scratch {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Scratch(Root::create(&Self::path()).unwrap())
     }
 
@@ -164,7 +164,7 @@ pub(super) async fn observe_at(root: &Root, tasks: &mut JoinSet<()>) -> (Operato
 }
 
 /// Ask the reader itself, as `observe` does.
-async fn ask(root: &Root, path: &str, body: &str) -> (u16, Json) {
+pub(super) async fn ask(root: &Root, path: &str, body: &str) -> (u16, Json) {
     ask_as(root, "POST", path, "application/json", body).await
 }
 
@@ -187,7 +187,7 @@ async fn ask_as(root: &Root, method: &str, path: &str, media: &str, body: &str) 
     (status, serde_json::from_slice(&body).unwrap())
 }
 
-async fn range(root: &Root, from: u64, limit: usize) -> (u16, Json) {
+pub(super) async fn range(root: &Root, from: u64, limit: usize) -> (u16, Json) {
     let body = json!({"tenant": ALPHA, "start_ns": from, "end_ns": from + HOUR, "limit": limit});
     ask(root, "/draft/v1/logs/range", &body.to_string()).await
 }
