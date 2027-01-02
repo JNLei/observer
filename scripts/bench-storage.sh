@@ -56,29 +56,11 @@ if [ "$mode" = storage-log-reads ]; then
     printf 'commit %s\n' "$(git describe --always --dirty --abbrev=40 --exclude '*')"
     shasum -a 256 "$bin/loki" "$bin/clickhouse" target/release/storage-bench \
         target/release/observer-observe | tee "$result_dir/binaries.sha256"
-    status=0
-    # One after the other, each with a new authority and a new, empty store.
-    for store in loki clickhouse; do
-        set -- --store "$store" --bin "$bin/$store" --log-reads target/release/observer-observe
-        if [ "$store" = loki ]; then
-            set -- "$@" --config benchmarks/storage/loki.yaml
-        fi
+    # It runs one store after the other, and starts the second only if nothing of the
+    # first is left.
+    exec sh scripts/log-reads-gate.sh "$result_dir" \
         /usr/bin/sandbox-exec -p '(version 1)(allow default)(deny network-outbound (remote ip))(allow network-outbound (remote ip "localhost:*"))' \
-            target/release/storage-bench "$@" --out "$result_dir/$store.json" || status=1
-    done
-    [ "$status" = 0 ] || exit 1
-    # Both reports hold what was asked and answered. They must not differ there.
-    python3 -I - "$result_dir/loki.json" "$result_dir/clickhouse.json" <<'PY'
-import json
-import sys
-
-loki, clickhouse = (json.load(open(path)) for path in sys.argv[1:])
-for key in ("results", "refusals", "relabelling_control", "observe_sha256"):
-    if loki[key] != clickhouse[key]:
-        raise SystemExit(f"the stores differ in {key}")
-print(f"the stores agree: {len(loki['results'])} queries, {len(loki['refusals'])} refusals")
-PY
-    exit 0
+        target/release/storage-bench
 fi
 
 fetch() {

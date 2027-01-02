@@ -1,6 +1,7 @@
 //! Runs the real Loki for the suite: a child process over a private directory,
 //! and a relay in front of its socket that can lose a write's reply.
 
+use crate::children::{Children, Kind, Owned};
 use crate::contract::StoreError;
 use crate::loki::exchange;
 use crate::suite::Harness;
@@ -12,7 +13,7 @@ use std::fs::{DirBuilder, OpenOptions};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -28,7 +29,8 @@ pub struct LokiHarness {
     config: PathBuf,
     directory: PathBuf,
     grpc_port: u16,
-    child: Option<Child>,
+    child: Option<Owned>,
+    children: Children,
     lose_reply: Arc<AtomicBool>,
     _relay: JoinSet<()>,
 }
@@ -72,6 +74,16 @@ impl LokiHarness {
     /// Start Loki in `directory`, which must be new and short enough for a Unix
     /// socket path.
     pub async fn start(binary: &Path, config: &Path, directory: &Path) -> Result<Self> {
+        Self::start_counted(binary, config, directory, &Children::default()).await
+    }
+
+    /// [`Self::start`] with Loki in the account of `children`.
+    pub(crate) async fn start_counted(
+        binary: &Path,
+        config: &Path,
+        directory: &Path,
+        children: &Children,
+    ) -> Result<Self> {
         // Loki takes the tenant from a header, so only this user may reach it.
         DirBuilder::new()
             .mode(0o700)
@@ -96,6 +108,7 @@ impl LokiHarness {
             directory: directory.to_owned(),
             grpc_port,
             child: None,
+            children: children.clone(),
             lose_reply,
             _relay: tasks,
         };
@@ -127,7 +140,8 @@ impl LokiHarness {
             .create(true)
             .append(true)
             .open(self.directory.join("loki.log"))?;
-        let child = Command::new(&self.binary)
+        let mut command = Command::new(&self.binary);
+        command
             .arg("-config.expand-env=true")
             .arg(format!("-config.file={}", self.config.display()))
             .current_dir(&self.directory)
@@ -137,10 +151,9 @@ impl LokiHarness {
             .env("GOMAXPROCS", "2")
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
-            .stderr(log)
-            .spawn()
-            .context("starting loki")?;
-        self.child = Some(child);
+            .stderr(log);
+        let child = self.children.spawn(Kind::Store, &mut command);
+        self.child = Some(child.context("starting loki")?);
         let deadline = Instant::now() + READY_WAIT;
         loop {
             let request = Request::builder()
@@ -161,13 +174,13 @@ impl LokiHarness {
     }
 
     pub(crate) fn pid(&self) -> Option<u32> {
-        self.child.as_ref().map(Child::id)
+        self.child.as_ref().map(Owned::id)
     }
 
     pub(crate) fn kill(&mut self) -> Result<()> {
-        if let Some(mut child) = self.child.take() {
-            child.kill()?;
-            child.wait()?;
+        if let Some(child) = &mut self.child {
+            child.end()?;
+            self.child = None;
         }
         Ok(())
     }

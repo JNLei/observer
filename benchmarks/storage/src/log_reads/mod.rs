@@ -21,6 +21,8 @@ pub mod inventory;
 mod inventory_tests;
 pub mod run;
 #[cfg(test)]
+mod start_tests;
+#[cfg(test)]
 mod tests;
 
 use crate::clickhouse::encode_data;

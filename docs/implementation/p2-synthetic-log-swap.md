@@ -82,6 +82,44 @@ It uses `lsof` for the processes as well, because `ps` is setuid and the script'
 profile refuses to start it. That list has the number, parent and user of each process of
 this user. Files are listed for the trial's own processes only.
 
+### Start, end and cleanup
+
+Each store is one attempt of one process of the harness. The whole trial still has 180 s, and
+SIGTERM and SIGINT cancel it. Both now also work while `observe` has not said where it listens;
+before, that wait blocked them. There is no other limit on that start.
+
+- **Ownership.** [`children`](../../benchmarks/storage/src/children.rs) starts `observe`, the
+  store and every `lsof`, and is the only place that does. Each has one owner until its parent
+  has waited for it. No process is signalled by its number, and no group and no orphan is.
+- **Cancellation** first refuses every further start, also by an inventory that is under way on
+  another thread, and then ends what runs.
+- **Limits of the cleanup:** 10 s for each process and 25 s for helper threads. Passing one is
+  told on the terminal and fails the attempt. It **does not end the waiting**: a process that
+  cannot be killed keeps the harness running, and no other store starts.
+- **Descendants** are not the harness's own children. Of an attempt that passed, the last
+  inventory must show none. After a failed step, the harness lists the store's processes, ends
+  the store, and lists again: all of them must be gone, and only it and `observe` be left. That
+  is one look each. It was not tried with a real store.
+- **The receipt** (`loki.cleanup.json`, `clickhouse.cleanup.json`) is written last, and never
+  over another: the outcome, and for each kind how many were started and reaped and how each
+  ended. It has no process number, port, path or error text. A panic or a SIGKILL leaves none.
+
+[`log-reads-gate.sh`](../../scripts/log-reads-gate.sh) runs the two attempts. In `attempts.txt`
+it records each start before it launches it, the exact exit status, and whether the cleanup was
+confirmed. ClickHouse starts only after one of these, with a receipt that was not there before:
+
+| Exit | Receipt | Also |
+| --- | --- | --- |
+| 0 | `passed`, all reaped, descendants gone | The report is there |
+| 1 | `failed`, the same, or nothing was started at all | There is no report |
+
+Everything else stops the run, and ClickHouse is recorded as `NOT RUN`: a cancellation, the
+deadline, a cleanup over its limit, any other status such as 101 or 137 whatever the receipt
+says, and a receipt that is missing, cut, or does not agree. So does a failure in which nobody
+could look for descendants, as when `observe` or the store does not start. The script exits 1
+after any failure, and ends no process itself. A signal to the script alone waits for the
+attempt to end.
+
 ### What a failure says
 
 For the terminal only, and in no report. None of it changes what is refused or accepted,
@@ -112,6 +150,8 @@ failure.
 cargo test --locked -p observer-observe --lib log_read::
 cargo test --locked -p observer-observe --test log_query
 cargo test --locked -p storage-bench --lib log_reads::
+cargo test --locked -p storage-bench --lib children::
+cargo test --locked -p storage-bench --test log_reads_cancel --test log_reads_gate
 ```
 
 They run the steps below behind the real `observe` app, and what needs a store that
@@ -131,6 +171,11 @@ with `observe` in the same process and no store. Each of 33 of its checks was ta
 once, by hand, and a test failed each time. Also once, and not in CI: these tests passed
 under the script's sandbox profile, and there the built `observe` was found listening once
 and on nothing else.
+
+**Start and cleanup** have tests with inert shells in the place of `observe`, the store and the
+harness, each of which ends by itself. Each of 33 checks was taken out once, and a test
+failed each time; this is not in CI. No real `observe` or store was started for this, so how
+long a real store takes to end was not observed.
 
 **Pinned stores, before there was an inventory**, once each, one after the other, on
 2027-01-01 (Apple M4, 16 GiB, macOS 15.6), at commit
@@ -228,7 +273,8 @@ can confine.
 
 **None is authorized.** These steps are how the run of 2027-01-02 was made, and are for
 another only if it gets an authorization of its own. Both faults above need a reviewed answer
-first: unchanged, the same run can fail the same way. Nothing is downloaded. If an
+first: unchanged, the same run can fail the same way. The
+[cleanup](#start-end-and-cleanup) makes such a failure safe to stop at, and no less likely. Nothing is downloaded. If an
 executable, a tool or a cached crate is missing, the result is NOT RUN.
 
 1. **Before**, in a clean worktree at the reviewed commit. The first two must print nothing.
@@ -256,11 +302,14 @@ executable, a tool or a cached crate is missing, the result is NOT RUN.
    CARGO_NET_OFFLINE=true ./scripts/bench-storage.sh --log-reads
    ```
 
-4. **Check.** Exit 0 and "the stores agree". In both reports `listening` must have
+4. **Check.** Exit 0 and "the stores agree". `attempts.txt` must say `cleanup confirmed` for
+   both. If it says `NOT CONFIRMED`, or a start has no exit after it, processes may be left: go
+   to step 6, and start nothing. In both reports `listening` must have
    `started` equal to `finished`, `stopped` equal to them without `store`, all five
    sentinels, and the endpoints of the table above. For ClickHouse, `trial` must show one
    TCP listener in all three: its relay.
-5. **Hand over** `loki.json`, `clickhouse.json` and `binaries.sha256` from the directory of
+5. **Hand over** `loki.json`, `clickhouse.json`, `attempts.txt`, both `*.cleanup.json` and
+   `binaries.sha256`, or what there is of them, from the directory of
    the run under `benchmarks/ingest/results/`, their own SHA-256, and the commit. This must
    find nothing in them:
 

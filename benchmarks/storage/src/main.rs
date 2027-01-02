@@ -7,20 +7,28 @@
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde_json::{json, Value as Json};
-use std::path::PathBuf;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use storage_bench::bbolt_proofs;
 use storage_bench::bbolt_server::BboltServer;
+use storage_bench::children::Children;
 use storage_bench::clickhouse_proofs;
 use storage_bench::clickhouse_server::ClickHouseServer;
 use storage_bench::contract::Adapter;
 use storage_bench::controls::{Broken, Fault, SpansOnly};
 use storage_bench::harness::LokiHarness;
+use storage_bench::log_reads::run::{self as log_reads_run, Deadline};
 use storage_bench::loki::Loki;
 use storage_bench::suite::{self, Config, Harness, Report, Verdict};
 use storage_bench::victoriatraces_proofs;
 use storage_bench::victoriatraces_server::VictoriaTracesServer;
+use tokio::runtime::Runtime;
 use tokio::signal::unix::{signal, SignalKind};
+use tokio::sync::oneshot;
 
 const USAGE: &str =
     "usage: storage-bench --store loki|clickhouse|victoriatraces|bbolt --bin <server> \
@@ -28,7 +36,10 @@ const USAGE: &str =
                      [--recovery | --retrieval [--time-base-ns <ns>]] --out <report.json>\n\
        storage-bench --store bbolt --bin <server> --proofs-only <new directory>\n\
        storage-bench --store loki|clickhouse --bin <server> [--config <loki.yaml>] \
-                     --log-reads <observe> --out <report.json>";
+                     --log-reads <observe> --cleanup <new receipt.json> --out <report.json>";
+
+/// How long the helpers of cancelled log reads may take before the cleanup counts as failed.
+const HELPER_TIME: Duration = Duration::from_secs(25);
 
 struct Arguments {
     store: String,
@@ -42,12 +53,14 @@ struct Arguments {
     proofs_only: Option<PathBuf>,
     /// The `observe` binary of the draft log reads.
     log_reads: Option<PathBuf>,
+    /// Where the account of their processes goes.
+    cleanup: Option<PathBuf>,
 }
 
 fn arguments() -> Result<Arguments> {
     let (mut store, mut binary, mut config, mut out) = (None, None, None, None);
     let (mut recovery, mut retrieval, mut time_base_ns) = (false, false, None);
-    let (mut proofs_only, mut log_reads) = (None, None);
+    let (mut proofs_only, mut log_reads, mut cleanup) = (None, None, None);
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
         if flag == "--recovery" {
@@ -67,6 +80,7 @@ fn arguments() -> Result<Arguments> {
             "--time-base-ns" => time_base_ns = Some(value.parse().context(USAGE)?),
             "--proofs-only" => proofs_only = Some(PathBuf::from(value)),
             "--log-reads" => log_reads = Some(PathBuf::from(value)),
+            "--cleanup" => cleanup = Some(PathBuf::from(value)),
             _ => bail!("unknown argument {flag}; {USAGE}"),
         }
     }
@@ -93,6 +107,7 @@ fn arguments() -> Result<Arguments> {
         log_reads.is_none() || !(recovery || retrieval || proofs_only.is_some()),
         USAGE
     );
+    ensure!(log_reads.is_some() == cleanup.is_some(), USAGE);
     Ok(Arguments {
         store,
         binary,
@@ -103,6 +118,7 @@ fn arguments() -> Result<Arguments> {
         time_base_ns,
         proofs_only,
         log_reads,
+        cleanup,
     })
 }
 
@@ -161,9 +177,99 @@ async fn trial<A: Adapter, H: Harness>(
     (ok, report, controls)
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+/// Short, because a Unix socket path has to fit in about 100 bytes.
+fn directory() -> PathBuf {
+    std::env::temp_dir().join(format!("obs-st-{}", std::process::id()))
+}
+
+fn main() -> Result<()> {
     let arguments = arguments()?;
+    let runtime = Runtime::new()?;
+    match (&arguments.log_reads, &arguments.cleanup) {
+        (Some(observe), Some(receipt)) => log_reads(runtime, &arguments, observe, receipt),
+        _ => runtime.block_on(run(arguments)),
+    }
+}
+
+/// The draft log reads over one store. Nothing it started is left when this returns, or it has
+/// not returned: a limit that passes makes it fail, and not stop waiting. The receipt says so,
+/// and is written last, so there is none after a panic or a SIGKILL.
+fn log_reads(
+    runtime: Runtime,
+    arguments: &Arguments,
+    observe: &Path,
+    receipt: &Path,
+) -> Result<()> {
+    let (directory, children) = (directory(), Children::default());
+    let cancelled = Arc::new(OnceLock::new());
+    let trial = runtime.block_on(async {
+        let mut terminate = signal(SignalKind::terminate())?;
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        let (tell, told) = oneshot::channel::<()>();
+        let (by, closes) = (cancelled.clone(), children.clone());
+        // On a thread of its own, so that nothing starts any more even while the trial's
+        // thread is busy.
+        tokio::spawn(async move {
+            let name = tokio::select! {
+                _ = terminate.recv() => "SIGTERM",
+                _ = interrupt.recv() => "SIGINT",
+            };
+            let _ = by.set(name);
+            closes.close();
+            let _ = tell.send(());
+        });
+        let trial = log_reads_run::run(
+            &arguments.store,
+            &arguments.binary,
+            arguments.config.as_deref(),
+            observe,
+            &directory,
+            &children,
+        );
+        // Cancelled from outside, drop the run, which ends the processes it started.
+        tokio::select! {
+            biased;
+            _ = told => Err(anyhow!("cancelled")),
+            document = trial => document,
+        }
+    });
+    children.shut_down(runtime, HELPER_TIME);
+    let cancelled = cancelled.get();
+    let done = trial
+        .and_then(|document| {
+            ensure!(cancelled.is_none(), "cancelled");
+            ensure!(children.clean(), "the cleanup was not confirmed");
+            Ok(document)
+        })
+        .with_context(|| format!("what there was is in {}", directory.display()))
+        .and_then(|document| {
+            std::fs::write(&arguments.out, format!("{document:#}\n"))?;
+            Ok(std::fs::remove_dir_all(&directory)?)
+        });
+    let outcome = match &done {
+        _ if cancelled.is_some() => "cancelled",
+        Ok(()) => "passed",
+        Err(error) if error.is::<Deadline>() => "deadline",
+        Err(_) => "failed",
+    };
+    let account = children.receipt(&arguments.store, outcome);
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(receipt)
+        .context("the cleanup receipt")?;
+    writeln!(file, "{account}")?;
+    file.sync_all()?;
+    if let Some(name) = cancelled {
+        return done.with_context(|| format!("cancelled by {name}"));
+    }
+    done?;
+    println!("log reads passed; report in {}", arguments.out.display());
+    Ok(())
+}
+
+async fn run(arguments: Arguments) -> Result<()> {
     if let Some(location) = &arguments.proofs_only {
         let passed = bbolt_proofs::proofs_only(&arguments.binary, location).await?;
         ensure!(passed, "proofs failed; see {}", location.display());
@@ -171,8 +277,7 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
-    // Short, because a Unix socket path has to fit in about 100 bytes.
-    let directory = std::env::temp_dir().join(format!("obs-st-{}", std::process::id()));
+    let directory = directory();
     if arguments.recovery {
         let document = storage_bench::recovery::run(
             &arguments.store,
@@ -190,28 +295,6 @@ async fn main() -> Result<()> {
         );
         std::fs::remove_dir_all(&directory)?;
         println!("recovery passed; report in {}", arguments.out.display());
-        return Ok(());
-    }
-    if let Some(observe) = &arguments.log_reads {
-        // Cancelled from outside, drop the run, which ends the processes it started.
-        let mut terminate = signal(SignalKind::terminate())?;
-        let mut interrupt = signal(SignalKind::interrupt())?;
-        let trial = storage_bench::log_reads::run::run(
-            &arguments.store,
-            &arguments.binary,
-            arguments.config.as_deref(),
-            observe,
-            &directory,
-        );
-        let document = tokio::select! {
-            document = trial => document,
-            _ = terminate.recv() => Err(anyhow!("cancelled by SIGTERM")),
-            _ = interrupt.recv() => Err(anyhow!("cancelled by SIGINT")),
-        }
-        .with_context(|| format!("what there was is in {}", directory.display()))?;
-        std::fs::write(&arguments.out, format!("{document:#}\n"))?;
-        std::fs::remove_dir_all(&directory)?;
-        println!("log reads passed; report in {}", arguments.out.display());
         return Ok(());
     }
     let mut spans_only = Json::Null;
